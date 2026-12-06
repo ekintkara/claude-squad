@@ -117,6 +117,15 @@ def _emit_usage(telemetry, payload: dict, agent: str, cwd: str, slug: str, sub_a
                              payload=p)
 
 
+def _is_external_session(payload: dict) -> bool:
+    """Nested Claude session (not the claude-squad session that exported SQUAD_SESSION_ID): see guardrail.py."""
+    if os.environ.get("SQUAD_WORKER") == "1":
+        return False
+    mine = os.environ.get("SQUAD_SESSION_ID", "").strip()
+    theirs = str(payload.get("session_id") or "").strip()
+    return bool(mine and theirs and mine != theirs)
+
+
 def main() -> int:
     try:
         sys.stdin.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
@@ -127,6 +136,16 @@ def main() -> int:
         return 0
     try:
         payload = json.loads(sys.stdin.read() or "{}")
+        if _is_external_session(payload):
+            # A skill/script started its own Claude session from the squad session. Keep it out of the chat/tool feed
+            # (it is not a squad persona) but still count its tokens, under its own label.
+            if payload.get("hook_event_name") in ("Stop", "SubagentStop"):
+                sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "server"))
+                import telemetry  # type: ignore
+
+                _emit_usage(telemetry, payload, "external-claude", payload.get("cwd") or os.getcwd(), os.environ.get("SQUAD_TASK_SLUG", ""),
+                            sub_agent=str(payload.get("agent_type") or ""))
+            return 0
         sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "server"))
         import telemetry  # type: ignore
 
