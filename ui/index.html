@@ -245,6 +245,35 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
 .ops-only .tl{margin-left:0}
 .ops-only .tl-wrap .detail{margin-left:0}
 
+/* agent drawer */
+.convo{position:relative}
+.drawer{position:absolute;inset:0;z-index:20;background:var(--s1);display:flex;flex-direction:column;animation:slidein .22s var(--ease)}
+.drawer[hidden]{display:none}
+@keyframes slidein{from{opacity:0;transform:translateX(18px)}to{opacity:1;transform:none}}
+.dh{display:flex;align-items:center;gap:10px;padding:12px 14px;border-bottom:1px solid var(--line)}
+.dh .av{margin:0}
+.dh .tt{min-width:0;flex:1}
+.dh .tt b{display:block;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dh .tt small{color:var(--mute);font-size:11.5px}
+.dpill{font:700 10px var(--sans);letter-spacing:.08em;text-transform:uppercase;padding:2px 8px;border-radius:99px;border:1px solid var(--line2);color:var(--mute);white-space:nowrap}
+.dpill.working{color:var(--work);border-color:rgba(122,167,247,.5)} .dpill.thinking{color:var(--think);border-color:rgba(185,162,244,.5)}
+.dpill.done{color:var(--ok);border-color:rgba(95,211,154,.45)} .dpill.failed{color:var(--fail);border-color:rgba(242,112,127,.5)}
+.dbody{flex:1;overflow-y:auto;padding:12px 14px 18px;display:flex;flex-direction:column;gap:14px}
+.dsec h4{margin:0 0 6px;font-size:10.5px;letter-spacing:.09em;text-transform:uppercase;color:var(--faint);font-weight:600}
+.dabout{color:var(--txt);line-height:1.55}
+.dmeta{display:flex;flex-wrap:wrap;gap:6px;margin-top:7px}
+.dstats{display:grid;grid-template-columns:repeat(3,1fr);gap:7px}
+.dstat{background:var(--s2);border:1px solid var(--line);border-radius:var(--r2);padding:6px 9px}
+.dstat b{display:block;font:650 15px var(--mono)} .dstat span{color:var(--mute);font-size:11px}
+.dnow{font:11.5px var(--mono);color:var(--mute);background:var(--s2);border:1px solid var(--line);border-radius:var(--r2);padding:6px 9px;overflow-wrap:anywhere}
+.dchips{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px}
+.dlist{display:flex;flex-direction:column;gap:7px}
+.dlist .tl{margin-left:0} .dlist .tl-wrap .detail{margin-left:0}
+.dlist .msg{grid-template-columns:30px 1fr}
+.node{cursor:pointer}
+.node:focus-visible{outline:none} .node:focus-visible .card{stroke:var(--work);stroke-width:2.2}
+.node.sel .card{stroke:var(--work);stroke-width:2.4}
+.rrow{cursor:pointer} .rrow:hover{border-color:var(--line2)} .rrow.sel{border-color:var(--work)}
 /* tokens */
 .tokens{flex:1;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:14px}
 .tcards{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
@@ -364,6 +393,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       <button class="btn" id="b-clear" data-i18n-title="clear_title" title="Clear the view (data on disk is kept)"><svg class="i"><use href="#i-trash"/></svg><span data-i18n="clear">Clear</span></button>
     </div>
     <div id="tokens" class="tokens" style="display:none"></div>
+    <aside id="drawer" class="drawer" hidden aria-label="Agent details"></aside>
     <div id="feed" aria-live="off">
       <div class="empty" id="empty"><svg class="i"><use href="#i-chat"/></svg><div><span data-i18n="empty1">Waiting for events.</span><br><span data-i18n="empty2">Start a session with</span> <code>claude-squad</code> <span data-i18n="empty3">and the conversation appears here.</span></div></div>
       <div class="empty" id="none" style="display:none"><span data-i18n="none_here">Nothing in this view yet.</span></div>
@@ -407,6 +437,8 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       tok_total: "Total units", tok_cache: "Cache hit", tok_out: "Output tokens", tok_compacts: "Compactions", tok_in: "input", tok_cr: "cache read", tok_cw: "cache write",
       tok_provider: "By provider", tok_model: "By model", tok_agent: "By agent", tok_task: "By task", tok_context: "Context vs compaction line",
       tok_est: "{0} worker run(s) are estimates (provider reported no tokens)", tok_none: "No usage data yet — it appears after a turn finishes.",
+      dr_about: "About", dr_perms: "Can write", dr_now: "Doing now", dr_stats: "Stats", dr_activity: "Activity", dr_close: "Close",
+      dr_tools: "Tools", dr_failed: "Failed/blocked", dr_msgs: "Messages", dr_deleg: "Delegations", dr_units: "Units", dr_out: "Output", dr_all: "All", dr_empty: "No activity recorded for this agent yet.",
       thinking: "thinking", ctx_short: "ctx", tok_ctx_line: "{0} / compact at {1}", tok_window: "window {0}", tok_compacts_n: "{0} compaction(s)", tok_no_line: "threshold unknown",
       typing: "{0} is working…", more: "Show more", less: "Show less"
     },
@@ -438,6 +470,8 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       tok_total: "Toplam birim", tok_cache: "Cache isabeti", tok_out: "Çıktı token'ı", tok_compacts: "Sıkıştırma", tok_in: "girdi", tok_cr: "cache okuma", tok_cw: "cache yazma",
       tok_provider: "Sağlayıcıya göre", tok_model: "Modele göre", tok_agent: "Ajana göre", tok_task: "Göreve göre", tok_context: "Bağlam / sıkıştırma çizgisi",
       tok_est: "{0} işçi çalışması tahmini (sağlayıcı token bildirmedi)", tok_none: "Henüz kullanım verisi yok — bir tur bitince görünür.",
+      dr_about: "Hakkında", dr_perms: "Yazabildiği", dr_now: "Şu an yaptığı", dr_stats: "İstatistik", dr_activity: "Etkinlik", dr_close: "Kapat",
+      dr_tools: "Araçlar", dr_failed: "Hata/engel", dr_msgs: "Mesajlar", dr_deleg: "Görev verme", dr_units: "Birim", dr_out: "Çıktı", dr_all: "Tümü", dr_empty: "Bu ajan için henüz kayıtlı etkinlik yok.",
       thinking: "düşünme", ctx_short: "bağlam", tok_ctx_line: "{0} / {1}'da sıkıştırılır", tok_window: "pencere {0}", tok_compacts_n: "{0} sıkıştırma", tok_no_line: "eşik bilinmiyor",
       typing: "{0} çalışıyor…", more: "Devamını göster", less: "Daha az göster"
     }
@@ -549,6 +583,9 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     var now = mk("text", {x: 0, y: NH / 2 + 15, "class": "now"}, inner, "");
     if (id === "user") { i18nSvg.push([sub, "operator"]); i18nSvg.push([nm, "you"]); }
     if (id === "external-claude") i18nSvg.push([sub, "ext_sub"]);
+    g.setAttribute("tabindex", "0"); g.setAttribute("role", "button"); g.setAttribute("aria-label", id);
+    g.addEventListener("click", function () { openAgent(id); });
+    g.addEventListener("keydown", function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openAgent(id); } });
     nodeEls[id] = {g: g, sub: sub, base: n.sub, seen: !DIM_UNTIL_SEEN[id], pillRect: prect, pillText: ptext, now: now, ns: "", fo: false};
   });
 
@@ -628,6 +665,8 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
   var models = {}, repos = {}, tasks = {};
   var states = {};           // repoKey -> agent -> state
   var dom = [];
+  var agentLog = {};         // agent -> its events (from or to), newest last, capped
+  var selAgent = "", drawerFilter = "all", drawerTimer = null;
   var showTools = true, selSession = "", tab = "all";
 
   var $ = function (id) { return document.getElementById(id); };
@@ -815,7 +854,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     return wrap;
   }
 
-  function renderTool(ev) {
+  function renderTool(ev, standalone) {
     var wrap = el("div", "tl-wrap");
     var live = ev.status === "ok" && ev.payload && ev.payload.tool_use_id && (Date.now() / 1000 - ev.ts) < 180;
     var row = el("div", "tl s-" + (ev.status || "info") + (live ? " running" : ""));
@@ -829,14 +868,18 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     toggler(row, wrap);
     var id = ev.payload && ev.payload.tool_use_id;
     if (id) {
-      toolRows[id] = {row: row, ic: ic, dur: dur, wrap: wrap, ts: ev.ts, done: false};
-      if (doneMap[id]) finishTool(doneMap[id]);  // re-render (e.g. language switch) keeps completed state
+      var r = {row: row, ic: ic, dur: dur, wrap: wrap, ts: ev.ts, done: false};
+      if (!standalone) toolRows[id] = r;           // drawer copies are rebuilt from doneMap and never registered
+      if (doneMap[id]) applyDone(r, doneMap[id]);  // re-render (language switch, drawer) keeps completed state
     }
     return wrap;
   }
   function finishTool(ev) {
     var id = ev.payload && ev.payload.tool_use_id, r = id && toolRows[id];
     if (!r || r.done) return;
+    applyDone(r, ev);
+  }
+  function applyDone(r, ev) {
     r.done = true;
     var failed = ev.status === "fail";
     r.row.classList.remove("running");
@@ -852,9 +895,9 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     }
   }
 
-  function renderEvent(ev) {
+  function renderEvent(ev, standalone) {
     if (ev.type === "chat") return renderChat(ev);
-    if (ev.type === "tool_use") return renderTool(ev);
+    if (ev.type === "tool_use") return renderTool(ev, standalone);
     var wrap = el("div", "msg s-" + (ev.status || "info") + " t-" + ev.type);
     var av = el("div", "av", (ev.from || "?").charAt(0).toUpperCase());
     av.style.background = hue(ev.from);
@@ -949,6 +992,9 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     var sub = el("div", "rsub"); var rs = el("div", "rs", ""); var rnow = el("div", "rnow", "");
     sub.appendChild(rs); sub.appendChild(rnow); row.appendChild(sub);
     row.appendChild(el("div", "bar"));
+    row.tabIndex = 0; row.setAttribute("role", "button");
+    row.addEventListener("click", function () { openAgent(name); });
+    row.addEventListener("keydown", function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openAgent(name); } });
     $("roster").appendChild(row);
     return (rosterRows[name] = {row: row, rs: rs, rnow: rnow, rn: rn});
   }
@@ -1008,6 +1054,14 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
         prevStatus[name] = v.status;
       }
     });
+    if (selAgent) {
+      var dp = $("dpill");
+      if (dp) {
+        var dv = agentView(selAgent, now);
+        dp.className = "dpill " + dv.status;
+        dp.textContent = dv.status === "idle" ? t("ns_idle") : pillText(dv, now);
+      }
+    }
     // hub + flowing edges
     var hub = nodeEls["squad-mcp"];
     hub.g.classList.toggle("ns-working", anyWorkerWorking);
@@ -1027,7 +1081,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     });
     // KPI + typing indicator
     setKpi("s-act", workersActive); $("k-act").classList.toggle("has", workersActive > 0);
-    var show = thinkers.length && (tab === "all" || tab === "chat");
+    var show = thinkers.length && !selAgent && (tab === "all" || tab === "chat");
     typingEl.classList.toggle("on", !!show);
     if (show) { $("typingtxt").textContent = t("typing", thinkers[0]); if (nearBottom()) feed.scrollTop = feed.scrollHeight; }
   }
@@ -1087,6 +1141,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     if (ev.type === "failover") counts.fo++;
     if (ev.status === "blocked") counts.bl++;
 
+    indexAgentLog(ev);
     applyState(ev);
     if (ev.type === "tool_done") { if (ev.payload && ev.payload.tool_use_id) doneMap[ev.payload.tool_use_id] = ev; finishTool(ev); if (live) scheduleView(); updateStats(); return; }
 
@@ -1101,6 +1156,19 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
 
     if (live && passes(ev, true)) animate(ev);
     scheduleView(); updateStats(); scheduleShown();
+  }
+
+  function indexAgentLog(ev) {
+    if (ev.type === "tool_done") {            // completion is shown on the tool row (via doneMap), not as its own entry
+      if (selAgent && ev.from === selAgent) scheduleDrawer();
+      return;
+    }
+    [ev.from, ev.to].forEach(function (n, i) {
+      if (!n || n === "tools" || (i === 1 && n === ev.from)) return;
+      var a = agentLog[n] || (agentLog[n] = []);
+      a.push(ev); if (a.length > 400) a.shift();
+      if (n === selAgent) scheduleDrawer();
+    });
   }
 
   function animate(ev) {
@@ -1247,6 +1315,116 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     if (rep.estimated_events) box.appendChild(el("div", "note", t("tok_est", rep.estimated_events)));
   }
 
+  /* ---------- agent drawer ---------- */
+  var ROLE = {
+    "user": {en: "The operator (you). Your messages go to the dispatcher.", tr: "Operatör (sen). Mesajların dispatcher'a gider.", model: "-", perms: {en: "-", tr: "-"}},
+    "squad-dispatcher": {en: "Front door. Classifies each request, answers small ones itself, delegates the rest to specialists, workers or Opus agents, and reports back.", tr: "Ön kapı. İsteği sınıflandırır, küçükleri kendisi yapar, gerisini uzmanlara, işçilere veya Opus ajanlarına verir ve sana raporlar.", model: "Sonnet", perms: {en: "small edits (<=45 lines), delegation", tr: "küçük düzenlemeler (<=45 satır), görev verme"}},
+    "architect-lead": {en: "Opus session lead (claude-squad --opus). Designs contracts and runs parallel waves.", tr: "Opus oturum lideri (claude-squad --opus). Sözleşme tasarlar, paralel dalgaları yürütür.", model: "Opus", perms: {en: "writes only .ai/** contracts", tr: "yalnızca .ai/** sözleşmeleri yazar"}},
+    "oracle-architect": {en: "Principal architect for complex, multi-layer or security-sensitive designs and escalated failures.", tr: "Karmaşık, çok katmanlı veya güvenlik hassas tasarımlar ve yükseltilmiş hatalar için baş mimar.", model: "Opus", perms: {en: "writes .ai/**, docs/adr/**, docs/specs/**", tr: ".ai/**, docs/adr/**, docs/specs/** yazar"}},
+    "adversarial-reviewer": {en: "Read-only final auditor of the diff: scope, tests, security, SonarQube.", tr: "Diff'in salt okunur son denetçisi: kapsam, test, güvenlik, SonarQube.", model: "Opus", perms: {en: "read-only (.ai/specs notes)", tr: "salt okunur (.ai/specs notları)"}},
+    "repo-cartographer": {en: "Maps the repository structure into context documents.", tr: "Repo yapısını bağlam dokümanlarına çıkarır.", model: "Gemini", perms: {en: "writes .ai/context/** only", tr: "yalnızca .ai/context/** yazar"}},
+    "core-implementer": {en: "Surgical backend/core implementation inside the locked contract.", tr: "Kilitli sözleşme içinde cerrahi backend/çekirdek kod yazar.", model: "GLM", perms: {en: "only allowed_paths of the contract", tr: "yalnızca sözleşmenin allowed_paths yolları"}},
+    "ui-specialist": {en: "Frontend implementation (components, styles, state).", tr: "Frontend geliştirme (bileşen, stil, durum).", model: "Gemini", perms: {en: "frontend files only", tr: "yalnızca frontend dosyaları"}},
+    "qa-engineer": {en: "Writes and runs tests, reports results; never edits production code.", tr: "Test yazar ve çalıştırır, sonuç raporlar; üretim koduna dokunmaz.", model: "GLM", perms: {en: "test files only", tr: "yalnızca test dosyaları"}},
+    "researcher": {en: "Read-only investigator: code, tickets, logs, web. Returns a short evidence-first report.", tr: "Salt okunur araştırmacı: kod, ticket, log, web. Kısa, kanıt öncelikli rapor döner.", model: "Sonnet", perms: {en: "read-only", tr: "salt okunur"}},
+    "debugger": {en: "Finds the root cause of failures with evidence and proposes a minimal fix.", tr: "Hataların kök nedenini kanıtla bulur, minimal düzeltme önerir.", model: "Sonnet", perms: {en: "notes in .ai/notes/** only", tr: "yalnızca .ai/notes/** notları"}},
+    "browser-tester": {en: "Verifies pages, links and UI flows in a real browser (playwright-cli).", tr: "Sayfa, link ve UI akışlarını gerçek tarayıcıda doğrular (playwright-cli).", model: "Sonnet", perms: {en: "artifacts only (.playwright-cli, temp)", tr: "yalnızca artefaktlar (.playwright-cli, temp)"}},
+    "doc-writer": {en: "Writes and updates documentation, plans and ADRs from verified facts.", tr: "Doğrulanmış bilgiyle doküman, plan ve ADR yazar/günceller.", model: "Sonnet", perms: {en: "documentation files only", tr: "yalnızca dokümantasyon dosyaları"}},
+    "devops-engineer": {en: "Pipelines, Docker, IaC and cloud diagnostics; never changes shared/production state.", tr: "Pipeline, Docker, IaC ve cloud teşhisi; paylaşılan/üretim durumunu asla değiştirmez.", model: "Sonnet", perms: {en: "infra/pipeline files only", tr: "yalnızca altyapı/pipeline dosyaları"}},
+    "external-claude": {en: "A Claude session started by a skill or script from the squad session (outside the squad's rules).", tr: "Bir skill ya da betiğin squad oturumundan başlattığı Claude oturumu (squad kuralları dışında).", model: "-", perms: {en: "its own settings", tr: "kendi ayarları"}},
+    "squad-mcp": {en: "The hub: contract creation, parallel waves and worker runs (GLM / Gemini / Claude fallback).", tr: "Merkez: sözleşme oluşturma, paralel dalgalar ve işçi çalıştırma (GLM / Gemini / Claude yedek).", model: "-", perms: {en: "-", tr: "-"}}
+  };
+  var drawer = $("drawer");
+  function openAgent(name) {
+    if (name === "tools") return;                 // shared by every agent: nothing agent-specific to show
+    if (selAgent === name) { closeAgent(); return; }
+    selAgent = name; drawerFilter = "all";
+    Object.keys(nodeEls).forEach(function (k) { nodeEls[k].g.classList.toggle("sel", k === name); });
+    Object.keys(rosterRows).forEach(function (k) { rosterRows[k].row.classList.toggle("sel", k === name); });
+    drawer.hidden = false;
+    renderDrawer();
+  }
+  function closeAgent() {
+    selAgent = "";
+    Object.keys(nodeEls).forEach(function (k) { nodeEls[k].g.classList.remove("sel"); });
+    Object.keys(rosterRows).forEach(function (k) { rosterRows[k].row.classList.remove("sel"); });
+    drawer.hidden = true;
+  }
+  document.addEventListener("keydown", function (e) { if (e.key === "Escape" && selAgent) closeAgent(); });
+  function scheduleDrawer() { if (selAgent && !drawerTimer) drawerTimer = setTimeout(function () { drawerTimer = null; renderDrawer(true); }, 250); }
+  function drawerCat(ev) {
+    if (ev.type === "tool_use") return "tools";
+    if (ev.type === "chat" || ev.type === "result") return "msgs";
+    return "deleg";
+  }
+  function renderDrawer(keepScroll) {
+    if (!selAgent) return;
+    var name = selAgent, info = ROLE[name] || {en: "", tr: "", model: "-", perms: {en: "-", tr: "-"}};
+    var body0 = drawer.querySelector(".dbody"), st0 = body0 ? body0.scrollTop : 0;
+    drawer.textContent = "";
+    var now = Date.now() / 1000, v = agentView(name, now);
+    var log = (agentLog[name] || []).filter(function (ev) { return !selSession || inSession(ev, selSession); });
+
+    var head = el("div", "dh");
+    var av = el("div", "av"); av.setAttribute("aria-hidden", "true");
+    if (name === "user") av.appendChild(icon("i-user")); else av.textContent = name.charAt(0).toUpperCase();
+    av.style.background = hue(name);
+    head.appendChild(av);
+    var tt = el("div", "tt"); tt.appendChild(el("b", "", name));
+    var model = v.model || (info.model !== "-" ? info.model : "");
+    tt.appendChild(el("small", "", model));
+    head.appendChild(tt);
+    var pill = el("span", "dpill " + v.status, v.status === "idle" ? t("ns_idle") : pillText(v, now)); pill.id = "dpill";
+    head.appendChild(pill);
+    var close = el("button", "btn", ""); close.type = "button"; close.setAttribute("aria-label", t("dr_close")); close.appendChild(icon("i-x"));
+    close.addEventListener("click", closeAgent); head.appendChild(close);
+    drawer.appendChild(head);
+
+    var body = el("div", "dbody");
+    var about = el("div", "dsec"); about.appendChild(el("h4", "", t("dr_about")));
+    about.appendChild(el("div", "dabout", info[lang] || info.en || ""));
+    var meta = el("div", "dmeta");
+    if (info.model && info.model !== "-") meta.appendChild(el("span", "badge " + modelClass(info.model), info.model));
+    meta.appendChild(el("span", "badge", t("dr_perms") + ": " + (info.perms ? (info.perms[lang] || info.perms.en) : "-")));
+    about.appendChild(meta);
+    body.appendChild(about);
+
+    if (v.status === "working" || v.status === "thinking") {
+      var live = el("div", "dsec"); live.appendChild(el("h4", "", t("dr_now")));
+      live.appendChild(el("div", "dnow", v.now || (v.status === "thinking" ? t("ns_thinking") : t("ns_working"))));
+      body.appendChild(live);
+    }
+
+    var cnt = {tools: 0, fail: 0, blocked: 0, deleg: 0, msgs: 0};
+    log.forEach(function (ev) {
+      if (ev.type === "tool_use") { cnt.tools++; if (ev.status === "blocked") cnt.blocked++; var d = ev.payload && doneMap[ev.payload.tool_use_id]; if (d && d.status === "fail") cnt.fail++; }
+      else if (ev.type === "delegate" || ev.type === "worker_start" || ev.type === "dispatch") cnt.deleg++;
+      else if (ev.type === "chat" || ev.type === "result") cnt.msgs++;
+    });
+    var u = usageScoped && usageScoped.by_agent && usageScoped.by_agent[name];
+    var stats = el("div", "dsec"); stats.appendChild(el("h4", "", t("dr_stats")));
+    var grid = el("div", "dstats");
+    function stat(label, val) { var c = el("div", "dstat"); c.appendChild(el("b", "", String(val))); c.appendChild(el("span", "", label)); grid.appendChild(c); }
+    stat(t("dr_tools"), cnt.tools); stat(t("dr_failed"), cnt.fail + cnt.blocked); stat(t("dr_msgs"), cnt.msgs);
+    stat(t("dr_deleg"), cnt.deleg); stat(t("dr_units"), u ? fmtTok(u.units) : "-"); stat(t("dr_out"), u ? fmtTok(u.out) : "-");
+    stats.appendChild(grid); body.appendChild(stats);
+
+    var act = el("div", "dsec"); act.appendChild(el("h4", "", t("dr_activity") + " (" + log.length + ")"));
+    var chips = el("div", "dchips");
+    [["all", "dr_all"], ["tools", "dr_tools"], ["msgs", "dr_msgs"], ["deleg", "dr_deleg"]].forEach(function (c) {
+      var b = el("button", "btn", t(c[1])); b.type = "button"; b.setAttribute("aria-pressed", String(drawerFilter === c[0]));
+      b.addEventListener("click", function () { drawerFilter = c[0]; renderDrawer(); }); chips.appendChild(b);
+    });
+    act.appendChild(chips);
+    var list = el("div", "dlist");
+    var shown = log.filter(function (ev) { return drawerFilter === "all" || drawerCat(ev) === drawerFilter; }).slice(-120).reverse();
+    if (!shown.length) list.appendChild(el("div", "hint", t("dr_empty")));
+    shown.forEach(function (ev) { list.appendChild(renderEvent(ev, true)); });
+    act.appendChild(list); body.appendChild(act);
+    drawer.appendChild(body);
+    if (keepScroll) body.scrollTop = st0;
+  }
+
   /* ---------- worker providers ---------- */
   var PROV_NAME = {glm: "GLM", gemini: "Gemini", claude: "Claude"}, provDown = {};
   function renderProviders(st) {
@@ -1302,7 +1480,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     var keep = document.activeElement && document.activeElement.closest && document.activeElement.closest("#sessions");
     box.textContent = "";
     $("sess-count").textContent = sessions.length;
-    box.appendChild(sessCard(t("all_sessions"), [t("events_n", counts.ev), ""], t("combined"), "idle", !selSession, function () { selSession = ""; renderSessions(); applyFilters(); fetchUsage(); }));
+    box.appendChild(sessCard(t("all_sessions"), [t("events_n", counts.ev), ""], t("combined"), "idle", !selSession, function () { selSession = ""; renderSessions(); applyFilters(); fetchUsage(); scheduleDrawer(); }));
     sessions.forEach(function (se) {
       var n = 0, last = 0;
       lastSeen.forEach(function (ev) { if (inSession(ev, se.repo_path)) { n++; if (ev.ts > last) last = ev.ts; } });
@@ -1311,7 +1489,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
         [se.persona, busy ? t("active") : t("idle")],
         t("up", fmtAge(now - se.started)) + " · " + t("events_n", n) + (last ? " · " + t("ago", fmtAge(now - last)) : ""),
         busy ? "busy" : "idle", selSession === se.repo_path,
-        function () { selSession = (selSession === se.repo_path) ? "" : se.repo_path; renderSessions(); applyFilters(); fetchUsage(); },
+        function () { selSession = (selSession === se.repo_path) ? "" : se.repo_path; renderSessions(); applyFilters(); fetchUsage(); scheduleDrawer(); },
         se.repo_path + " (pid " + se.pid + ")", sessionCtx(se.repo_path, se.started)));
     });
     if (!sessions.length) box.appendChild(el("div", "hint", t("no_sessions")));
@@ -1342,6 +1520,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     });
     renderSessions(); applyFilters(); updateView();
     if (tab === "tokens") renderTokens();
+    if (selAgent) renderDrawer();
   }
   $("b-lang").addEventListener("click", function () {
     lang = lang === "en" ? "tr" : "en";
