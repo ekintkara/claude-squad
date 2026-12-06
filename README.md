@@ -59,6 +59,7 @@ claude-squad --ui-only   # yalnızca dashboard sunucusu (önde çalışır, Ctrl
 * Adres: `http://127.0.0.1:8765/` (yalnızca localhost; port için `SQUAD_UI_PORT`).
 * Canlı topoloji (kullanıcı, Claude ajanları, `squad-mcp`, Gemini/GLM işçileri), sohbet tarzı konuşma akışı (tıklayınca `prompt` / `plan` / `stdout_tail`), `tool_use` gizleme, repo/task filtresi, failover ve guardrail-blok uyarıları.
 * Veri: `~/.claude/squad-telemetry/events.jsonl` (NDJSON, 5 MB'de `events.prev.jsonl`'e döner; dizin için `SQUAD_TELEMETRY_DIR`). Kapatmak için `SQUAD_TELEMETRY_DISABLED=1`.
+* Dil: arayüz Türkçe/İngilizce destekler; tarayıcı dilinden otomatik seçilir, sağ üstteki `EN`/`TR` düğmesiyle değişir (seçim tarayıcıda saklanır).
 * Maliyet: **0 token**. Olaylar yerel dosyaya yazılır; sunucu yalnızca Python stdlib kullanır.
 * Bilinen sınırlar: Claude içinde başlatılan alt ajanların araç olayları miras alınan `SQUAD_ACTIVE_PERSONA` yüzünden `squad-dispatcher` adıyla görünür; OpenCode/Gemini işçilerinin kendi araç çağrıları yalnızca `worker_start` / `worker_end` / `result` olarak izlenir.
 

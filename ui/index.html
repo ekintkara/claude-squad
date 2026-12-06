@@ -172,6 +172,7 @@ aside{border-right:1px solid var(--line);background:var(--s1)}
     <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z"/></symbol>
     <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
     <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></symbol>
     <symbol id="i-term" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 10 3 2-3 2M13 15h4"/></symbol>
   </defs>
 </svg>
@@ -179,48 +180,49 @@ aside{border-right:1px solid var(--line);background:var(--s1)}
 <header>
   <div class="brand">
     <div class="logo" aria-hidden="true"><svg class="i" style="width:16px;height:16px"><use href="#i-hub"/></svg></div>
-    <div><h1>Squad Mission Control</h1><small>live agent traffic · local · 0 tokens</small></div>
+    <div><h1>Squad Mission Control</h1><small data-i18n="tagline">live agent traffic · local · 0 tokens</small></div>
   </div>
   <div class="conn wait" id="conn" role="status"><i></i><span id="conntxt">connecting…</span></div>
-  <div class="kpis" role="group" aria-label="Live counters">
-    <div class="kpi"><b id="s-ev">0</b><span>events</span></div>
-    <div class="kpi k-live" id="k-act"><b id="s-act">0</b><span>active workers</span></div>
-    <div class="kpi k-fo" id="k-fo"><b id="s-fo">0</b><span>failovers</span></div>
-    <div class="kpi k-bl" id="k-bl"><b id="s-bl">0</b><span>blocked</span></div>
+  <button class="btn" id="b-lang" type="button" aria-label="Language / Dil"><svg class="i"><use href="#i-globe"/></svg><span id="langlbl">EN</span></button>
+  <div class="kpis" role="group" data-i18n-aria="kpis_aria" aria-label="Live counters">
+    <div class="kpi"><b id="s-ev">0</b><span data-i18n="k_events">events</span></div>
+    <div class="kpi k-live" id="k-act"><b id="s-act">0</b><span data-i18n="k_active">active workers</span></div>
+    <div class="kpi k-fo" id="k-fo"><b id="s-fo">0</b><span data-i18n="k_fo">failovers</span></div>
+    <div class="kpi k-bl" id="k-bl"><b id="s-bl">0</b><span data-i18n="k_bl">blocked</span></div>
   </div>
-  <div class="models" id="models" aria-label="Models seen"></div>
+  <div class="models" id="models" data-i18n-aria="models_aria" aria-label="Models seen"></div>
 </header>
 
 <div class="shell">
-  <aside aria-label="Sessions">
-    <div class="ph"><span>Sessions</span><em id="sess-count">0</em></div>
+  <aside data-i18n-aria="sessions" aria-label="Sessions">
+    <div class="ph"><span data-i18n="sessions">Sessions</span><em id="sess-count">0</em></div>
     <div id="sessions"></div>
   </aside>
 
-  <section class="stage" aria-label="Agent topology">
+  <section class="stage" data-i18n-aria="topo_sec" aria-label="Agent topology">
     <div id="topo">
       <div id="alerts" role="alert" aria-live="assertive"></div>
-      <svg id="svg" viewBox="0 0 920 560" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Live topology of agents, hub and workers"></svg>
+      <svg id="svg" viewBox="0 0 920 560" preserveAspectRatio="xMidYMid meet" role="img" data-i18n-aria="topo_aria" aria-label="Live topology of agents, hub and workers"></svg>
     </div>
     <div class="legend">
       <span><i style="background:var(--claude)"></i>Claude</span>
       <span><i style="background:var(--gemini)"></i>Gemini</span>
       <span><i style="background:var(--glm)"></i>GLM</span>
-      <span><i style="background:var(--hub)"></i>squad-mcp hub</span>
+      <span><i style="background:var(--hub)"></i><span data-i18n="legend_hub">squad-mcp hub</span></span>
     </div>
   </section>
 
-  <section class="convo" aria-label="Conversation">
-    <div class="ph"><span>Conversation</span><em id="shown">0 shown</em></div>
+  <section class="convo" data-i18n-aria="conversation" aria-label="Conversation">
+    <div class="ph"><span data-i18n="conversation">Conversation</span><em id="shown">0 shown</em></div>
     <div class="tools">
-      <select id="f-repo" aria-label="Filter by repo"><option value="">All repos</option></select>
-      <select id="f-task" aria-label="Filter by task"><option value="">All tasks</option></select>
-      <input type="search" id="f-q" placeholder="Search…" aria-label="Search events">
-      <button class="btn" id="b-tools" aria-pressed="true" title="Show or hide tool call rows"><svg class="i"><use href="#i-wrench"/></svg>Tool calls</button>
-      <button class="btn" id="b-clear" title="Clear the view (data on disk is kept)"><svg class="i"><use href="#i-trash"/></svg>Clear</button>
+      <select id="f-repo" data-i18n-aria="repo_aria" aria-label="Filter by repo"><option value="" data-i18n="all_repos">All repos</option></select>
+      <select id="f-task" data-i18n-aria="task_aria" aria-label="Filter by task"><option value="" data-i18n="all_tasks">All tasks</option></select>
+      <input type="search" id="f-q" data-i18n-ph="search" placeholder="Search…" data-i18n-aria="search_aria" aria-label="Search events">
+      <button class="btn" id="b-tools" aria-pressed="true" data-i18n-title="tool_title" title="Show or hide tool call rows"><svg class="i"><use href="#i-wrench"/></svg><span data-i18n="tool_calls">Tool calls</span></button>
+      <button class="btn" id="b-clear" data-i18n-title="clear_title" title="Clear the view (data on disk is kept)"><svg class="i"><use href="#i-trash"/></svg><span data-i18n="clear">Clear</span></button>
     </div>
     <div id="feed" aria-live="off">
-      <div class="empty" id="empty"><svg class="i"><use href="#i-chat"/></svg><div>Waiting for events.<br>Start a session with <code>claude-squad</code> and the conversation appears here.</div></div>
+      <div class="empty" id="empty"><svg class="i"><use href="#i-chat"/></svg><div><span data-i18n="empty1">Waiting for events.</span><br><span data-i18n="empty2">Start a session with</span> <code>claude-squad</code> <span data-i18n="empty3">and the conversation appears here.</span></div></div>
     </div>
   </section>
 </div>
@@ -229,6 +231,59 @@ aside{border-right:1px solid var(--line);background:var(--s1)}
 (function () {
   "use strict";
   var SVGNS = "http://www.w3.org/2000/svg";
+
+  /* ---------- i18n ---------- */
+  var I18N = {
+    en: {
+      tagline: "live agent traffic · local · 0 tokens", kpis_aria: "Live counters", models_aria: "Models seen",
+      k_events: "events", k_active: "active workers", k_fo: "failovers", k_bl: "blocked",
+      sessions: "Sessions", conversation: "Conversation", topo_sec: "Agent topology",
+      topo_aria: "Live topology of agents, hub and workers", legend_hub: "squad-mcp hub",
+      repo_aria: "Filter by repo", task_aria: "Filter by task", search_aria: "Search events",
+      all_repos: "All repos", all_tasks: "All tasks", search: "Search…",
+      tool_calls: "Tool calls", tool_title: "Show or hide tool call rows",
+      clear: "Clear", clear_title: "Clear the view (data on disk is kept)",
+      empty1: "Waiting for events.", empty2: "Start a session with", empty3: "and the conversation appears here.",
+      c_connecting: "connecting…", c_reconnecting: "reconnecting…", c_live: "live", c_down: "disconnected — retrying",
+      shown: "{0} shown", z_claude: "Claude agents", z_hub: "Hub", z_workers: "Workers", working: "working",
+      operator: "operator", all_sessions: "All sessions", combined: "combined view", events_n: "{0} events",
+      active: "active", idle: "idle", up: "up {0}", ago: "{0} ago", no_sessions: "No claude-squad session registered yet.",
+      u_s: "s", u_m: "m", u_h: "h",
+      st_ok: "ok", st_fail: "failed", st_warn: "warning", st_blocked: "blocked", st_working: "working",
+      ty_dispatch: "dispatch", ty_contract: "contract", ty_worker_start: "worker start", ty_worker_end: "worker end",
+      ty_failover: "failover", ty_result: "result", ty_tool_use: "tool use",
+      d_prompt: "prompt", d_plan: "plan", d_stdout_tail: "stdout tail", d_stderr_tail: "stderr tail", d_payload: "payload", d_meta: "meta",
+      al_blocked: "Guardrail blocked: ", al_failover: "Failover: ", lang_next: "TR"
+    },
+    tr: {
+      tagline: "canlı ajan trafiği · yerel · 0 token", kpis_aria: "Canlı sayaçlar", models_aria: "Görülen modeller",
+      k_events: "olay", k_active: "aktif işçi", k_fo: "yedeğe geçiş", k_bl: "engellenen",
+      sessions: "Oturumlar", conversation: "Konuşma", topo_sec: "Ajan topolojisi",
+      topo_aria: "Ajanların, merkezin ve işçilerin canlı topolojisi", legend_hub: "squad-mcp merkezi",
+      repo_aria: "Repoya göre filtrele", task_aria: "Göreve göre filtrele", search_aria: "Olaylarda ara",
+      all_repos: "Tüm repolar", all_tasks: "Tüm görevler", search: "Ara…",
+      tool_calls: "Araç çağrıları", tool_title: "Araç çağrısı satırlarını göster veya gizle",
+      clear: "Temizle", clear_title: "Görünümü temizle (diskteki veri korunur)",
+      empty1: "Olay bekleniyor.", empty2: "Bir oturum başlat:", empty3: "— konuşma burada görünecek.",
+      c_connecting: "bağlanıyor…", c_reconnecting: "yeniden bağlanıyor…", c_live: "canlı", c_down: "bağlantı koptu — yeniden deneniyor",
+      shown: "{0} gösteriliyor", z_claude: "Claude ajanları", z_hub: "Merkez", z_workers: "İşçiler", working: "çalışıyor",
+      operator: "operatör", all_sessions: "Tüm oturumlar", combined: "birleşik görünüm", events_n: "{0} olay",
+      active: "aktif", idle: "boşta", up: "{0} açık", ago: "{0} önce", no_sessions: "Henüz kayıtlı claude-squad oturumu yok.",
+      u_s: "sn", u_m: "dk", u_h: "sa",
+      st_ok: "tamam", st_fail: "başarısız", st_warn: "uyarı", st_blocked: "engellendi", st_working: "çalışıyor",
+      ty_dispatch: "görev gönderimi", ty_contract: "sözleşme", ty_worker_start: "işçi başladı", ty_worker_end: "işçi bitti",
+      ty_failover: "yedeğe geçiş", ty_result: "sonuç", ty_tool_use: "araç kullanımı",
+      d_prompt: "görev metni (prompt)", d_plan: "plan", d_stdout_tail: "çıktı sonu", d_stderr_tail: "hata çıktısı", d_payload: "yük", d_meta: "meta",
+      al_blocked: "Guardrail engelledi: ", al_failover: "Yedeğe geçildi: ", lang_next: "EN"
+    }
+  };
+  var lang = "en";
+  try { lang = localStorage.getItem("squad-ui-lang") || ""; } catch (e) {}
+  if (lang !== "en" && lang !== "tr") lang = ((navigator.language || "en").toLowerCase().indexOf("tr") === 0) ? "tr" : "en";
+  function t(k, a) {
+    var s = (I18N[lang] && I18N[lang][k]) || I18N.en[k] || k;
+    return a === undefined ? s : s.replace("{0}", a);
+  }
   var MAX_DOM = 1500;
   var REDUCED = window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
   var C = {claude: "#e2a977", gemini: "#8cb4f6", glm: "#62d0c1", mcp: "#b9a2f4", user: "#9aa3b8", tools: "#9aa3b8"};
@@ -274,13 +329,14 @@ aside{border-right:1px solid var(--line);background:var(--s1)}
   function kcolor(kind) { return C[kind] || C.user; }
   function wOf(n) { return n.w || NW; }
 
-  function zone(x, y, w, h, label) {
+  var i18nSvg = [];  // [element, key] pairs re-translated on language switch
+  function zone(x, y, w, h, key) {
     mk("rect", {x: x, y: y, width: w, height: h, "class": "zone"}, svg);
-    mk("text", {x: x + 16, y: y + 22, "class": "zlabel"}, svg, label);
+    i18nSvg.push([mk("text", {x: x + 16, y: y + 22, "class": "zlabel"}, svg, t(key)), key]);
   }
-  zone(150, 20, 240, 520, "Claude agents");
-  zone(410, 20, 180, 520, "Hub");
-  zone(660, 20, 250, 520, "Workers");
+  zone(150, 20, 240, 520, "z_claude");
+  zone(410, 20, 180, 520, "z_hub");
+  zone(660, 20, 250, 520, "z_workers");
 
   var gEdges = mk("g", {}, svg), gNodes = mk("g", {}, svg), gPkts = mk("g", {}, svg);
   EDGES.forEach(function (e) {
@@ -302,8 +358,9 @@ aside{border-right:1px solid var(--line);background:var(--s1)}
     mk("use", {href: "#" + n.icon}, ic);
     mk("text", {x: -w / 2 + 38, y: -3, "class": "nm"}, g, n.label.length > 19 ? n.label.slice(0, 18) + "…" : n.label);
     var sub = mk("text", {x: -w / 2 + 38, y: 12, "class": "sub"}, g, n.sub);
-    mk("text", {x: w / 2 - 10, y: -NH / 2 + 15, "class": "st", "text-anchor": "end"}, g, "working");
+    i18nSvg.push([mk("text", {x: w / 2 - 10, y: -NH / 2 + 15, "class": "st", "text-anchor": "end"}, g, t("working")), "working"]);
     mk("rect", {x: -w / 2 - 3, y: -NH / 2 - 3, width: w + 6, height: NH + 6, rx: 14, "class": "ring"}, g);
+    if (id === "user") i18nSvg.push([sub, "operator"]);
     nodeEls[id] = {g: g, sub: sub, base: n.sub, working: 0, seen: !DIM_UNTIL_SEEN[id]};
   });
 
@@ -435,7 +492,7 @@ aside{border-right:1px solid var(--line);background:var(--s1)}
       d.el.style.display = ok ? "" : "none";
       if (ok) shown++;
     });
-    $("shown").textContent = shown + " shown";
+    $("shown").textContent = t("shown", shown);
   }
   fRepo.addEventListener("change", applyFilters);
   fTask.addEventListener("change", applyFilters);
@@ -452,13 +509,13 @@ aside{border-right:1px solid var(--line);background:var(--s1)}
     var box = el("div", "detail"), p = ev.payload || {}, rest = {}, has = false;
     PRIMARY.forEach(function (k) {
       if (p[k] !== undefined && p[k] !== null && p[k] !== "") {
-        box.appendChild(el("h4", "", k.replace("_", " ")));
+        box.appendChild(el("h4", "", t("d_" + k)));
         box.appendChild(el("pre", "", fmtVal(p[k])));
       }
     });
     Object.keys(p).forEach(function (k) { if (PRIMARY.indexOf(k) < 0) { rest[k] = p[k]; has = true; } });
-    if (has) { box.appendChild(el("h4", "", "payload")); box.appendChild(el("pre", "", fmtVal(rest))); }
-    box.appendChild(el("h4", "", "meta"));
+    if (has) { box.appendChild(el("h4", "", t("d_payload"))); box.appendChild(el("pre", "", fmtVal(rest))); }
+    box.appendChild(el("h4", "", t("d_meta")));
     box.appendChild(el("pre", "", fmtVal({id: ev.id, pid: ev.pid, repo: ev.repo_path || ev.repo, task: ev.task, model: ev.model, status: ev.status})));
     return box;
   }
@@ -474,8 +531,7 @@ aside{border-right:1px solid var(--line);background:var(--s1)}
   var STATUS_LABEL = {ok: "ok", fail: "failed", warn: "warning", blocked: "blocked", working: "working"};
   function statusTag(ev) {
     if (!STATUS_LABEL[ev.status]) return null;
-    var t = el("span", "tag st-" + ev.status, STATUS_LABEL[ev.status]);
-    return t;
+    return el("span", "tag st-" + ev.status, t("st_" + ev.status));
   }
 
   function renderEvent(ev) {
@@ -503,7 +559,7 @@ aside{border-right:1px solid var(--line);background:var(--s1)}
       var to = el("span", "to"); to.appendChild(icon("i-arrow")); to.appendChild(el("span", "who", ev.to));
       to.lastChild.style.color = hue(ev.to); top.appendChild(to);
     }
-    top.appendChild(el("span", "tag", (ev.type || "event").replace("_", " ")));
+    top.appendChild(el("span", "tag", I18N.en["ty_" + ev.type] ? t("ty_" + ev.type) : (ev.type || "event").replace("_", " ")));
     var st = statusTag(ev); if (st && ev.status !== "ok" && ev.status !== "working") top.appendChild(st);
     if (ev.model) top.appendChild(el("span", "badge " + modelClass(ev.model), ev.model));
     var tm = el("time", "", ev.iso || ""); top.appendChild(tm);
@@ -545,7 +601,7 @@ aside{border-right:1px solid var(--line);background:var(--s1)}
     shownTimer = setTimeout(function () {
       shownTimer = null; var n = 0;
       dom.forEach(function (d) { if (d.el.style.display !== "none") n++; });
-      $("shown").textContent = n + " shown";
+      $("shown").textContent = t("shown", n);
     }, 200);
   }
 
@@ -591,13 +647,13 @@ aside{border-right:1px solid var(--line);background:var(--s1)}
       if (NODES[from]) pulse(from, blocked ? "alert" : "flash", blocked ? 1500 : 320);
       if (blocked) {
         pulse("tools", "alert", 1500);
-        alertBanner("blocked", "Guardrail blocked: " + (ev.headline || "") + (ev.payload && ev.payload.reason ? " — " + ev.payload.reason : ""));
+        alertBanner("blocked", t("al_blocked") + (ev.headline || "") + (ev.payload && ev.payload.reason ? " — " + ev.payload.reason : ""));
       }
       return;
     }
     if (ev.type === "failover") {
       pulse(from, "warn", 2400);
-      alertBanner("failover", "Failover: " + (from || "") + " → " + (ev.model || "Gemini") + (ev.headline ? " — " + ev.headline : ""));
+      alertBanner("failover", t("al_failover") + (from || "") + " → " + (ev.model || "Gemini") + (ev.headline ? " — " + ev.headline : ""));
       if (NODES[from]) animatePacket("squad-mcp", from, "#f2b45c", "warn");
       return;
     }
@@ -609,7 +665,8 @@ aside{border-right:1px solid var(--line);background:var(--s1)}
   }
 
   /* ---------- connectivity ---------- */
-  function setConn(state, text) { $("conn").className = "conn " + state; $("conntxt").textContent = text; }
+  var connKey = "c_connecting";
+  function setConn(state, key) { connKey = key; $("conn").className = "conn " + state; $("conntxt").textContent = t(key); }
   var es = null, retry = 0, historyLoaded = false;
   function loadHistory() {
     return fetch("/api/history?n=800", {cache: "no-store"}).then(function (r) { return r.json(); }).then(function (arr) {
@@ -618,12 +675,12 @@ aside{border-right:1px solid var(--line);background:var(--s1)}
     }).catch(function () {});
   }
   function connect() {
-    setConn("wait", retry ? "reconnecting…" : "connecting…");
+    setConn("wait", retry ? "c_reconnecting" : "c_connecting");
     es = new EventSource("/events");
-    es.onopen = function () { retry = 0; setConn("on", "live"); loadHistory(); };
+    es.onopen = function () { retry = 0; setConn("on", "c_live"); loadHistory(); };
     es.onmessage = function (m) { try { ingest(JSON.parse(m.data), historyLoaded); } catch (e) {} };
     es.onerror = function () {
-      setConn("", "disconnected — retrying");
+      setConn("", "c_down");
       if (es) { es.close(); es = null; }
       retry++;
       setTimeout(connect, Math.min(1000 * Math.pow(1.6, retry), 8000));
@@ -632,15 +689,15 @@ aside{border-right:1px solid var(--line);background:var(--s1)}
   $("b-clear").addEventListener("click", function () {
     dom.forEach(function (d) { if (d.el.parentNode) d.el.parentNode.removeChild(d.el); });
     dom = []; counts = {ev: 0, fo: 0, bl: 0}; models = {}; renderModels(); updateStats();
-    $("shown").textContent = "0 shown";
+    $("shown").textContent = t("shown", 0);
   });
 
   /* ---------- sessions ---------- */
   function fmtAge(sec) {
     sec = Math.max(0, Math.floor(sec));
-    if (sec < 60) return sec + "s";
-    if (sec < 3600) return Math.floor(sec / 60) + "m";
-    return Math.floor(sec / 3600) + "h " + Math.floor((sec % 3600) / 60) + "m";
+    if (sec < 60) return sec + t("u_s");
+    if (sec < 3600) return Math.floor(sec / 60) + t("u_m");
+    return Math.floor(sec / 3600) + t("u_h") + " " + Math.floor((sec % 3600) / 60) + t("u_m");
   }
   function sessCard(title, l1, l2, state, pressed, onclick, tip) {
     var b = el("button", "sess " + state);
@@ -656,19 +713,19 @@ aside{border-right:1px solid var(--line);background:var(--s1)}
     var keep = document.activeElement && document.activeElement.closest && document.activeElement.closest("#sessions");
     box.textContent = "";
     $("sess-count").textContent = sessions.length;
-    box.appendChild(sessCard("All sessions", [counts.ev + " events", ""], "combined view", "idle", !selSession, function () { selSession = ""; renderSessions(); applyFilters(); }));
+    box.appendChild(sessCard(t("all_sessions"), [t("events_n", counts.ev), ""], t("combined"), "idle", !selSession, function () { selSession = ""; renderSessions(); applyFilters(); }));
     sessions.forEach(function (se) {
       var n = 0, last = 0;
       lastSeen.forEach(function (ev) { if (inSession(ev, se.repo_path)) { n++; if (ev.ts > last) last = ev.ts; } });
       var busy = last && (now - last) < 20;
       box.appendChild(sessCard(se.repo || se.repo_path,
-        [se.persona, busy ? "active" : "idle"],
-        "up " + fmtAge(now - se.started) + " · " + n + " events" + (last ? " · " + fmtAge(now - last) + " ago" : ""),
+        [se.persona, busy ? t("active") : t("idle")],
+        t("up", fmtAge(now - se.started)) + " · " + t("events_n", n) + (last ? " · " + t("ago", fmtAge(now - last)) : ""),
         busy ? "busy" : "idle", selSession === se.repo_path,
         function () { selSession = (selSession === se.repo_path) ? "" : se.repo_path; renderSessions(); applyFilters(); },
         se.repo_path + " (pid " + se.pid + ")"));
     });
-    if (!sessions.length) box.appendChild(el("div", "hint", "No claude-squad session registered yet."));
+    if (!sessions.length) box.appendChild(el("div", "hint", t("no_sessions")));
     if (keep) { var p = box.querySelector("[aria-pressed=true]"); if (p) p.focus({preventScroll: true}); }
   }
   function pollSessions() {
@@ -678,10 +735,36 @@ aside{border-right:1px solid var(--line);background:var(--s1)}
       renderSessions();
     }).catch(function () {});
   }
+
+  function applyI18n() {
+    document.documentElement.lang = lang;
+    document.title = "Squad Mission Control";
+    document.querySelectorAll("[data-i18n]").forEach(function (e) { e.textContent = t(e.getAttribute("data-i18n")); });
+    document.querySelectorAll("[data-i18n-ph]").forEach(function (e) { e.placeholder = t(e.getAttribute("data-i18n-ph")); });
+    document.querySelectorAll("[data-i18n-title]").forEach(function (e) { e.title = t(e.getAttribute("data-i18n-title")); });
+    document.querySelectorAll("[data-i18n-aria]").forEach(function (e) { e.setAttribute("aria-label", t(e.getAttribute("data-i18n-aria"))); });
+    i18nSvg.forEach(function (p) { p[0].textContent = t(p[1]); });
+    $("langlbl").textContent = t("lang_next");
+    $("conntxt").textContent = t(connKey);
+    // re-render feed rows so tags / headings switch language (display state kept)
+    dom.forEach(function (d) {
+      var n = renderEvent(d.ev);
+      n.style.display = d.el.style.display;
+      if (d.el.parentNode) d.el.parentNode.replaceChild(n, d.el);
+      d.el = n;
+    });
+    renderSessions(); applyFilters();
+  }
+  $("b-lang").addEventListener("click", function () {
+    lang = lang === "en" ? "tr" : "en";
+    try { localStorage.setItem("squad-ui-lang", lang); } catch (e) {}
+    applyI18n();
+  });
   setInterval(pollSessions, 3000);
   setInterval(renderSessions, 5000);
   pollSessions();
   updateStats();
+  applyI18n();
   connect();
 })();
 </script>
