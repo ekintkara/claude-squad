@@ -32,6 +32,13 @@ Cross-platform Inverted-Pyramid launcher & Git auto-syncer for claude-squad (Win
      `--ctx-window 300k` / SQUAD_CTX_WINDOW / SQUAD_COMPACT_PCT to tune, `--no-ctx-limit` to keep your global setting.
    - `claude-squad --lean` (or SQUAD_LEAN=1): opt-in; drops ALL global plugins (skills, hooks, MCP) + bundled skills for
      this session only (-22% first-turn context; bench: -46% tokens on 2 tiny Tier-0 tasks, same pass rate).
+   - Project profiles (~/.claude/squad-profiles.json, see templates/): per-agent MCP servers + skills for matching
+     folders only (e.g. SonarQube only for the reviewer, Azure only for the oracle, only inside one project group).
+     Inline subagent MCP never enters the lead's context. `--no-profile` / SQUAD_NO_PROFILE=1 disables;
+     `python3 server/profiles.py [dir]` shows what a folder would get.
+   - `claude-squad --providers [reset [glm|gemini]]` : worker provider health (quota/auth cooldowns) + reset
+   - Worker fallback chain: GLM -> Gemini -> Claude (Sonnet; SQUAD_FALLBACK_MODEL) when a provider is out of quota /
+     unauthenticated / rate-limited; the failed provider is skipped until its cooldown ends.
    - `claude-squad --usage`            : Token usage report (by provider / model / agent / task, cache-hit, context vs compaction line)
 """
 
@@ -379,24 +386,79 @@ def apply_context_limits(window_arg: str | None, disable: bool) -> None:
     os.environ["SQUAD_COMPACT_AT"] = str(window * pct // 100)
 
 
-def lean_settings_path() -> str:
-    """Per-session settings overlay that drops the always-loaded plugin/bundled skill listings. Written to a small
-    file (not inline JSON: avoids Windows .cmd-shim quoting bugs); the user's global settings are never modified.
+def lean_settings_dict() -> dict:
+    """Settings overlay that drops the always-loaded plugin/bundled skill listings (--lean).
 
     Measured on a 1-turn squad-dispatcher session: ~31.0k -> ~24.2k tokens of first-turn context (-22%)
-    (reproduce: python3 bench/measure_context.py). Side effects of `--lean`: every plugin enabled in your global
-    settings (skills, SessionStart/PreToolUse hooks, MCP servers, agents, commands) and bundled skills are OFF for
-    that session."""
+    (reproduce: python3 bench/measure_context.py). Side effects: every plugin enabled in your global settings
+    (skills, SessionStart/PreToolUse hooks, MCP servers, agents, commands) and bundled skills are OFF for that
+    session only; global settings files are never modified."""
     plugins: dict[str, bool] = {}
     try:
         data = json.loads((HOME / ".claude" / "settings.json").read_text(encoding="utf-8"))
         plugins = {name: False for name, on in (data.get("enabledPlugins") or {}).items() if on}
     except Exception:
         pass
-    out = HOME / ".claude" / "squad-lean-settings.json"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps({"enabledPlugins": plugins, "disableBundledSkills": True}), encoding="utf-8")
+    return {"enabledPlugins": plugins, "disableBundledSkills": True}
+
+
+def session_settings_path(settings: dict) -> str:
+    """Write a per-process settings overlay file (file, not inline JSON: avoids Windows .cmd-shim quoting bugs;
+    per-pid so concurrent sessions in different projects never overwrite each other). Stale files are pruned."""
+    d = HOME / ".claude"
+    d.mkdir(parents=True, exist_ok=True)
+    cutoff = time.time() - 2 * 86400
+    for old in d.glob("squad-session-*.json"):
+        try:
+            pid = int(old.stem.rsplit("-", 1)[-1])
+            dead = False
+            if os.name != "nt":
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    dead = True
+                except OSError:
+                    pass
+            if dead or old.stat().st_mtime < cutoff:
+                old.unlink()
+        except (OSError, ValueError):
+            pass
+    out = d / f"squad-session-{os.getpid()}.json"
+    out.write_text(json.dumps(settings), encoding="utf-8")
     return str(out)
+
+
+def lean_settings_path() -> str:
+    return session_settings_path(lean_settings_dict())
+
+
+def apply_profile(no_profile: bool) -> tuple[list[str], dict]:
+    """Project profile (see server/profiles.py): per-agent MCP/skills for this folder only.
+    Returns (extra claude args, settings dict to merge)."""
+    if no_profile or os.environ.get("SQUAD_NO_PROFILE") == "1":
+        return [], {}
+    try:
+        sys.path.insert(0, str(ORCH_ROOT / "server"))
+        import profiles  # type: ignore
+
+        resolved = profiles.resolve(os.getcwd())
+    except Exception as exc:
+        print(f"[claude-squad] profile error ignored: {exc}")
+        return [], {}
+    if not resolved:
+        return [], {}
+    args: list[str] = []
+    agents = profiles.build_agents_json(resolved, ORCH_ROOT / "claude-agents")
+    if agents:
+        args += ["--agents", json.dumps(agents, ensure_ascii=False)]
+    summary = ", ".join(
+        f"{p}: {'+'.join(list(m)[0] for m in a['mcpServers']) or '-'}/{len(a['skills'])} skills" for p, a in resolved["agents"].items()
+    )
+    print(f"[claude-squad] profile '{resolved['profile']}' -> {summary} (loaded only by those agents)")
+    for w in resolved["warnings"]:
+        print(f"[claude-squad] profile warning: {w}")
+    settings = {"skillOverrides": resolved["skill_overrides"]} if resolved["skill_overrides"] else {}
+    return args, settings
 
 
 def register_this_session(persona: str) -> None:
@@ -419,6 +481,10 @@ def main() -> int:
 
     if "--doctor" in raw_args:
         return subprocess.call([get_python_bin(), str(ORCH_ROOT / "install.py"), "--doctor"])
+
+    if "--providers" in raw_args:
+        extra = raw_args[raw_args.index("--providers") + 1:]
+        return subprocess.call([get_python_bin(), str(ORCH_ROOT / "server" / "providers.py"), *extra])
 
     if "--usage" in raw_args:
         return subprocess.call([get_python_bin(), str(ORCH_ROOT / "server" / "usage.py")])
@@ -446,6 +512,7 @@ def main() -> int:
     skip_auto_update = False
     ctx_window_arg: str | None = None
     no_ctx_limit = False
+    no_profile = False
     lean = os.environ.get("SQUAD_LEAN") == "1"  # opt-in: --lean or SQUAD_LEAN=1 (see README for the evidence and caveats)
     skip_next = False
     ui_mode = "auto"  # auto: attach-or-start; open: also re-open the page; off: --no-ui
@@ -465,6 +532,8 @@ def main() -> int:
             ctx_window_arg = arg.split("=", 1)[1]
         elif arg == "--no-ctx-limit":
             no_ctx_limit = True
+        elif arg == "--no-profile":
+            no_profile = True
         elif arg == "--lean":
             lean = True
         elif arg in ("--no-lean", "--full"):
@@ -517,9 +586,18 @@ def main() -> int:
         if lean_cfg is not None:
             cmd.extend(["--strict-mcp-config", "--mcp-config", str(lean_cfg)])
 
+    for flag in ("--settings", "--agents"):
+        if flag in forwarded:
+            print(f"[claude-squad] note: your forwarded {flag} is passed after the squad one and can replace the profile/lean overlay")
+    profile_args, profile_settings = apply_profile(no_profile)
+    cmd.extend(profile_args)
+    merged: dict = {}
     if lean:
-        cmd.extend(["--settings", lean_settings_path()])
+        merged.update(lean_settings_dict())
         print("[claude-squad] lean mode: global plugins (skills, hooks, MCP, agents) and bundled skills are OFF for this session only")
+    merged.update(profile_settings)
+    if merged:
+        cmd.extend(["--settings", session_settings_path(merged)])
 
     cmd.extend(forwarded)
 

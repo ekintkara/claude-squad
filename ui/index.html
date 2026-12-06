@@ -41,6 +41,12 @@ header{display:flex;flex-wrap:wrap;align-items:center;gap:10px 22px;padding:10px
 .kpi b.bump{animation:bump .4s var(--ease)}
 .kpi span{color:var(--mute);font-size:11.5px}
 .kpi.k-live.has b{color:var(--work)} .kpi.k-fo.has b{color:var(--warn)} .kpi.k-bl.has b{color:var(--fail)}
+.provs{display:flex;gap:6px;flex-wrap:wrap}
+.provs.stale{opacity:.45}
+.pchip{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:99px;padding:2px 10px;font-size:11.5px;color:var(--mute);background:var(--s2)}
+.pchip i{width:7px;height:7px;border-radius:50%;background:var(--ok)}
+.pchip.down{border-color:rgba(242,112,127,.5);color:#f59aa6;background:rgba(242,112,127,.08)}
+.pchip.down i{background:var(--fail);animation:breathe 1.2s ease-in-out infinite}
 .models{display:flex;gap:6px;flex-wrap:wrap;width:100%}
 .models:empty{display:none}
 
@@ -310,6 +316,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     <div class="kpi k-fo" id="k-fo"><b id="s-fo">0</b><span data-i18n="k_fo">failovers</span></div>
     <div class="kpi k-bl" id="k-bl"><b id="s-bl">0</b><span data-i18n="k_bl">blocked</span></div>
   </div>
+  <div class="provs" id="provs" role="status" data-i18n-aria="prov_aria" aria-label="Worker providers"></div>
   <div class="models" id="models" data-i18n-aria="models_aria" aria-label="Models seen"></div>
 </header>
 
@@ -392,6 +399,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       ty_failover: "failover", ty_result: "result", ty_tool_use: "tool use", ty_chat: "chat",
       d_prompt: "prompt", d_plan: "plan", d_stdout_tail: "stdout tail", d_stderr_tail: "stderr tail", d_payload: "payload", d_meta: "meta", d_output: "output",
       al_blocked: "Guardrail blocked: ", al_failover: "Failover: ", lang_next: "TR", al_compact: "Context compacted: ", ty_compact: "compact",
+      prov_aria: "Worker providers", prov_ok: "ok", prov_down: "down", prov_quota: "quota", prov_auth: "auth", prov_rate_limit: "rate limit", prov_fallback: "fallback → Claude",
       tab_tokens: "Tokens", k_units: "units", units_hint: "Relative cost units (input 1 · cache write 1.25 · cache read 0.1 · output 5)",
       tok_total: "Total units", tok_cache: "Cache hit", tok_out: "Output tokens", tok_compacts: "Compactions", tok_in: "input", tok_cr: "cache read", tok_cw: "cache write",
       tok_provider: "By provider", tok_model: "By model", tok_agent: "By agent", tok_task: "By task", tok_context: "Context vs compaction line",
@@ -421,6 +429,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       ty_failover: "yedeğe geçiş", ty_result: "sonuç", ty_tool_use: "araç kullanımı", ty_chat: "sohbet",
       d_prompt: "görev metni (prompt)", d_plan: "plan", d_stdout_tail: "çıktı sonu", d_stderr_tail: "hata çıktısı", d_payload: "yük", d_meta: "meta", d_output: "çıktı",
       al_blocked: "Guardrail engelledi: ", al_failover: "Yedeğe geçildi: ", lang_next: "EN", al_compact: "Bağlam sıkıştırıldı: ", ty_compact: "sıkıştırma",
+      prov_aria: "İşçi sağlayıcıları", prov_ok: "tamam", prov_down: "devre dışı", prov_quota: "kota", prov_auth: "yetki", prov_rate_limit: "hız sınırı", prov_fallback: "yedek → Claude",
       tab_tokens: "Token", k_units: "birim", units_hint: "Göreli maliyet birimi (girdi 1 · cache yazma 1,25 · cache okuma 0,1 · çıktı 5)",
       tok_total: "Toplam birim", tok_cache: "Cache isabeti", tok_out: "Çıktı token'ı", tok_compacts: "Sıkıştırma", tok_in: "girdi", tok_cr: "cache okuma", tok_cw: "cache yazma",
       tok_provider: "Sağlayıcıya göre", tok_model: "Modele göre", tok_agent: "Ajana göre", tok_task: "Göreve göre", tok_context: "Bağlam / sıkıştırma çizgisi",
@@ -1206,6 +1215,29 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     });
     if (rep.estimated_events) box.appendChild(el("div", "note", t("tok_est", rep.estimated_events)));
   }
+
+  /* ---------- worker providers ---------- */
+  var PROV_NAME = {glm: "GLM", gemini: "Gemini", claude: "Claude"}, provDown = {};
+  function renderProviders(st) {
+    var box = $("provs"); box.textContent = "";
+    box.classList.remove("stale");
+    ["glm", "gemini"].forEach(function (k) {
+      var v = st[k] || {state: "ok"}, down = v.state === "down";
+      var c = el("span", "pchip" + (down ? " down" : "")); c.appendChild(el("i"));
+      var label = PROV_NAME[k] + (down ? " · " + t("prov_" + v.reason) + " · " + fmtDur(v.remaining_s) : "");
+      c.appendChild(document.createTextNode(label));
+      c.title = down ? (v.detail || "") + " — " + t("prov_fallback") : t("prov_ok");
+      box.appendChild(c);
+      if (down && !provDown[k]) alertBanner("failover", PROV_NAME[k] + ": " + t("prov_" + v.reason) + " → " + t("prov_fallback"));
+      provDown[k] = down;
+    });
+  }
+  function pollProviders() {
+    fetch("/api/providers", {cache: "no-store"}).then(function (r) { if (!r.ok) throw new Error("providers"); return r.json(); }).then(renderProviders)
+      .catch(function () { $("provs").classList.add("stale"); });  // keep the last known chips, dimmed
+  }
+  setInterval(pollProviders, 8000);
+  pollProviders();
 
   /* ---------- sessions ---------- */
   function fmtAge(sec) { return fmtDur(sec); }

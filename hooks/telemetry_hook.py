@@ -135,14 +135,15 @@ def main() -> int:
         agent = str(payload.get("agent_type") or "") or persona
         slug = os.environ.get("SQUAD_TASK_SLUG", "")
 
+        worker = os.environ.get("SQUAD_WORKER") == "1"  # Claude fallback worker: keep usage/tools, skip chat bubbles
         if event == "UserPromptSubmit":
             text = str(payload.get("prompt") or "")
-            if text.strip():
+            if text.strip() and not worker:
                 telemetry.emit_event("chat", "user", persona, repo=cwd, task_slug=slug, status="info",
                                      headline=text.strip()[:300], payload={"text": text[:MAX_TEXT]})
         elif event == "Stop":
             text = str(payload.get("last_assistant_message") or "")
-            if text.strip():
+            if text.strip() and not worker:
                 telemetry.emit_event("chat", persona, "user", repo=cwd, task_slug=slug, status="ok",
                                      headline=text.strip()[:300], payload={"text": text[:MAX_TEXT]})
             _emit_usage(telemetry, payload, persona, cwd, slug)

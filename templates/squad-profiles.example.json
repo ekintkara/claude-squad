@@ -1,0 +1,13 @@
+{
+  "profiles": [
+    {
+      "name": "example-project-group",
+      "match": ["~/path/to/group", "~/path/to/group/*"],
+      "agents": {
+        "adversarial-reviewer": {"mcp": ["sonarqube"], "skills": ["sonar-*"]},
+        "architect-lead": {"mcp": ["azure"], "skills": ["azure-*"]}
+      },
+      "hide_from_lead": ["sonar-*", "azure-*"]
+    }
+  ]
+}

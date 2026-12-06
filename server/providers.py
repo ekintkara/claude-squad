@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""
+Provider health + failure classification for squad workers (stdlib only, 0 LLM tokens).
+
+Workers run on three subscriptions: GLM (OpenCode / Z.ai), Gemini (agy) and Claude (fallback). When a provider is
+out of quota / unauthenticated / rate-limited we remember it for a cooldown so the next workers skip it immediately
+(no wasted call, no waiting) and fall back down the chain:   GLM -> Gemini -> Claude   |   Gemini -> Claude.
+
+State file: <telemetry dir>/provider-state.json   {"gemini": {"until": ts, "reason": "quota", "detail": "..."}}
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import re
+import threading
+import time
+from typing import Any
+
+import telemetry  # noqa: E402
+
+COOLDOWN = {"auth": 1800, "quota": 3600, "rate_limit": 300}
+_RESET_RE = re.compile(r"resets?\s+in\s+(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+)s)?", re.I)
+
+
+def _state_file() -> pathlib.Path:
+    return telemetry.TELEMETRY_DIR / "provider-state.json"
+
+
+def _load() -> dict[str, Any]:
+    try:
+        return json.loads(_state_file().read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+_LOCK = threading.Lock()
+
+
+def _save(state: dict[str, Any]) -> None:
+    try:
+        telemetry.TELEMETRY_DIR.mkdir(parents=True, exist_ok=True)
+        f = _state_file()
+        tmp = f.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(state), encoding="utf-8")
+        os.replace(tmp, f)
+    except Exception:
+        pass
+
+
+def _provider_error_text(kind: str, returncode: int, stdout: str, stderr: str) -> str:
+    """Only text that the PROVIDER/CLI produced counts: the agy JSON envelope's status/error fields, OpenCode
+    {"type":"error"} events and stderr. Never the model's own output (code, test logs, summaries mention words like
+    "authentication" or "429" all the time)."""
+    parts: list[str] = [stderr[-3000:]]
+    if kind == "agy":
+        for ln in reversed(stdout.strip().splitlines()):
+            ln = ln.strip()
+            if ln.startswith("{"):
+                try:
+                    obj = json.loads(ln)
+                except Exception:
+                    continue
+                if isinstance(obj, dict) and ("conversation_id" in obj or "status" in obj):
+                    if str(obj.get("status", "")).upper() not in ("OK", "COMPLETED", "SUCCESS", "") or obj.get("finished_reason") == "error":
+                        parts.append(str(obj.get("error") or obj.get("status") or ""))
+                    break
+    elif kind == "opencode":
+        for ln in stdout.splitlines():
+            ln = ln.strip()
+            if ln.startswith("{") and '"error"' in ln:
+                try:
+                    ev = json.loads(ln)
+                except Exception:
+                    continue
+                if isinstance(ev, dict) and ev.get("type") == "error":
+                    err = ev.get("error") or {}
+                    parts.append(json.dumps(err, ensure_ascii=False) if isinstance(err, dict) else str(err))
+    return "\n".join(x for x in parts if x)
+
+
+def classify(kind: str, returncode: int, stdout: str, stderr: str) -> tuple[str, int, str]:
+    """Return (reason, cooldown_seconds, detail) for a failed worker run, or ("", 0, "") when it is not a provider
+    availability failure. reason: quota | auth | rate_limit. kind: opencode | agy. A timeout (rc 124) is never a
+    provider verdict."""
+    if returncode == 124:
+        return "", 0, ""
+    blob = _provider_error_text(kind, returncode, stdout, stderr)
+    if not blob.strip():
+        return "", 0, ""
+    if returncode == 0 and kind == "opencode":
+        return "", 0, ""
+    low = blob.lower()
+    if "resource_exhausted" in low or "quota reached" in low or "quota exceeded" in low or "exceeded your current quota" in low or ("insufficient" in low and "balance" in low):
+        m = _RESET_RE.search(blob)
+        secs = COOLDOWN["quota"]
+        if m and any(m.groups()):
+            h, mi, s = (int(x or 0) for x in m.groups())
+            secs = max(60, h * 3600 + mi * 60 + s + 30)
+        return "quota", secs, _first_line(blob, ("quota", "resource_exhausted", "balance"))
+    compact = low.replace(" ", "")
+    if '"status":401' in compact or "provider.auth" in low or "unauthorized" in low or "authentication fail" in low or "invalid api key" in low or "身份验证" in blob:
+        return "auth", COOLDOWN["auth"], _first_line(blob, ("auth", "401", "身份验证", "api key"))
+    if "rate limit" in low or '"status":429' in compact or "too many requests" in low or "http 429" in low or "code 429" in low or "error 429" in low:
+        return "rate_limit", COOLDOWN["rate_limit"], _first_line(blob, ("rate limit", "429", "too many"))
+    return "", 0, ""
+
+
+def _first_line(blob: str, needles: tuple[str, ...]) -> str:
+    m = re.search(r'"error"\s*:\s*"([^"]{5,300})"', blob)  # agy / API JSON envelope: prefer the human message
+    if m:
+        return m.group(1)
+    for ln in blob.splitlines():
+        if any(n in ln.lower() for n in needles):
+            return ln.strip()[:200]
+    return ""
+
+
+def mark_down(provider: str, reason: str, seconds: int, detail: str = "") -> None:
+    with _LOCK:
+        st = _load()
+        until = round(time.time() + seconds, 1)
+        old = st.get(provider)
+        if old and float(old.get("until", 0)) > until:  # never shorten an existing (e.g. quota) cooldown
+            return
+        st[provider] = {"until": until, "reason": reason, "detail": detail, "since": round(time.time(), 1)}
+        _save(st)
+
+
+def is_down(provider: str) -> dict[str, Any] | None:
+    rec = _load().get(provider)
+    if rec and float(rec.get("until", 0)) > time.time():
+        return rec
+    return None
+
+
+def clear(provider: str | None = None) -> None:
+    with _LOCK:
+        st = _load()
+        if provider is None:
+            st = {}
+        else:
+            st.pop(provider, None)
+        _save(st)
+
+
+def status() -> dict[str, Any]:
+    now = time.time()
+    out: dict[str, Any] = {}
+    for prov in ("glm", "gemini"):  # Claude is the last resort and is not health-tracked
+        rec = _load().get(prov)
+        if rec and float(rec.get("until", 0)) > now:
+            out[prov] = {"state": "down", "reason": rec.get("reason"), "detail": rec.get("detail", ""),
+                         "until": rec["until"], "remaining_s": int(rec["until"] - now)}
+        else:
+            out[prov] = {"state": "ok"}
+    return out
+
+
+def fmt_status(st: dict[str, Any]) -> str:
+    lines = ["Squad worker providers"]
+    for prov, v in st.items():
+        if v["state"] == "ok":
+            lines.append(f"  {prov:<7} ok")
+        else:
+            m, s = divmod(v["remaining_s"], 60)
+            h, m = divmod(m, 60)
+            lines.append(f"  {prov:<7} DOWN ({v['reason']}) for {h}h{m:02d}m  {v.get('detail','')}")
+    lines.append("  claude  last-resort fallback (not health-tracked; fallback spends Claude quota)")
+    lines.append("  chain: glm -> gemini -> claude | gemini -> claude")
+    return "\n".join(lines)
+
+
+if __name__ == "__main__":  # python3 server/providers.py [reset [provider]]
+    import sys
+
+    if len(sys.argv) > 1 and sys.argv[1] == "reset":
+        clear(sys.argv[2] if len(sys.argv) > 2 else None)
+    print(fmt_status(status()))

@@ -460,12 +460,24 @@ def run_doctor() -> int:
         print(f"  [FAIL] Guardrail unit tests failed:\n{t_proc.stderr}")
         issues += 1
 
-    u_proc = subprocess.run([PYTHON_BIN, str(REPO_ROOT / "tests" / "test_usage.py")], text=True, encoding="utf-8", errors="replace", capture_output=True)
-    if u_proc.returncode == 0:
-        print("  [OK] Token-usage / telemetry hook unit tests passed")
-    else:
-        print(f"  [FAIL] Token-usage unit tests failed:\n{u_proc.stderr[-800:]}")
-        issues += 1
+    for tname, label in (("test_usage.py", "Token-usage / telemetry hook"), ("test_fallback.py", "Worker fallback chain (GLM -> Gemini -> Claude)"),
+                         ("test_profiles_board.py", "Project profiles + team board")):
+        u_proc = subprocess.run([PYTHON_BIN, str(REPO_ROOT / "tests" / tname)], text=True, encoding="utf-8", errors="replace", capture_output=True)
+        if u_proc.returncode == 0:
+            print(f"  [OK] {label} unit tests passed")
+        else:
+            print(f"  [FAIL] {label} unit tests failed:\n{u_proc.stderr[-800:]}")
+            issues += 1
+
+    try:  # live provider health (state learned from real failures; no calls are made here)
+        sys.path.insert(0, str(REPO_ROOT / "server"))
+        import providers  # type: ignore
+
+        for prov, v in providers.status().items():
+            if v["state"] == "down":
+                print(f"  [WARN] Worker provider {prov} is DOWN ({v['reason']}, {v['remaining_s'] // 60} min left): work falls back down the chain (-> Claude)")
+    except Exception:
+        pass
 
     # Token baseline guard (reads saved benchmark results only; never spends quota)
     try:

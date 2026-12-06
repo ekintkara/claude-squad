@@ -86,6 +86,8 @@ class WorkerTests(unittest.TestCase):
         ])
         self.assertEqual(usage.parse_opencode_jsonl(out), {"in": 11, "cw": 3, "cr": 8, "out": 6, "think": 2})
         self.assertIsNone(usage.parse_opencode_jsonl("no json here"))
+        real = '{"type":"step_finish","part":{"type":"step-finish","reason":"stop","cost":0,"tokens":{"input":14190,"output":3,"reasoning":18,"cache":{"read":384,"write":0}}}}'  # captured from opencode run --format json
+        self.assertEqual(usage.parse_opencode_jsonl(real), {"in": 14190, "cw": 0, "cr": 384, "out": 3, "think": 18})
 
     def test_agy_and_estimate(self):
         env = json.dumps({"status": "OK", "usage": {"input_tokens": 9, "output_tokens": 4, "thinking_tokens": 1, "cache_read_tokens": 5}})

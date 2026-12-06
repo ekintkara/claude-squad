@@ -4,6 +4,7 @@ Squad Mission Control: zero-dependency, local-only (127.0.0.1) live dashboard se
 
   GET /                -> ui/index.html
   GET /api/history?n=  -> last N telemetry events (JSON)
+  GET /api/providers   -> worker provider health (glm / gemini / claude) incl. cooldowns
   GET /api/usage?session=&task= -> token usage report (totals, by provider/model/agent/task, context gauges)
   GET /api/sessions    -> live claude-squad sessions (one per terminal / project)
   GET /events          -> Server-Sent Events stream tailing events.jsonl in real time
@@ -30,6 +31,7 @@ UI_FILE = ORCH_ROOT / "ui" / "index.html"
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import telemetry  # noqa: E402
 import usage  # noqa: E402
+import providers  # noqa: E402
 
 DEFAULT_PORT = 8765
 
@@ -134,6 +136,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/sessions":
             self._send(200, json.dumps(read_sessions()).encode("utf-8"), "application/json")
+            return
+
+        if parsed.path == "/api/providers":
+            self._send(200, json.dumps(providers.status()).encode("utf-8"), "application/json")
             return
 
         if parsed.path == "/api/usage":

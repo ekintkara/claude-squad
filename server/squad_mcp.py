@@ -44,6 +44,7 @@ sys.path.insert(0, str(ORCH_ROOT / "hooks"))
 import guardrail  # type: ignore  # noqa: E402
 import telemetry  # type: ignore  # noqa: E402  (server/ is already on sys.path as this file's dir)
 import usage as usage_mod  # type: ignore  # noqa: E402
+import providers  # type: ignore  # noqa: E402
 
 
 def _lead_name() -> str:
@@ -62,7 +63,52 @@ def _assignment_snippet(cmd: list[str]) -> tuple[str, str]:
 
 def _worker_kind(cmd: list[str]) -> str:
     base = pathlib.Path(cmd[0]).name.lower() if cmd else ""
-    return "opencode" if base.startswith("opencode") else ("agy" if base.startswith("agy") else "other")
+    if base.startswith("opencode"):
+        return "opencode"
+    if base.startswith("agy"):
+        return "agy"
+    return "claude" if base.startswith("claude") else "other"
+
+
+PERSONA_PREAMBLE = {
+    "core-implementer": "ROLE: core-implementer. Surgical backend/core implementer. Edit ONLY files inside allowed_paths; never touch tests unless the contract says so; no refactors beyond the contract; run quiet build/tests before finishing.",
+    "qa-engineer": "ROLE: qa-engineer. You write and run tests and report results. You must NOT modify application code (src/**) under any circumstance; never add skips or weaken assertions.",
+    "ui-specialist": "ROLE: ui-specialist. Frontend work only (components, styles, state). Never touch backend files (.cs, .sql, .tf, server code); stay inside allowed_paths.",
+    "repo-cartographer": "ROLE: repo-cartographer. Read-mostly structural mapping: write only the requested context documents under .ai/context/ (or the stated target); never modify source code.",
+}
+_KIND_PROVIDER = {"opencode": "glm", "agy": "gemini"}
+
+
+def _claude_fallback_cmd(cmd: list[str]) -> tuple[list[str], str] | None:
+    """Build a headless Claude worker command from a GLM/Gemini worker command (same prompt + schema).
+    Returns (cmd, effort) or None when Claude is unavailable / the command carries no prompt."""
+    if not (shutil.which(CLAUDE_BIN) or os.path.isfile(CLAUDE_BIN)):
+        return None
+    kind = _worker_kind(cmd)
+    if kind == "agy" and "-p" in cmd and cmd.index("-p") + 1 < len(cmd):
+        prompt = cmd[cmd.index("-p") + 1]
+    elif kind == "opencode" and cmd:
+        prompt = cmd[-1]
+    else:
+        return None
+    if "--json-schema" in cmd and cmd.index("--json-schema") + 1 < len(cmd):
+        try:
+            schema = pathlib.Path(cmd[cmd.index("--json-schema") + 1]).read_text(encoding="utf-8")
+            prompt += f"\n\nReturn ONLY valid JSON matching:\n```json\n{schema}\n```"
+        except Exception:
+            pass
+    persona = cmd[cmd.index("--agent") + 1] if "--agent" in cmd and cmd.index("--agent") + 1 < len(cmd) else ""
+    if persona in PERSONA_PREAMBLE:
+        prompt = PERSONA_PREAMBLE[persona] + "\n\n" + prompt
+    model_arg = cmd[cmd.index("--model") + 1] if "--model" in cmd and cmd.index("--model") + 1 < len(cmd) else ""
+    effort = "high" if model_arg.endswith(("-high", "-xhigh")) or "carbon" in model_arg else "medium"
+    model = os.environ.get("SQUAD_FALLBACK_MODEL", "sonnet")
+    return (
+        [CLAUDE_BIN, "-p", prompt, "--output-format", "json", "--model", model, "--effort", effort, "--max-turns", "60",
+         "--permission-mode", "acceptEdits", "--allowedTools", "Read", "Edit", "Write", "MultiEdit", "Glob", "Grep", "Bash",
+         "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}'],
+        effort,
+    )
 
 
 def _emit_worker_usage(res: dict[str, Any], cmd: list[str], persona: str, cwd: pathlib.Path, slug: str, model: str) -> None:
@@ -95,6 +141,84 @@ def _budget_note(slug: str) -> dict[str, Any] | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# Team board: shared, append-only awareness across agents that otherwise work in isolation
+# ---------------------------------------------------------------------------
+_BOARD_LOCK = threading.Lock()
+_BOARD_REPOS: dict[str, pathlib.Path] = {}  # base task slug -> base repo (workers may run in a git worktree)
+BOARD_MAX_LINES = 30
+
+
+def _base_slug(slug: str) -> str:
+    return (slug or "").split("--")[0]
+
+
+def _board_file(repo: pathlib.Path, slug: str) -> pathlib.Path:
+    return repo / ".ai" / "specs" / _base_slug(slug) / "BOARD.md"
+
+
+def _clean(text: Any, limit: int) -> str:
+    """Board text comes from worker output and is re-injected into other agents' prompts: collapse every kind of
+    whitespace/line separator, drop control chars, neutralise angle brackets (no tag break-out), cap length."""
+    t = " ".join(str(text or "").split())
+    t = "".join(ch for ch in t if ch.isprintable()).replace("<", "(").replace(">", ")")
+    return t[:limit]
+
+
+def _board_append(repo: pathlib.Path, slug: str, persona: str, model: str, parsed: dict[str, Any], failover: bool) -> None:
+    """One compact line per finished worker: who, status, what, which files, open issues. Pull-based: later agents
+    receive the tail in their prompt (<= ~1.4k chars) or can Read the file; nothing is pushed into anyone's context."""
+    try:
+        _BOARD_REPOS[_base_slug(slug)] = repo
+        f = _board_file(repo, slug)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        status_val = _clean(parsed.get("status") or parsed.get("verdict") or "done", 24)
+        summary = _clean(parsed.get("summary"), 170)
+        raw_files = parsed.get("changed_files") or []
+        files = ", ".join(_clean(x, 80) for x in (raw_files if isinstance(raw_files, list) else [raw_files])[:6])
+        risks = parsed.get("risks_or_blockers") or parsed.get("failures") or []
+        first_risk = risks[0] if isinstance(risks, list) and risks else (risks if risks and not isinstance(risks, list) else "")
+        risk_txt = _clean(first_risk, 110)
+        line = f"- [{time.strftime('%H:%M')}] {_clean(persona, 32)} ({_clean(model, 48)}{', via failover' if failover else ''}): {status_val} — {summary}"
+        if files:
+            line += f" | files: {files}"
+        if risk_txt:
+            line += f" | open: {risk_txt}"
+        line = line[:420]
+        with _BOARD_LOCK:
+            header = "# Team board — what each agent has done on this task (auto-generated, append-only; read before starting)\n"
+            old = f.read_text(encoding="utf-8").split("\n") if f.is_file() else []
+            body = [ln for ln in old if ln.startswith("- [")]
+            body.append(line)
+            tmp = f.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp.write_text(header + "\n".join(body[-BOARD_MAX_LINES:]) + "\n", encoding="utf-8")
+            os.replace(tmp, f)
+    except Exception:
+        pass
+
+
+def _board_digest(slug: str, repo: pathlib.Path | None = None, limit: int = 1400) -> str:
+    try:
+        cands = [c for c in (repo, _BOARD_REPOS.get(_base_slug(slug))) if c is not None]  # explicit repo first
+        f = next((p for p in (_board_file(c, slug) for c in cands) if p.is_file()), None)
+        if f is None:
+            return ""
+        lines = [ln for ln in f.read_text(encoding="utf-8").split("\n") if ln.startswith("- [")]
+        out: list[str] = []
+        size = 0
+        for ln in reversed(lines):
+            ln = ln[:420]
+            if size + len(ln) > limit:
+                if not out:  # never return nothing because the newest line is long
+                    out.append(ln[:limit])
+                break
+            out.append(ln)
+            size += len(ln) + 1
+        return "\n".join(reversed(out))
+    except Exception:
+        return ""
+
+
 def _emit_result(persona: str, repo: pathlib.Path, slug: str, model: str, parsed: dict[str, Any], failover: bool = False) -> None:
     status_val = str(parsed.get("status") or parsed.get("verdict") or "done")
     summary = parsed.get("summary")
@@ -103,6 +227,7 @@ def _emit_result(persona: str, repo: pathlib.Path, slug: str, model: str, parsed
             f"verdict={parsed.get('verdict')} tests {parsed.get('tests_passed')}/{parsed.get('tests_total')} "
             f"failed={parsed.get('tests_failed')}"
         )
+    _board_append(repo, slug, persona, model, parsed, failover)
     telemetry.emit_event(
         "result",
         sender=persona,
@@ -120,6 +245,16 @@ def _emit_result(persona: str, repo: pathlib.Path, slug: str, model: str, parsed
         },
     )
 
+CLAUDE_BIN = _resolve_bin(
+    "claude",
+    [
+        "~/.local/bin/claude",
+        "~/.local/bin/claude.exe",
+        "~/AppData/Roaming/npm/claude.cmd",
+        "/opt/homebrew/bin/claude",
+        "/usr/local/bin/claude",
+    ],
+)
 OPENCODE_BIN = _resolve_bin(
     "opencode",
     [
@@ -238,6 +373,9 @@ def _build_cached_worker_prompt(
         parts.append(f"Return ONLY valid JSON matching:\n```json\n{inline_schema_json}\n```")
     else:
         parts.append("Return ONLY a single valid JSON object matching the enforced output schema (no duplicate blocks, no prose).")
+    board = _board_digest(plan_path.parent.name, repo_root)
+    if board:  # last in the prompt: it changes every call, so it must not break the cacheable prefix above
+        parts.append(f"<team_board>\nOther agents on this task so far (do not redo or contradict their work; stay in your scope):\n{board}\n</team_board>")
     return "\n\n".join(parts)
 
 
@@ -492,6 +630,13 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
         parsed = json.loads(search_blob)
         if isinstance(parsed, dict):
             # Unwrap Antigravity CLI --output-format json envelope if present
+            if ("num_turns" in parsed or "session_id" in parsed) and parsed.get("type") == "result":  # `claude -p` envelope
+                if parsed.get("is_error"):
+                    return {"status": "failed", "summary": f"claude worker failed ({parsed.get('subtype', 'error')})", "raw_output": str(parsed.get("result", ""))[-1500:]}
+                if isinstance(parsed.get("result"), str):
+                    inner = extract_json_object(parsed["result"])
+                    if inner and "raw_output" not in inner:
+                        return inner
             if "response" in parsed and isinstance(parsed["response"], str) and "conversation_id" in parsed:
                 inner = extract_json_object(parsed["response"])
                 if inner and "raw_output" not in inner:
@@ -539,21 +684,64 @@ def run_worker_subprocess(
     task_slug: str = "",
     timeout_sec: int = 900,
     extra_env: dict[str, str] | None = None,
+    allow_claude_fallback: bool = True,
 ) -> TupleResult:
+    """Run one worker. GLM/Gemini quota, auth or rate-limit failures (remembered per provider) fall back to a Claude
+    worker with the same contract + guardrails, so work never stalls on a dead subscription."""
+    kind = _worker_kind(cmd)
+    prov = _KIND_PROVIDER.get(kind)
     head, full = _assignment_snippet(cmd)
     model = cmd[cmd.index("--model") + 1] if "--model" in cmd and cmd.index("--model") + 1 < len(cmd) else ""
+
+    def fallback(reason: str, detail: str) -> TupleResult | None:
+        built = _claude_fallback_cmd(cmd) if allow_claude_fallback else None
+        if built is None:
+            return None
+        ccmd, _effort = built
+        cmodel = ccmd[ccmd.index("--model") + 1]
+        why = f"{prov} {reason} ({detail[:120]}) -> Claude {cmodel}" if detail else f"{prov} {reason} -> Claude {cmodel}"
+        telemetry.emit_event(
+            "failover", sender=persona, recipient=persona, repo=str(cwd), task_slug=task_slug,
+            model=f"claude-{cmodel}", status="warn", headline=why[:300],
+        )
+        env = dict(extra_env or {})
+        env["SQUAD_WORKER"] = "1"
+        try:
+            res_fb = run_worker_subprocess(ccmd, cwd, persona, task_slug, timeout_sec, env, allow_claude_fallback=False)
+        except OSError:  # claude disappeared between the check and the run: keep the original (failed) result
+            return None
+        res_fb["failover_used"] = True
+        res_fb["failover_emitted"] = True
+        res_fb["actual_model"] = f"claude-{cmodel}"
+        res_fb["failover_reason"] = why
+        return res_fb
+
+    if prov:
+        down = providers.is_down(prov)
+        if down:  # known-dead provider: skip it entirely (no wasted call, no waiting)
+            fb = fallback(str(down.get("reason")), "cooldown, skipping")
+            if fb is not None:
+                return fb
+
     telemetry.emit_event(
         "worker_start", sender="squad-mcp", recipient=persona, repo=str(cwd), task_slug=task_slug,
-        model=model, status="working", headline=head, payload={"prompt": full},
+        model=model or kind, status="working", headline=head, payload={"prompt": full},
     )
     res = _run_worker_subprocess_impl(cmd, cwd, persona, task_slug, timeout_sec, extra_env)
+    reason, secs, detail = providers.classify(kind, int(res.get("returncode") or 0), res.get("stdout") or "", res.get("stderr") or "") if prov else ("", 0, "")
     telemetry.emit_event(
-        "worker_end", sender=persona, recipient="squad-mcp", repo=str(cwd), task_slug=task_slug, model=model,
-        status="ok" if res.get("returncode") == 0 else "fail",
-        headline=f"exit={res.get('returncode')} in {res.get('duration_sec')}s",
+        "worker_end", sender=persona, recipient="squad-mcp", repo=str(cwd), task_slug=task_slug, model=model or kind,
+        status="ok" if res.get("returncode") == 0 and not reason else "fail",
+        headline=(f"{prov} {reason}: " if reason else "") + f"exit={res.get('returncode')} in {res.get('duration_sec')}s",
         payload={"stdout_tail": (res.get("stdout") or "")[-1500:], "stderr_tail": (res.get("stderr") or "")[-600:]},
     )
-    _emit_worker_usage(res, cmd, persona, cwd, task_slug, model)
+    if reason:
+        providers.mark_down(prov, reason, secs, detail)
+        fb = fallback(reason, detail)
+        if fb is not None:
+            return fb
+    elif kind in ("opencode", "agy"):
+        _emit_worker_usage(res, cmd, persona, cwd, task_slug, model)
     return res
 
 
@@ -628,6 +816,17 @@ def run_opencode_with_gemini_failover(
 ) -> TupleResult:
     head, full = _assignment_snippet(opencode_cmd)
     model = opencode_cmd[opencode_cmd.index("--model") + 1] if "--model" in opencode_cmd else "glm"
+    down = providers.is_down("glm")
+    if down:  # GLM known-dead: go straight to Gemini (which itself falls back to Claude if needed)
+        why = f"GLM {down.get('reason')} (cooldown) -> {fallback_model}"
+        telemetry.emit_event("failover", sender=persona, recipient=persona, repo=str(cwd), task_slug=task_slug,
+                             model=fallback_model, status="warn", headline=why)
+        res = run_worker_subprocess(gemini_fallback_cmd, cwd=cwd, persona=persona, task_slug=task_slug, timeout_sec=timeout_sec)
+        res["failover_used"] = True
+        res["glm_failover_emitted"] = True
+        res.setdefault("actual_model", fallback_model)
+        res.setdefault("failover_reason", why)
+        return res
     telemetry.emit_event(
         "worker_start", sender="squad-mcp", recipient=persona, repo=str(cwd), task_slug=task_slug,
         model=model, status="working", headline=head, payload={"prompt": full},
@@ -635,10 +834,10 @@ def run_opencode_with_gemini_failover(
     res = _run_opencode_with_gemini_failover_impl(
         opencode_cmd, gemini_fallback_cmd, cwd, persona, task_slug, opencode_extra_env, fallback_model, timeout_sec
     )
-    if res.get("failover_used"):
-        telemetry.emit_event(
+    if res.get("failover_used") and not res.get("glm_failover_emitted"):
+        telemetry.emit_event(  # the GLM -> Gemini hop (a Gemini -> Claude hop emitted its own event already)
             "failover", sender=persona, recipient=persona, repo=str(cwd), task_slug=task_slug,
-            model=fallback_model, status="warn", headline=str(res.get("failover_reason", "GLM rate-limit -> Gemini 4")),
+            model=fallback_model, status="warn", headline=str(res.get("glm_failover_reason") or res.get("failover_reason", "GLM unavailable -> Gemini")),
         )
     telemetry.emit_event(
         "worker_end", sender=persona, recipient="squad-mcp", repo=str(cwd), task_slug=task_slug,
@@ -737,7 +936,10 @@ def _run_opencode_with_gemini_failover_impl(
     t_out.join(timeout=2)
     t_err.join(timeout=2)
 
-    if rate_limited_abort.is_set():
+    oc_stdout, oc_stderr = "".join(stdout_chunks), "".join(stderr_chunks)
+    reason, secs, detail = providers.classify("opencode", int(proc.returncode or 0), oc_stdout, oc_stderr)
+    if rate_limited_abort.is_set() or reason:
+        providers.mark_down("glm", reason or "rate_limit", secs or providers.COOLDOWN["rate_limit"], detail)
         fb_res = run_worker_subprocess(
             gemini_fallback_cmd,
             cwd=cwd,
@@ -746,8 +948,10 @@ def _run_opencode_with_gemini_failover_impl(
             timeout_sec=timeout_sec,
         )
         fb_res["failover_used"] = True
-        fb_res["actual_model"] = fallback_model
-        fb_res["failover_reason"] = f"Z.ai GLM rate-limit hit ({rate_limit_hits}x) -> automatic failover to {fallback_model}"
+        glm_why = f"Z.ai GLM {reason or 'rate-limit'} ({detail[:100] or str(rate_limit_hits) + 'x'}) -> automatic failover to {fallback_model}"
+        fb_res["glm_failover_reason"] = glm_why
+        fb_res.setdefault("actual_model", fallback_model)  # Claude fallback inside keeps its own model label
+        fb_res.setdefault("failover_reason", glm_why)
         return fb_res
 
     return {
@@ -878,8 +1082,8 @@ def _run_single_slice(
     try:
         if chosen_engine == "gemini":
             res = run_worker_subprocess(gemini_cmd, work_dir, persona=persona, task_slug=slice_slug)
-            effective_model = gemini_model
-            failover_used = False
+            effective_model = res.get("actual_model", gemini_model)
+            failover_used = bool(res.get("failover_used"))
         else:
             opencode_mcp_override = json.dumps(
                 {
@@ -968,6 +1172,7 @@ def tool_dispatch_parallel_wave(args: dict[str, Any]) -> dict[str, Any]:
     slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", args["task_slug"].strip()).strip("-")
     task_dir = ai_dir / "specs" / slug
     task_dir.mkdir(parents=True, exist_ok=True)
+    _BOARD_REPOS[_base_slug(slug)] = repo_root
 
     # Allow inline contract creation in the same call to save an extra round-trip!
     if args.get("plan_markdown"):
@@ -1144,7 +1349,7 @@ def tool_bootstrap_project_context(args: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "status": "ok" if res["returncode"] == 0 and not violations else "warning",
-        "model_used": gemini_model,
+        "model_used": res.get("actual_model", gemini_model),
         "duration_sec": res["duration_sec"],
         "context_files": [
             str(ai_dir / "context" / "PROJECT_CONTEXT.md"),
@@ -1162,6 +1367,7 @@ def tool_init_task_contract(args: dict[str, Any]) -> dict[str, Any]:
     slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", args["task_slug"].strip()).strip("-")
     task_dir = ai_dir / "specs" / slug
     task_dir.mkdir(parents=True, exist_ok=True)
+    _BOARD_REPOS[_base_slug(slug)] = repo_root
 
     plan_file = task_dir / "01-plan.md"
     scope_file = task_dir / "01-scope.json"
@@ -1381,14 +1587,16 @@ def tool_delegate_ui_specialist(args: dict[str, Any]) -> dict[str, Any]:
         parsed["status"] = "blocked"
 
     (task_dir / "02-ui-summary.json").write_text(json.dumps(parsed, indent=2), encoding="utf-8")
-    _emit_result("ui-specialist", repo_root, slug, gemini_model, parsed)
+    ui_model = res.get("actual_model", gemini_model)
+    _emit_result("ui-specialist", repo_root, slug, ui_model, parsed, bool(res.get("failover_used")))
     state["history"].append(
-        {"step": "ui-specialist", "model": gemini_model, "duration_sec": res["duration_sec"], "rc": res["returncode"]}
+        {"step": "ui-specialist", "model": ui_model, "duration_sec": res["duration_sec"], "rc": res["returncode"]}
     )
     _save_task_state(task_dir, state)
     return {
         "worker": "ui-specialist",
-        "model": gemini_model,
+        "model": ui_model,
+        "failover_used": bool(res.get("failover_used")),
         "returncode": res["returncode"],
         "duration_sec": res["duration_sec"],
         "scope_violations_reverted": violations,
@@ -1545,6 +1753,7 @@ def tool_collect_review_bundle(args: dict[str, Any]) -> dict[str, Any]:
         "ui_summary": guardrail.load_json_safe(task_dir / "02-ui-summary.json"),
         "qa_report": guardrail.load_json_safe(task_dir / "03-qa-report.json"),
         "state": guardrail.load_json_safe(task_dir / "state.json"),
+        "team_board": _board_digest(slug, repo_root, limit=2400),
     }
 
 
