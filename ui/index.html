@@ -436,7 +436,7 @@ details.more>summary{cursor:pointer;color:var(--faint);font-size:12.5px;padding:
       tok_provider: "By provider", tok_model: "By model", tok_agent: "By agent", tok_task: "By task", tok_context: "Context vs compaction line",
       tok_est: "{0} worker run(s) are estimates (provider reported no tokens)", tok_none: "No usage data yet — it appears after a turn finishes.",
       tab_metrics: "Metrics", fb_up: "Good answer", fb_down: "Needs work", mt_range: "Time range", mt_d1: "Last 24 h", mt_d7: "Last 7 days", mt_d30: "Last 30 days", mt_d90: "Last 90 days",
-      mt_note: "from the content-free metrics ledger", mt_none: "Not enough data yet — metrics appear after the first finished turns.", mt_turns: "Turns", mt_turns_sub: "{0} ok · {1} interrupted",
+      mt_note: "from the content-free metrics ledger", mt_err: "Could not load metrics. Retrying…", mt_none: "Not enough data yet — metrics appear after the first finished turns.", mt_turns: "Turns", mt_turns_sub: "{0} ok · {1} interrupted",
       mt_avg: "Avg turn time", mt_upt: "Units / turn", mt_fb: "Feedback", mt_findings: "Findings", mt_nofind: "No inefficiencies detected (or not enough data).", mt_evidence: "evidence", mt_suggest: "suggestion",
       mt_perday: "Units per day", mt_agents: "Agents", mt_agent: "Agent", mt_runs: "Runs", mt_ok: "OK", mt_dur: "Avg time", mt_tools: "Tools", mt_tool: "Tool", mt_calls: "Calls", mt_fail: "Fail",
       mt_quality: "Quality & efficiency", mt_toolfail: "Tool failures", mt_tests: "Tests passing", mt_rereads: "Re-reads/turn", mt_tpt: "Tools/turn", mt_expensive: "Most expensive turns", mt_repo: "Repo",
@@ -475,7 +475,7 @@ details.more>summary{cursor:pointer;color:var(--faint);font-size:12.5px;padding:
       tok_provider: "Sağlayıcıya göre", tok_model: "Modele göre", tok_agent: "Ajana göre", tok_task: "Göreve göre", tok_context: "Bağlam / sıkıştırma çizgisi",
       tok_est: "{0} işçi çalışması tahmini (sağlayıcı token bildirmedi)", tok_none: "Henüz kullanım verisi yok — bir tur bitince görünür.",
       tab_metrics: "Metrikler", fb_up: "İyi cevap", fb_down: "Geliştirilmeli", mt_range: "Zaman aralığı", mt_d1: "Son 24 saat", mt_d7: "Son 7 gün", mt_d30: "Son 30 gün", mt_d90: "Son 90 gün",
-      mt_note: "içeriksiz metrik defterinden", mt_none: "Henüz yeterli veri yok — ilk biten turlardan sonra metrikler görünür.", mt_turns: "Tur", mt_turns_sub: "{0} tamam · {1} yarıda",
+      mt_note: "içeriksiz metrik defterinden", mt_err: "Metrikler yüklenemedi. Yeniden deneniyor…", mt_none: "Henüz yeterli veri yok — ilk biten turlardan sonra metrikler görünür.", mt_turns: "Tur", mt_turns_sub: "{0} tamam · {1} yarıda",
       mt_avg: "Ort. tur süresi", mt_upt: "Birim / tur", mt_fb: "Geri bildirim", mt_findings: "Bulgular", mt_nofind: "Verimsizlik bulunmadı (veya veri yetersiz).", mt_evidence: "kanıt", mt_suggest: "öneri",
       mt_perday: "Günlük birim", mt_agents: "Ajanlar", mt_agent: "Ajan", mt_runs: "Çalışma", mt_ok: "Başarı", mt_dur: "Ort. süre", mt_tools: "Araçlar", mt_tool: "Araç", mt_calls: "Çağrı", mt_fail: "Hata",
       mt_quality: "Kalite ve verimlilik", mt_toolfail: "Araç hataları", mt_tests: "Geçen testler", mt_rereads: "Tekrar okuma/tur", mt_tpt: "Araç/tur", mt_expensive: "En pahalı turlar", mt_repo: "Repo",
@@ -891,13 +891,14 @@ details.more>summary{cursor:pointer;color:var(--faint);font-size:12.5px;padding:
   };
   /* ---------- metrics ---------- */
   var metricsData = null, metricsDays = 7, metricsTimer = null;
+  var metricsSeq = 0, metricsErr = false;
   function fetchMetrics() {
-    var repo = "";
+    var repo = "", seq = ++metricsSeq;
     if (selSession) sessions.forEach(function (se) { if (se.repo_path === selSession) repo = se.repo || ""; });
     fetch("/api/metrics?days=" + metricsDays + (repo ? "&repo=" + encodeURIComponent(repo) : ""), {cache: "no-store"})
       .then(function (r) { if (!r.ok) throw new Error("metrics"); return r.json(); })
-      .then(function (m) { metricsData = m; if (tab === "metrics") renderMetrics(); })
-      .catch(function () { if (tab === "metrics") renderMetrics(); });
+      .then(function (m) { if (seq !== metricsSeq) return; metricsData = m; metricsErr = false; if (tab === "metrics") renderMetrics(); })
+      .catch(function () { if (seq !== metricsSeq) return; metricsErr = true; if (tab === "metrics") renderMetrics(); });   // a slow older reply never overwrites a newer one
   }
   setInterval(function () { if (tab === "metrics") fetchMetrics(); }, 15000);
   fetch("/api/feedback", {cache: "no-store"}).then(function (r) { return r.json(); }).then(function (m) { Object.keys(m).forEach(function (k) { feedbackMap[k] = m[k]; }); }).catch(function () {});
@@ -915,14 +916,19 @@ details.more>summary{cursor:pointer;color:var(--faint);font-size:12.5px;padding:
   }
   function renderMetrics() {
     var box = $("metrics"), m = metricsData;
-    box.textContent = "";
-    var head = el("div", "mhead");
-    var sel = el("select"); sel.setAttribute("aria-label", t("mt_range"));
-    [[1, "mt_d1"], [7, "mt_d7"], [30, "mt_d30"], [90, "mt_d90"]].forEach(function (d) { var o = el("option", "", t(d[1])); o.value = d[0]; if (d[0] === metricsDays) o.selected = true; sel.appendChild(o); });
-    sel.addEventListener("change", function () { metricsDays = parseInt(sel.value, 10); fetchMetrics(); });
-    head.appendChild(sel); head.appendChild(el("span", "note", t("mt_note")));
-    box.appendChild(head);
-    if (!m || !m.overview.turns) { box.appendChild(el("div", "empty", t("mt_none"))); return; }
+    if (!box._body) {   // header + range select are built once so polling keeps the user's selection and focus
+      var head = el("div", "mhead"), sel = el("select"); sel.setAttribute("aria-label", t("mt_range"));
+      [1, 7, 30, 90].forEach(function (d) { var o = el("option"); o.value = d; sel.appendChild(o); });
+      sel.addEventListener("change", function () { metricsDays = parseInt(sel.value, 10); fetchMetrics(); });
+      var nt = el("span", "note"); head.appendChild(sel); head.appendChild(nt);
+      box.textContent = ""; box.appendChild(head); box._body = el("div", "mbody"); box.appendChild(box._body);
+      box._sel = sel; box._note = nt;
+    }
+    [[1, "mt_d1"], [7, "mt_d7"], [30, "mt_d30"], [90, "mt_d90"]].forEach(function (d, i) { box._sel.options[i].textContent = t(d[1]); });
+    box._sel.value = String(metricsDays); box._sel.setAttribute("aria-label", t("mt_range")); box._note.textContent = t("mt_note");
+    var out = box._body; out.textContent = "";
+    if (metricsErr) out.appendChild(el("div", "empty", t("mt_err")));
+    if (!m || !m.overview.turns) { if (metricsErr) return; out.appendChild(el("div", "empty", t("mt_none"))); return; }
     var ov = m.overview, q = m.quality, ef = m.efficiency;
     var cards = el("div", "tcards");
     cards.appendChild(mcard(t("mt_turns"), String(ov.turns), t("mt_turns_sub", ov.turns_ok).replace("{1}", ov.turns_interrupted)));
@@ -930,7 +936,7 @@ details.more>summary{cursor:pointer;color:var(--faint);font-size:12.5px;padding:
     cards.appendChild(mcard(t("mt_upt"), fmtTok(ov.units_per_turn), t("tok_cache") + " " + Math.round(ov.cache_hit * 100) + "%"));
     var rated = ov.feedback_up + ov.feedback_down;
     cards.appendChild(mcard(t("mt_fb"), rated ? Math.round(ov.feedback_up / rated * 100) + "%" : "-", "+" + ov.feedback_up + " / -" + ov.feedback_down));
-    box.appendChild(cards);
+    out.appendChild(cards);
 
     var fs = tsection(t("mt_findings") + " (" + m.findings.length + ")");
     if (!m.findings.length) fs.appendChild(el("div", "hint", t("mt_nofind")));
@@ -940,37 +946,37 @@ details.more>summary{cursor:pointer;color:var(--faint);font-size:12.5px;padding:
       var p2 = el("p"); p2.appendChild(el("i", "", t("mt_suggest"))); p2.appendChild(document.createTextNode(f.suggestion)); d.appendChild(p2);
       fs.appendChild(d);
     });
-    box.appendChild(fs);
+    out.appendChild(fs);
 
     var days = Object.keys(m.days);
     if (days.length > 1) {
       var ds = tsection(t("mt_perday")), bars = el("div", "daybars"), mx = Math.max.apply(null, days.map(function (d) { return m.days[d].units; })) || 1;
       days.forEach(function (d) { var b = el("div"); b.style.height = Math.max(4, m.days[d].units / mx * 100) + "%"; b.title = d + " · " + fmtTok(m.days[d].units) + " · " + m.days[d].turns + " " + t("mt_turns").toLowerCase(); bars.appendChild(b); });
-      ds.appendChild(bars); box.appendChild(ds);
+      ds.appendChild(bars); out.appendChild(ds);
     }
     if (m.agents.length) {
       var as = tsection(t("mt_agents"));
       as.appendChild(mtable([t("mt_agent"), t("mt_runs"), t("mt_ok"), t("mt_dur"), t("k_bl"), t("tok_total")], m.agents.slice(0, 12).map(function (a) {
         return [a.agent, a.runs, {v: a.success_pct + "%", bad: a.success_pct < 70 && a.runs >= 3}, fmtDur(a.avg_duration_s), {v: a.blocked, bad: a.blocked > 0}, fmtTok(a.units)];
       })));
-      box.appendChild(as);
+      out.appendChild(as);
     }
     if (m.tools.length) {
       var ts = tsection(t("mt_tools"));
       ts.appendChild(mtable([t("mt_tool"), t("mt_calls"), t("mt_fail"), t("k_bl"), "ms"], m.tools.slice(0, 10).map(function (x) {
         return [x.tool, x.calls, {v: x.fail_pct + "%", bad: x.fail_pct > 20 && x.calls >= 10}, x.blocked, x.avg_ms];
       })));
-      box.appendChild(ts);
+      out.appendChild(ts);
     }
     var qs = tsection(t("mt_quality")), g = el("div", "dstats");
     function stat(label, val) { var c = el("div", "dstat"); c.appendChild(el("b", "", String(val))); c.appendChild(el("span", "", label)); g.appendChild(c); }
     stat(t("mt_toolfail"), q.tool_fail_pct + "%"); stat(t("k_fo"), q.failovers + "/" + q.worker_runs); stat(t("mt_tests"), q.test_runs ? q.test_pass_pct + "%" : "-");
     stat(t("mt_rereads"), ef.avg_rereads_per_turn); stat(t("mt_tpt"), ef.avg_tools_per_turn); stat(t("tok_compacts"), q.compactions);
-    qs.appendChild(g); box.appendChild(qs);
+    qs.appendChild(g); out.appendChild(qs);
     if (m.expensive_turns.length) {
       var es = tsection(t("mt_expensive"));
       es.appendChild(mtable(["#", t("mt_repo"), t("tok_total"), t("mt_dur"), t("mt_tools")], m.expensive_turns.map(function (e) { return ["#" + e.id, e.repo, fmtTok(e.units), fmtDur(e.duration_s || 0), e.tools]; })));
-      box.appendChild(es);
+      out.appendChild(es);
     }
   }
 
@@ -1274,9 +1280,17 @@ details.more>summary{cursor:pointer;color:var(--faint);font-size:12.5px;padding:
       var b = el("button", "fb " + d[0]); b.type = "button"; b.appendChild(icon(d[2])); b.title = t(d[3]); b.setAttribute("aria-label", t(d[3]));
       b.setAttribute("aria-pressed", String(feedbackMap[turnId] === d[1]));
       b.addEventListener("click", function () {
+        var prev = feedbackMap[turnId];
         feedbackMap[turnId] = d[1];
         Array.prototype.forEach.call(row.children, function (x, i) { x.setAttribute("aria-pressed", String(i === (d[1] > 0 ? 0 : 1))); });
-        fetch("/api/feedback", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({turn: turnId, rating: d[1]})}).catch(function () {});
+        fetch("/api/feedback", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({turn: turnId, rating: d[1]})})
+          .then(function (r) { return r.ok ? r.json() : {ok: false}; })
+          .then(function (res) { if (res && res.ok === false) throw new Error("fb"); if (tab === "metrics") fetchMetrics(); })
+          .catch(function () {   // not saved: undo the optimistic state and resync from the server
+            if (prev === undefined) delete feedbackMap[turnId]; else feedbackMap[turnId] = prev;
+            Array.prototype.forEach.call(row.children, function (x, i) { x.setAttribute("aria-pressed", String(feedbackMap[turnId] === (i === 0 ? 1 : -1))); });
+            fetch("/api/feedback", {cache: "no-store"}).then(function (r) { return r.json(); }).then(function (mm) { Object.keys(mm).forEach(function (k) { feedbackMap[k] = mm[k]; }); }).catch(function () {});
+          });
       });
       row.appendChild(b);
     });
