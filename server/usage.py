@@ -37,6 +37,8 @@ def provider_of(model: str) -> str:
         return "gemini"
     if "glm" in m or "zai" in m:
         return "glm"
+    if "codex" in m or "gpt" in m or "chatgpt" in m:
+        return "codex"
     return "other"
 
 
@@ -225,14 +227,41 @@ def parse_agy_envelope(text: str) -> dict[str, int] | None:
     return None
 
 
+def parse_codex_jsonl(text: str) -> dict[str, int] | None:
+    """Sum `turn.completed.usage` of `codex exec --json`. input_tokens already includes the cached part."""
+    tot = {k: 0 for k in FIELDS}
+    found = False
+    for ln in (text or "").splitlines():
+        ln = ln.strip()
+        if not ln.startswith("{"):
+            continue
+        try:
+            ev = json.loads(ln)
+        except Exception:
+            continue
+        u = ev.get("usage") if isinstance(ev, dict) and ev.get("type") == "turn.completed" else None
+        if not isinstance(u, dict):
+            continue
+        found = True
+        cached = int(u.get("cached_input_tokens") or 0)
+        tot["in"] += max(0, int(u.get("input_tokens") or 0) - cached)
+        tot["cr"] += cached
+        tot["cw"] += int(u.get("cache_write_input_tokens") or 0)
+        tot["out"] += int(u.get("output_tokens") or 0)
+        tot["think"] += int(u.get("reasoning_output_tokens") or 0)
+    return tot if found else None
+
+
 def worker_usage(stdout: str, stderr: str, prompt_text: str, kind: str) -> tuple[dict[str, int], str]:
-    """Best available usage for a worker run -> (record, source). kind: 'opencode' | 'agy' | other."""
+    """Best available usage for a worker run -> (record, source). kind: 'opencode' | 'agy' | 'codex' | other."""
     rec = None
     src = ""
     if kind == "opencode":
         rec, src = parse_opencode_jsonl(stdout), "opencode"
     elif kind == "agy":
         rec, src = parse_agy_envelope(stdout), "agy"
+    elif kind == "codex":
+        rec, src = parse_codex_jsonl(stdout), "codex"
     if rec is None or not any(rec.values()):
         est_in = estimate_tokens(prompt_text)
         est_out = estimate_tokens(stdout)

@@ -2,9 +2,10 @@
 """
 Provider health + failure classification for squad workers (stdlib only, 0 LLM tokens).
 
-Workers run on three subscriptions: GLM (OpenCode / Z.ai), Gemini (agy) and Claude (fallback). When a provider is
+Workers run on four subscriptions: GLM (OpenCode / Z.ai), Gemini (agy), a pool of ChatGPT accounts via Codex (fallback only, see
+codex_pool.py) and Claude (last resort). When a provider is
 out of quota / unauthenticated / rate-limited we remember it for a cooldown so the next workers skip it immediately
-(no wasted call, no waiting) and fall back down the chain:   GLM -> Gemini -> Claude   |   Gemini -> Claude.
+(no wasted call, no waiting) and fall back down the chain:   GLM -> Gemini -> Codex -> Claude   |   Gemini -> Codex -> Claude.
 
 State file: <telemetry dir>/provider-state.json   {"gemini": {"until": ts, "reason": "quota", "detail": "..."}}
 """
@@ -23,6 +24,8 @@ import telemetry  # noqa: E402
 
 COOLDOWN = {"auth": 1800, "quota": 3600, "rate_limit": 300}
 COOLDOWN_CAP = {"auth": 7200, "quota": 18000, "rate_limit": 1800}  # backoff ceiling when a provider keeps failing
+_TRY_AT_RE = re.compile(r"try again at\s+([A-Za-z]{3})[a-z]*\s+(\d{1,2})(?:st|nd|rd|th)?,\s*(\d{4})\s+(\d{1,2}):(\d{2})\s*([AP]M)", re.I)  # Codex: "try again at Dec 29th, 2026 10:29 AM."
+_MONTHS = {m: i for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1)}
 _RESET_RE = re.compile(r"resets?\s+in\s+(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+)s)?", re.I)
 
 
@@ -68,6 +71,17 @@ def _provider_error_text(kind: str, returncode: int, stdout: str, stderr: str) -
                     if str(obj.get("status", "")).upper() not in ("OK", "COMPLETED", "SUCCESS", "") or obj.get("finished_reason") == "error":
                         parts.append(str(obj.get("error") or obj.get("status") or ""))
                     break
+    elif kind == "codex":  # `codex exec --json`: only provider-side error events count, never agent_message text
+        for ln in stdout.splitlines():
+            ln = ln.strip()
+            if ln.startswith("{") and ('"error"' in ln or "turn.failed" in ln):
+                try:
+                    ev = json.loads(ln)
+                except Exception:
+                    continue
+                if isinstance(ev, dict) and ev.get("type") in ("error", "turn.failed"):
+                    err = ev.get("error") or ev.get("message") or ""
+                    parts.append(json.dumps(err, ensure_ascii=False) if isinstance(err, dict) else str(err))
     elif kind == "opencode":
         for ln in stdout.splitlines():
             ln = ln.strip()
@@ -84,26 +98,43 @@ def _provider_error_text(kind: str, returncode: int, stdout: str, stderr: str) -
 
 def classify(kind: str, returncode: int, stdout: str, stderr: str) -> tuple[str, int, str]:
     """Return (reason, cooldown_seconds, detail) for a failed worker run, or ("", 0, "") when it is not a provider
-    availability failure. reason: quota | auth | rate_limit. kind: opencode | agy. A timeout (rc 124) is never a
+    availability failure. reason: quota | auth | rate_limit. kind: opencode | agy | codex. A timeout (rc 124) is never a
     provider verdict."""
     if returncode == 124:
         return "", 0, ""
     blob = _provider_error_text(kind, returncode, stdout, stderr)
     if not blob.strip():
         return "", 0, ""
-    if returncode == 0 and kind == "opencode":
+    if returncode == 0 and kind in ("opencode", "codex"):  # a run that finished is never an availability failure (stderr may carry unrelated warnings)
         return "", 0, ""
     low = blob.lower()
-    if "resource_exhausted" in low or "quota reached" in low or "quota exceeded" in low or "exceeded your current quota" in low or ("insufficient" in low and "balance" in low):
+    if "resource_exhausted" in low or "quota reached" in low or "quota exceeded" in low or "exceeded your current quota" in low or "usage limit" in low or "usage_limit" in low or ("insufficient" in low and "balance" in low):
         m = _RESET_RE.search(blob)
         secs = COOLDOWN["quota"]
+        tin = re.search(r"try again in\s+((?:\d+\s*(?:days?|hours?|hrs?|minutes?|mins?|d|h|m)\s*(?:and\s*)?,?\s*)+)", blob, re.I)
+        if tin:  # relative form: "try again in 3 days 2 hours"
+            sec = 0
+            for n, u in re.findall(r"(\d+)\s*(days?|hours?|hrs?|minutes?|mins?|d|h|m)", tin.group(1), re.I):
+                sec += int(n) * (86400 if u[0].lower() == "d" else 3600 if u[0].lower() == "h" else 60)
+            if sec > 0:
+                return "quota", min(sec + 60, 40 * 86400), "reset:" + _first_line(blob, ("usage limit", "quota"))
+        ta = _TRY_AT_RE.search(blob)
+        if ta and ta.group(1).lower() in _MONTHS:  # absolute reset time (local clock): sleep exactly until then
+            try:
+                hh = int(ta.group(4)) % 12 + (12 if ta.group(6).upper() == "PM" else 0)
+                when = time.mktime((int(ta.group(3)), _MONTHS[ta.group(1).lower()], int(ta.group(2)), hh, int(ta.group(5)), 0, 0, 0, -1))
+                left = int(when - time.time()) + 60
+                if left > 0:
+                    return "quota", min(left, 40 * 86400), "reset:" + _first_line(blob, ("usage limit", "quota"))
+            except (ValueError, OverflowError):
+                pass
         if m and any(m.groups()):
             h, mi, s = (int(x or 0) for x in m.groups())
             secs = max(60, h * 3600 + mi * 60 + s + 30)
             return "quota", secs, "reset:" + _first_line(blob, ("quota", "resource_exhausted", "balance"))
         return "quota", secs, _first_line(blob, ("quota", "resource_exhausted", "balance"))
     compact = low.replace(" ", "")
-    if '"status":401' in compact or "provider.auth" in low or "unauthorized" in low or "authentication fail" in low or "invalid api key" in low or "身份验证" in blob:
+    if '"status":401' in compact or "provider.auth" in low or "unauthorized" in low or "authentication fail" in low or "invalid api key" in low or "身份验证" in blob or "refresh token" in low or "token_expired" in low or "token expired" in low or "log in again" in low or "not logged in" in low:
         return "auth", COOLDOWN["auth"], _first_line(blob, ("auth", "401", "身份验证", "api key"))
     if "rate limit" in low or '"status":429' in compact or "too many requests" in low or "http 429" in low or "code 429" in low or "error 429" in low:
         return "rate_limit", COOLDOWN["rate_limit"], _first_line(blob, ("rate limit", "429", "too many"))
@@ -180,20 +211,30 @@ def status() -> dict[str, Any]:
                          "until": rec["until"], "remaining_s": int(rec["until"] - now)}
         else:
             out[prov] = {"state": "ok"}
+    try:  # Codex pool tier (only when the codex binary + saved accounts exist and SQUAD_CODEX != 0)
+        import codex_pool  # noqa: E402
+
+        cx = codex_pool.status()
+        if cx is not None:
+            out["codex"] = cx
+    except Exception:
+        pass
     return out
 
 
 def fmt_status(st: dict[str, Any]) -> str:
     lines = ["Squad worker providers"]
     for prov, v in st.items():
-        if v["state"] == "ok":
+        if prov == "codex":
+            lines.append(f"  codex   {'ok' if v['state'] == 'ok' else 'DOWN (' + str(v.get('reason')) + ')'}  {v['available']}/{v['accounts']} accounts available")
+        elif v["state"] == "ok":
             lines.append(f"  {prov:<7} ok")
         else:
             m, s = divmod(v["remaining_s"], 60)
             h, m = divmod(m, 60)
             lines.append(f"  {prov:<7} DOWN ({v['reason']}) for {h}h{m:02d}m  {v.get('detail','')}")
     lines.append("  claude  last-resort fallback (not health-tracked; fallback spends Claude quota)")
-    lines.append("  chain: glm -> gemini -> claude | gemini -> claude")
+    lines.append("  chain: glm -> gemini -> codex -> claude | gemini -> codex -> claude   (codex = fallback only; see server/codex_pool.py)")
     return "\n".join(lines)
 
 

@@ -45,6 +45,7 @@ import guardrail  # type: ignore  # noqa: E402
 import telemetry  # type: ignore  # noqa: E402  (server/ is already on sys.path as this file's dir)
 import usage as usage_mod  # type: ignore  # noqa: E402
 import providers  # type: ignore  # noqa: E402
+import codex_pool  # type: ignore  # noqa: E402
 
 
 def _lead_name() -> str:
@@ -67,6 +68,8 @@ def _worker_kind(cmd: list[str]) -> str:
         return "opencode"
     if base.startswith("agy"):
         return "agy"
+    if base.startswith("codex"):
+        return "codex"
     return "claude" if base.startswith("claude") else "other"
 
 
@@ -79,11 +82,8 @@ PERSONA_PREAMBLE = {
 _KIND_PROVIDER = {"opencode": "glm", "agy": "gemini"}
 
 
-def _claude_fallback_cmd(cmd: list[str]) -> tuple[list[str], str] | None:
-    """Build a headless Claude worker command from a GLM/Gemini worker command (same prompt + schema).
-    Returns (cmd, effort) or None when Claude is unavailable / the command carries no prompt."""
-    if not (shutil.which(CLAUDE_BIN) or os.path.isfile(CLAUDE_BIN)):
-        return None
+def _fallback_prompt(cmd: list[str]) -> tuple[str, str] | None:
+    """Prompt (+ schema + persona preamble) and model arg of a GLM/Gemini worker command, for any fallback tier."""
     kind = _worker_kind(cmd)
     if kind == "agy" and "-p" in cmd and cmd.index("-p") + 1 < len(cmd):
         prompt = cmd[cmd.index("-p") + 1]
@@ -101,6 +101,18 @@ def _claude_fallback_cmd(cmd: list[str]) -> tuple[list[str], str] | None:
     if persona in PERSONA_PREAMBLE:
         prompt = PERSONA_PREAMBLE[persona] + "\n\n" + prompt
     model_arg = cmd[cmd.index("--model") + 1] if "--model" in cmd and cmd.index("--model") + 1 < len(cmd) else ""
+    return prompt, model_arg
+
+
+def _claude_fallback_cmd(cmd: list[str]) -> tuple[list[str], str] | None:
+    """Build a headless Claude worker command from a GLM/Gemini worker command (same prompt + schema).
+    Returns (cmd, effort) or None when Claude is unavailable / the command carries no prompt."""
+    if not (shutil.which(CLAUDE_BIN) or os.path.isfile(CLAUDE_BIN)):
+        return None
+    fp = _fallback_prompt(cmd)
+    if fp is None:
+        return None
+    prompt, model_arg = fp
     effort = "high" if model_arg.endswith(("-high", "-xhigh")) or "carbon" in model_arg else "medium"
     model = os.environ.get("SQUAD_FALLBACK_MODEL", "sonnet")
     return (
@@ -111,10 +123,44 @@ def _claude_fallback_cmd(cmd: list[str]) -> tuple[list[str], str] | None:
     )
 
 
+def _codex_fallback_cmd(cmd: list[str]) -> list[str] | None:
+    """Headless Codex worker command (same prompt + schema + persona preamble). Codex has no hook system, so the
+    scope guard is the sandbox (workspace-write) plus the lead's diff review; the persona preamble states the rules."""
+    if not codex_pool.enabled():
+        return None
+    fp = _fallback_prompt(cmd)
+    if fp is None:
+        return None
+    c = [codex_pool.codex_bin(), "exec", "--json", "-s", "workspace-write", "--skip-git-repo-check", "--ephemeral"]
+    if codex_pool.codex_model():
+        c += ["-m", codex_pool.codex_model()]
+    return c + ["--", fp[0]]
+
+
+def _codex_postprocess(res: dict[str, Any]) -> None:
+    """`codex exec --json` prints JSONL events: keep them (usage) and expose the final agent message as stdout so the
+    result parser sees plain worker output like for every other provider."""
+    raw = res.get("stdout") or ""
+    last = ""
+    for ln in raw.splitlines():
+        ln = ln.strip()
+        if ln.startswith("{") and '"agent_message"' in ln:
+            try:
+                ev = json.loads(ln)
+            except Exception:
+                continue
+            item = ev.get("item") if isinstance(ev, dict) else None
+            if isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+                last = item["text"]
+    res["events_raw"] = raw
+    if last:
+        res["stdout"] = last
+
+
 def _emit_worker_usage(res: dict[str, Any], cmd: list[str], persona: str, cwd: pathlib.Path, slug: str, model: str) -> None:
     """Token usage of one worker run (real numbers when the CLI reports them, else a flagged estimate)."""
     try:
-        rec, source = usage_mod.worker_usage(res.get("stdout") or "", res.get("stderr") or "", " ".join(cmd), _worker_kind(cmd))
+        rec, source = usage_mod.worker_usage(res.get("events_raw") or res.get("stdout") or "", res.get("stderr") or "", " ".join(cmd), _worker_kind(cmd))
         p = {k: rec.get(k, 0) for k in usage_mod.FIELDS}
         p.update({"units": usage_mod.units(rec), "source": source, "turns": 1})
         telemetry.emit_event(
@@ -693,7 +739,53 @@ def run_worker_subprocess(
     head, full = _assignment_snippet(cmd)
     model = cmd[cmd.index("--model") + 1] if "--model" in cmd and cmd.index("--model") + 1 < len(cmd) else ""
 
+    def codex_fallback(reason: str, detail: str) -> TupleResult | None:
+        """Tier between the primary provider and Claude: try the Codex accounts best-first; a quota / rate-limit /
+        auth failure sleeps that one account and moves on. None = no account could take the job (-> Claude)."""
+        ccmd = _codex_fallback_cmd(cmd)
+        if ccmd is None:
+            return None
+        emitted = False
+        for acct in codex_pool.candidates():
+            why = f"{prov} {reason} ({detail[:100]}) -> Codex {acct['label']}" if detail else f"{prov} {reason} -> Codex {acct['label']}"
+            if not emitted:
+                telemetry.emit_event("failover", sender=persona, recipient=persona, repo=str(cwd), task_slug=task_slug,
+                                     model="codex", status="warn", headline=why[:300])
+                emitted = True
+            try:
+                env = dict(codex_pool.env_for(acct))   # ONLY the account's CODEX_HOME: never the GLM path's extra_env (it can carry API keys)
+            except OSError:
+                continue  # cannot prepare this account's home: skip it
+            env["SQUAD_WORKER"] = "1"
+            for attempt in (0, 1):
+                codex_pool.begin(acct)
+                try:
+                    res_cx = run_worker_subprocess(ccmd, cwd, persona, task_slug, timeout_sec, env, allow_claude_fallback=False)
+                except OSError:  # binary vanished between the check and the run
+                    return None
+                finally:
+                    codex_pool.end(acct)
+                r2, s2, d2 = res_cx.get("provider_verdict") or ("", 0, "")
+                if r2 == "auth" and attempt == 0 and codex_pool.refresh_if_newer(acct):
+                    continue  # the Switcher store has a newer login: retry this account once with it
+                break
+            if r2:
+                codex_pool.mark_down(acct, r2, s2, d2)
+                continue
+            if int(res_cx.get("returncode") or 0) == 0:
+                codex_pool.mark_ok(acct)
+            res_cx["failover_used"] = True
+            res_cx["failover_emitted"] = True
+            res_cx["actual_model"] = "codex" + (f"-{codex_pool.codex_model()}" if codex_pool.codex_model() else "")
+            res_cx["failover_reason"] = why
+            return res_cx
+        return None
+
     def fallback(reason: str, detail: str) -> TupleResult | None:
+        if allow_claude_fallback:
+            cx = codex_fallback(reason, detail)
+            if cx is not None:
+                return cx
         built = _claude_fallback_cmd(cmd) if allow_claude_fallback else None
         if built is None:
             return None
@@ -728,22 +820,25 @@ def run_worker_subprocess(
         model=model or kind, status="working", headline=head, payload={"prompt": full},
     )
     res = _run_worker_subprocess_impl(cmd, cwd, persona, task_slug, timeout_sec, extra_env)
-    reason, secs, detail = providers.classify(kind, int(res.get("returncode") or 0), res.get("stdout") or "", res.get("stderr") or "") if prov else ("", 0, "")
+    reason, secs, detail = providers.classify(kind, int(res.get("returncode") or 0), res.get("stdout") or "", res.get("stderr") or "") if (prov or kind == "codex") else ("", 0, "")
+    if kind == "codex":
+        res["provider_verdict"] = (reason, secs, detail)   # the per-account loop in codex_fallback decides, not the provider table
+        _codex_postprocess(res)
     telemetry.emit_event(
         "worker_end", sender=persona, recipient="squad-mcp", repo=str(cwd), task_slug=task_slug, model=model or kind,
         status="ok" if res.get("returncode") == 0 and not reason else "fail",
-        headline=(f"{prov} {reason}: " if reason else "") + f"exit={res.get('returncode')} in {res.get('duration_sec')}s",
+        headline=(f"{prov or kind} {reason}: " if reason else "") + f"exit={res.get('returncode')} in {res.get('duration_sec')}s",
         payload={"stdout_tail": (res.get("stdout") or "")[-1500:], "stderr_tail": (res.get("stderr") or "")[-600:]},
     )
-    if reason:
+    if reason and prov:
         providers.mark_down(prov, reason, secs, detail)
         fb = fallback(reason, detail)
         if fb is not None:
             return fb
-    elif kind in ("opencode", "agy"):
+    elif not reason and kind in ("opencode", "agy", "codex"):
         if prov and int(res.get("returncode") or 0) == 0:
             providers.mark_ok(prov)  # recovered: later workers use this provider again, no leftover cooldown/backoff
-        _emit_worker_usage(res, cmd, persona, cwd, task_slug, model)
+        _emit_worker_usage(res, cmd, persona, cwd, task_slug, model or kind)
     return res
 
 

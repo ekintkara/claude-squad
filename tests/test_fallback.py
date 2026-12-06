@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fallback chain tests with fake provider CLIs (no network, no LLM): GLM -> Gemini -> Claude."""
+"""Fallback chain tests with fake provider CLIs (no network, no LLM): GLM -> Gemini -> Codex pool -> Claude."""
 
 import json
 import os
@@ -33,6 +33,24 @@ echo '{"type":"result","result":"{\\"status\\":\\"completed\\",\\"summary\\":\\"
 """
 
 
+CODEX_FAKE = """#!/bin/sh
+echo "$CODEX_HOME" >> "$FAKE_MARK_CODEX"
+echo "$@" > "$FAKE_ARGS_CODEX"
+if grep -q QUOTA "$CODEX_HOME/auth.json"; then
+  echo '{"type":"error","message":"You have hit your usage limit. Try again in 3 days."}'
+  echo '{"type":"turn.failed","error":{"message":"You have hit your usage limit. Try again in 3 days."}}'
+  exit 1
+fi
+if grep -q TASKFAIL "$CODEX_HOME/auth.json"; then
+  echo '{"type":"item.completed","item":{"id":"i","type":"agent_message","text":"could not finish"}}'
+  exit 1
+fi
+echo '{"type":"thread.started","thread_id":"t"}'
+echo '{"type":"item.completed","item":{"id":"i","type":"agent_message","text":"{\\"status\\":\\"completed\\",\\"summary\\":\\"codex did it\\"}"}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":400,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5}}'
+"""
+
+
 def make_bin(d: Path, name: str, body: str) -> None:
     p = d / name
     p.write_text(body)
@@ -55,8 +73,18 @@ class FallbackTests(unittest.TestCase):
             "PATH": f"{self.bins}:{os.environ['PATH']}", "SQUAD_TELEMETRY_DIR": str(self.tel),
             "FAKE_MARK_AGY": str(self.d / "agy.mark"), "FAKE_MARK_OC": str(self.d / "oc.mark"),
             "FAKE_MARK_CLAUDE": str(self.d / "claude.mark"), "FAKE_ARGS_CLAUDE": str(self.d / "claude.args"),
+            "FAKE_MARK_CODEX": str(self.d / "codex.mark"), "FAKE_ARGS_CODEX": str(self.d / "codex.args"),
+            "SQUAD_CODEX": "0",  # hermetic: never touch the real ~/.codex accounts; Codex tests opt in via enable_codex()
         })
         self.env.pop("SQUAD_TELEMETRY_DISABLED", None)
+
+    def enable_codex(self, *auths: str) -> None:
+        acc = self.d / "accounts"
+        acc.mkdir()
+        for i, body in enumerate(auths, 1):
+            (acc / f"a{i}.auth.json").write_text(body)
+        make_bin(self.bins, "codex", CODEX_FAKE)
+        self.env.update({"SQUAD_CODEX": "1", "SQUAD_CODEX_ACCOUNTS": str(acc), "SQUAD_CODEX_BIN": str(self.bins / "codex")})
 
     def run_py(self, code: str) -> str:
         pre = f"import sys,pathlib,json;sys.path.insert(0,{str(ROOT / 'server')!r});import squad_mcp as m,providers;R=pathlib.Path({str(self.repo)!r});"
@@ -118,6 +146,130 @@ class FallbackTests(unittest.TestCase):
                           "r=m.run_opencode_with_gemini_failover(oc,ag,R,'qa-engineer','t1',{},'gemini-4-neon-high');print(r.get('actual_model'), r['returncode'])")
         self.assertIn("claude-sonnet 0", out)
         self.assertEqual(self.marks("claude.mark"), 1)
+
+    GEM = "c=[m.AGY_BIN,'--agent','ui-specialist','--model','gemini-4-carbon-high','-p','do it'];r=m.run_worker_subprocess(c,R,'ui-specialist','%s');"
+    SHOW = "print(json.dumps({k:r.get(k) for k in ('actual_model','returncode')}), m.extract_json_object(r['stdout']).get('summary'))"
+
+    def test_gemini_quota_goes_to_codex_before_claude(self):
+        make_bin(self.bins, "agy", AGY_QUOTA)
+        make_bin(self.bins, "claude", CLAUDE_OK)
+        self.enable_codex("ONE", "TWO")
+        out = self.run_py(self.GEM % "t1" + self.SHOW)
+        self.assertIn("codex did it", out)
+        self.assertIn('"actual_model": "codex"', out)
+        self.assertEqual(self.marks("claude.mark"), 0)
+        args = (self.d / "codex.args").read_text()
+        self.assertIn("exec --json -s workspace-write", args)
+        self.assertIn("do it", args)
+        homes = (self.d / "codex.mark").read_text().split()
+        self.assertTrue(homes[0].endswith(tuple("0123456789abcdef")) and "codex-homes" in homes[0])
+        self.assertEqual(oct(os.stat(homes[0]).st_mode & 0o777), "0o700")
+        self.assertEqual(oct(os.stat(Path(homes[0]) / "auth.json").st_mode & 0o777), "0o600")
+        evs = self.events()
+        self.assertTrue(any(e["type"] == "failover" and "Codex" in e["headline"] for e in evs))
+        use = [e for e in evs if e["type"] == "usage" and e["model"] == "codex"]
+        self.assertEqual(len(use), 1)
+        self.assertEqual((use[0]["payload"]["in"], use[0]["payload"]["cr"], use[0]["payload"]["out"]), (600, 400, 20))
+        # Gemini is remembered as down: the next worker goes straight to Codex
+        self.run_py(self.GEM % "t2")
+        self.assertEqual(self.marks("agy.mark"), 1)
+        self.assertEqual(self.marks("claude.mark"), 0)
+
+    def test_codex_account_quota_rotates_to_next_account_then_is_skipped(self):
+        make_bin(self.bins, "agy", AGY_QUOTA)
+        make_bin(self.bins, "claude", CLAUDE_OK)
+        self.enable_codex("QUOTA", "TWO")
+        out = self.run_py(self.GEM % "t1" + self.SHOW)
+        self.assertIn("codex did it", out)
+        self.assertEqual(self.marks("codex.mark"), 2)  # a1 failed on quota, a2 took the job
+        st = json.loads((self.tel / "provider-state.json").read_text())
+        down = [k for k in st if k.startswith("codex:") and "until" in st[k]]
+        self.assertEqual(len(down), 1)
+        self.assertEqual(st[down[0]]["reason"], "quota")
+        self.run_py(self.GEM % "t2")
+        self.assertEqual(self.marks("codex.mark"), 3)  # a1 skipped this time: only a2 ran
+        self.assertEqual(self.marks("claude.mark"), 0)
+
+    def test_all_codex_accounts_exhausted_ends_on_claude(self):
+        make_bin(self.bins, "agy", AGY_QUOTA)
+        make_bin(self.bins, "claude", CLAUDE_OK)
+        self.enable_codex("QUOTA", "QUOTA")
+        out = self.run_py(self.GEM % "t1" + self.SHOW)
+        self.assertIn("claude did it", out)
+        self.assertEqual(self.marks("codex.mark"), 2)
+        self.assertEqual(self.marks("claude.mark"), 1)
+        self.run_py(self.GEM % "t2")  # every account sleeps now: no codex call at all
+        self.assertEqual(self.marks("codex.mark"), 2)
+        self.assertEqual(self.marks("claude.mark"), 2)
+
+    def test_codex_task_failure_is_returned_not_retried_elsewhere(self):
+        make_bin(self.bins, "agy", AGY_QUOTA)
+        make_bin(self.bins, "claude", CLAUDE_OK)
+        self.enable_codex("TASKFAIL", "TWO")
+        out = self.run_py(self.GEM % "t1" + "print(r['returncode'], r['stdout'])")
+        self.assertIn("1 could not finish", out)
+        self.assertEqual(self.marks("codex.mark"), 1)   # not a provider verdict: no other account, no Claude
+        self.assertEqual(self.marks("claude.mark"), 0)
+
+    def test_healthy_primary_never_touches_codex(self):
+        make_bin(self.bins, "agy", AGY_OK)
+        make_bin(self.bins, "claude", CLAUDE_OK)
+        self.enable_codex("ONE")
+        out = self.run_py(self.GEM % "t1" + self.SHOW)
+        self.assertIn("gemini did it", out)
+        self.assertEqual(self.marks("codex.mark"), 0)
+
+    def test_codex_disabled_keeps_old_chain(self):
+        make_bin(self.bins, "agy", AGY_QUOTA)
+        make_bin(self.bins, "claude", CLAUDE_OK)
+        self.enable_codex("ONE")
+        self.env["SQUAD_CODEX"] = "0"
+        out = self.run_py(self.GEM % "t1" + self.SHOW)
+        self.assertIn("claude did it", out)
+        self.assertEqual(self.marks("codex.mark"), 0)
+
+    def test_codex_usage_limit_error_sets_exact_cooldown_until_reset_time(self):
+        import time as _t
+        fut = _t.localtime(_t.time() + 3 * 86400 + 3600)
+        when = _t.strftime("%b %d, %Y %I:%M %p", fut).replace(" 0", " ", 1)
+        blob = '{"type":"error","message":"You\u2019ve hit your usage limit. Upgrade to Plus to continue, or try again at %s."}' % when
+        out = self.run_py(f"print(json.dumps(providers.classify('codex',1,{blob!r},'Reading additional input from stdin...')[:2]))")
+        reason, secs = json.loads(out)
+        self.assertEqual(reason, "quota")
+        self.assertTrue(3 * 86400 < secs < 3 * 86400 + 7200, secs)
+        # a model's own agent_message is never a verdict
+        msg = '{"type":"item.completed","item":{"type":"agent_message","text":"I hit your usage limit 429 unauthorized"}}'
+        self.assertEqual(self.run_py(f"print(json.dumps(providers.classify('codex',1,{msg!r},'')[:2]))"), '["", 0]')
+
+    def test_codex_prepare_home_is_safe_under_parallel_workers(self):
+        self.enable_codex("ONE")
+        out = self.run_py("import codex_pool as c,threading\n"
+                          "a=c.accounts()[0];errs=[]\n"
+                          "def w():\n"
+                          "    try:\n"
+                          "        for _ in range(60):\n"
+                          "            c.prepare_home(a, force=True); assert (a['home']/'auth.json').read_text()=='ONE'\n"
+                          "    except BaseException as e: errs.append(repr(e))\n"
+                          "ts=[threading.Thread(target=w) for _ in range(8)]\n"
+                          "[t.start() for t in ts];[t.join() for t in ts];print(errs)")
+        self.assertEqual(out, "[]")
+
+    def test_codex_exit0_with_unrelated_stderr_warning_is_not_a_failure(self):
+        out = self.run_py("print(providers.classify('codex',0,'{\"type\":\"turn.completed\"}','MCP client failed: Unauthorized, please log in again'))")
+        self.assertEqual(out, "('', 0, '')")
+
+    def test_codex_relative_reset_time(self):
+        out = self.run_py("print(providers.classify('codex',1,'{\"type\":\"error\",\"message\":\"usage limit. try again in 3 days 2 hours.\"}','')[:2])")
+        self.assertEqual(out, "('quota', 266460)")
+
+    def test_codex_status_in_providers_cli(self):
+        self.enable_codex("ONE", "TWO")
+        out = subprocess.run([sys.executable, str(ROOT / "server" / "providers.py")], text=True, capture_output=True, env=self.env).stdout
+        self.assertIn("codex", out)
+        self.assertIn("2/2 accounts", out)
+        pool = subprocess.run([sys.executable, str(ROOT / "server" / "codex_pool.py")], text=True, capture_output=True, env=self.env).stdout
+        self.assertIn("2/2 accounts available", pool)
+        self.assertNotIn("ONE", pool + out)
 
     def test_providers_status_cli(self):
         out = subprocess.run([sys.executable, str(ROOT / "server" / "providers.py")], text=True, capture_output=True, env=self.env).stdout

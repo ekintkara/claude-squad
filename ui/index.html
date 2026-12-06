@@ -505,7 +505,7 @@ details.more>summary{cursor:pointer;color:var(--faint);font-size:12.5px;padding:
       working_now: "Working…", worked_for: "Worked for {0}", tool_calls_n: "{0} tool calls", n_failed: "{0} failed", msgs_n: "{0} messages",
       background: "Background activity", new_chat: "New chat", no_chats: "No chats yet.", no_match: "Nothing matches your search.", th_none: "No chat selected",
       empty_title: "Waiting for the first message", map_hint: "Click an agent for details",
-      prov_title: "Worker providers", prov_all_ok: "All providers available.", prov_fallback_note: "Workers fall back to Claude while a provider is down."
+      prov_title: "Worker providers", prov_all_ok: "All providers available.", prov_fallback_note: "While a provider is down, workers fall back to Gemini, then Codex, then Claude.", prov_accounts: "{0} of"
     },
     tr: {
       v_live: "Canlı", v_map: "Harita", v_tokens: "Token", v_metrics: "Metrikler", views_aria: "Görünümler", providers: "Sağlayıcılar",
@@ -516,7 +516,7 @@ details.more>summary{cursor:pointer;color:var(--faint);font-size:12.5px;padding:
       working_now: "Çalışıyor…", worked_for: "{0} çalıştı", tool_calls_n: "{0} araç çağrısı", n_failed: "{0} hata", msgs_n: "{0} mesaj",
       background: "Arka plan etkinliği", new_chat: "Yeni sohbet", no_chats: "Henüz sohbet yok.", no_match: "Aramanla eşleşen yok.", th_none: "Sohbet seçilmedi",
       empty_title: "İlk mesaj bekleniyor", map_hint: "Ayrıntı için bir ajana tıkla",
-      prov_title: "İşçi sağlayıcıları", prov_all_ok: "Tüm sağlayıcılar kullanılabilir.", prov_fallback_note: "Sağlayıcı kapalıyken işçiler Claude'a döner."
+      prov_title: "İşçi sağlayıcıları", prov_all_ok: "Tüm sağlayıcılar kullanılabilir.", prov_fallback_note: "Sağlayıcı kapalıyken işçiler sırayla Gemini, Codex, Claude'a döner.", prov_accounts: "{0} /"
     }
   });
 
@@ -807,7 +807,7 @@ details.more>summary{cursor:pointer;color:var(--faint);font-size:12.5px;padding:
   function scheduleUsage() { if (!usageTimer) usageTimer = setTimeout(function () { usageTimer = null; fetchUsage(); }, 600); }
   setInterval(fetchUsage, 5000);
 
-  var PROV_COLOR = {"claude-opus": "#e2a977", "claude-sonnet": "#f2cfa9", "gemini": "#8cb4f6", "glm": "#62d0c1", "other": "#9aa3b8"};
+  var PROV_COLOR = {"claude-opus": "#e2a977", "claude-sonnet": "#f2cfa9", "gemini": "#8cb4f6", "glm": "#62d0c1", "codex": "#74aa9c", "other": "#9aa3b8"};
   function tcard(label, value, sub) {
     var c = el("div", "tcard"); c.appendChild(el("b", "", value)); c.appendChild(el("span", "", label));
     if (sub) c.appendChild(el("small", "", sub));
@@ -1694,17 +1694,18 @@ details.more>summary{cursor:pointer;color:var(--faint);font-size:12.5px;padding:
   }
 
   /* ---------------------------------------------------------------- providers popover */
-  var PROV_NAME = {glm: "GLM", gemini: "Gemini", claude: "Claude"}, provDown = {}, provState = {};
+  var PROV_NAME = {glm: "GLM", gemini: "Gemini", codex: "Codex", claude: "Claude"}, provDown = {}, provState = {};
   function renderProviders(st) {
     provState = st;
     var pop = $("pop"); pop.textContent = "";
     pop.appendChild(el("h4", "", t("prov_title")));
     var anyDown = false;
-    ["glm", "gemini"].forEach(function (k) {
+    ["glm", "gemini", "codex"].forEach(function (k) {
+      if (k === "codex" && !st.codex) return;   // the Codex tier only exists when accounts are configured
       var v = st[k] || {state: "ok"}, down = v.state === "down"; if (down) anyDown = true;
       var row = el("div", "prow"); row.appendChild(el("i", "led" + (down ? "" : " live"))); if (down) row.firstChild.style.background = "var(--fail)";
       row.appendChild(el("span", "", PROV_NAME[k]));
-      row.appendChild(el("span", "sub", down ? t("prov_" + v.reason) + " · " + fmtDur(v.remaining_s) : t("prov_ok")));
+      row.appendChild(el("span", "sub", (k === "codex" ? t("prov_accounts", v.available) + " " + v.accounts + " · " : "") + (down ? t("prov_" + v.reason) + " · " + fmtDur(v.remaining_s) : t("prov_ok"))));
       pop.appendChild(row);
       if (down && !provDown[k]) alertBanner("failover", PROV_NAME[k] + ": " + t("prov_" + v.reason) + " → " + t("prov_fallback"));
       if (!down && provDown[k]) alertBanner("ok", PROV_NAME[k] + ": " + t("prov_back"));
