@@ -187,3 +187,19 @@ claude-squad --logs prune --metrics-days 365
 Web UI'daki **Metrics** sekmesi aynı raporu gösterir; yanıtlara 👍/👎 verilebilir (`POST /api/feedback`, yalnız 127.0.0.1 kaynaklı; not metni saklanmaz). Maliyet birimleri göreli token ağırlığıdır (input 1, cache yazma 1.25, cache okuma 0.1, output 5), para değildir.
 
 Bilinen sınırlar: OpenCode/Gemini'nin kendi iç araç çağrıları görünmez; Gemini token alanları başarı durumunda doğrulanmadı (tahmin işaretlenir); Windows'ta süreç soyağacı denetimi yok.
+
+## ZCode Idle-time Hattı (ücretsiz, asenkron)
+
+ZCode masaüstü uygulamasının "Idle-time task" özelliği, boşta kalan (off-peak) kapasitede GLM-5.3 ile görev çalıştırır ve normal coding-plan kotasından yemez. claude-squad bu özelliği kendi hattı olarak kullanır:
+
+- **Gönderme:** `submit_idle_task` MCP aracı (dispatcher çağırır) ya da `claude-squad --idle submit ...`. Araç, ZCode'un kendi "Create Idle-time task" formunu yerel DevTools protokolüyle (127.0.0.1) doldurur; bileti uygulamanın kendisi alır, bu kod kimlik bilgisi, token veya anahtarlığa hiç dokunmaz.
+- **Durum/sonuç:** `idle_task_status` / `claude-squad --idle status|result ID`; durum `~/.zcode/v2/tasks-index.sqlite`, sonuç metni `~/.zcode/cli/db/db.sqlite` içinden salt-okunur okunur (CDP gerekmez).
+- **Hazır kullanım örnekleri:** `standup` (haftalık git standup özeti), `ci-failures` (başarısız/flaky test raporu), `docs-sync` (doküman-kod tutarlılık kontrolü): `claude-squad --idle submit --template docs-sync --repo <klasör>`.
+- **Modlar:** `ask` (varsayılan; ZCode'un "Ask before changes" modu), `guarded` ("Autonomous"), `plan`, `full` ("Full access", onaysız; yalnız açıkça istenirse). Gönderimden sonra ZCode'un kaydettiği klasör ve mod istenenle karşılaştırılır; uyuşmazsa hat başarı bildirmez, görev id'sini verip iptali ister.
+- **Eşzamanlılık:** gönderimler tek ZCode penceresini sürdüğü için süreçler arası kilitle sıraya girer; aynı klasör adını taşıyan iki ZCode projesi varsa gönderim açık hata verir.
+- **Asenkron:** görev dakikalar-saatler sonra başlar; ZCode uygulaması açık kalmalı. Dispatcher gönderdikten sonra beklemez, id'yi söyler.
+- **ZCode zaten açıksa:** DevTools portu yoksa araç uygulamayı kendiliğinden kapatmaz; `claude-squad --idle start --restart` ile yeniden başlatılır (kaydedilmemiş taslaklar kaybolur). Kapalıysa kendisi portlu başlatır.
+- **Başka bilgisayar:** `git pull` + `python3 install.py`; ZCode'u kurup giriş yapmak yeterli. `claude-squad --idle doctor` hazır mı gösterir. Sürüm uyuşmazlığı (UI test-id veya veritabanı şeması değişirse) hat sessizce yanlış çalışmak yerine açık hata verir.
+- **Doğrulama (macOS, ZCode 4.1.2):** gerçek idle görevi gönderildi, ~2 dakikada tamamlandı, sonuç okundu; 5 saatlik kota göstergesi değişmedi. Windows/Linux yolları kodlandı ama denenmedi (`ZCODE_BIN`, `ZCODE_HOME` ile ezilebilir).
+- **Ücretsiz katman sınırı:** ZCode ücretsiz katmanda dönem başına yalnızca birkaç idle görevine izin verir; bu hesapta üçüncü görevden sonra "Free tier limit reached. You can create another task in 17 hr 8 min" görüldü (kesin sayı ve sıfırlanma kuralı doğrulanmadı). Sınırdayken oluştur düğmesi pasifleşir; hat bunu ZCode'un kendi mesajıyla bildirir (`IdleQuotaError`), yeniden denemez. Kalan hakkı görmek için `claude-squad --idle quota`.
+- **Güvenlik notu:** ZCode DevTools portu (loopback) açıkken aynı makinedeki süreçler uygulamayı kontrol edebilir; bu yüzden uygulama yalnız bu hat için portlu başlatılır.

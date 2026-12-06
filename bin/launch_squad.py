@@ -44,6 +44,7 @@ Cross-platform Inverted-Pyramid launcher & Git auto-syncer for claude-squad (Win
    - `claude-squad --providers [reset [glm|gemini]]` : worker provider health (quota/auth cooldowns) + reset
    - Worker fallback chain: GLM -> Gemini -> Claude (Sonnet; SQUAD_FALLBACK_MODEL) when a provider is out of quota /
      unauthenticated / rate-limited; the failed provider is skipped until its cooldown ends.
+   - `claude-squad --idle [doctor|start|submit|status|result|list]` : ZCode idle-time lane (free off-peak GLM-5.3 tasks, asynchronous)
    - `claude-squad --usage`            : Token usage report (by provider / model / agent / task, cache-hit, context vs compaction line)
 """
 
@@ -501,6 +502,10 @@ def main() -> int:
 
     if "--usage" in raw_args:
         return subprocess.call([get_python_bin(), str(ORCH_ROOT / "server" / "usage.py")])
+
+    if "--idle" in raw_args:
+        extra = raw_args[raw_args.index("--idle") + 1:]
+        return subprocess.call([get_python_bin(), str(ORCH_ROOT / "server" / "zcode_idle.py"), *(extra or ["doctor"])])
 
     if "--ui-only" in raw_args:
         try:

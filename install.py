@@ -462,13 +462,25 @@ def run_doctor() -> int:
         issues += 1
 
     for tname, label in (("test_usage.py", "Token-usage / telemetry hook"), ("test_fallback.py", "Worker fallback chain (GLM -> Gemini -> Claude)"),
-                         ("test_profiles_board.py", "Project profiles + team board"), ("test_session_scope.py", "Nested-session scoping"), ("test_specialists.py", "Specialist agents + guardrails"), ("test_metrics.py", "Logging policy + metrics ledger"), ("test_metrics_hardening.py", "Ledger hardening regressions")):
+                         ("test_profiles_board.py", "Project profiles + team board"), ("test_session_scope.py", "Nested-session scoping"), ("test_specialists.py", "Specialist agents + guardrails"), ("test_metrics.py", "Logging policy + metrics ledger"), ("test_metrics_hardening.py", "Ledger hardening regressions"), ("test_zcode_idle.py", "ZCode idle-time lane")):
         u_proc = subprocess.run([PYTHON_BIN, str(REPO_ROOT / "tests" / tname)], text=True, encoding="utf-8", errors="replace", capture_output=True)
         if u_proc.returncode == 0:
             print(f"  [OK] {label} unit tests passed")
         else:
             print(f"  [FAIL] {label} unit tests failed:\n{u_proc.stderr[-800:]}")
             issues += 1
+
+    try:  # optional ZCode idle-time lane (free off-peak GLM-5.3 tasks); never fails the doctor
+        sys.path.insert(0, str(REPO_ROOT / "server"))
+        import zcode_idle  # type: ignore
+
+        zd = zcode_idle.doctor()
+        if zd["ready"]:
+            print(f"  [OK] ZCode idle-time lane ready (app {'running' if zd['running'] else 'closed - starts on demand'}; `claude-squad --idle`)")
+        else:
+            print("  [INFO] ZCode idle-time lane not available on this machine (install + sign in to the ZCode desktop app to enable it)")
+    except Exception:
+        pass
 
     try:  # live provider health (state learned from real failures; no calls are made here)
         sys.path.insert(0, str(REPO_ROOT / "server"))

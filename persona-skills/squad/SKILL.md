@@ -28,3 +28,7 @@ Then classify every remaining request into **Tier 0**, **Tier 1**, or **Tier 2**
   1. Delegate architecture & Hindsight consultation to **`@oracle-architect` (`Opus 5.5`)** to produce locked `01-plan.md` + disjoint slices.
   2. Execute all slices simultaneously via `mcp__squad-orchestrator__dispatch_parallel_wave` across **GLM 5.4** and **Gemini 4**.
   3. Run unified `delegate_qa` + `collect_review_bundle` and invoke **`@adversarial-reviewer` (`Opus 5.5`)** for final sign-off.
+
+
+## Idle-time lane (free, asynchronous)
+Non-urgent batch work (docs-vs-code sync, CI failure/flaky report, weekly standup, read-only audits) can go to `mcp__squad-orchestrator__submit_idle_task` (ZCode idle-time tasks, GLM-5.3, no normal quota). It starts minutes to hours later: submit, report the task id, do not wait. Read results with `idle_task_status`. Default mode `ask` (ZCode's "Ask before changes") pauses before file changes; `full` only on explicit user request. The free tier allows only a few tasks per period (observed: 3, then a long wait): batch valuable work, and on a limit error tell the user the wait instead of retrying.

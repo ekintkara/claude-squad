@@ -1860,6 +1860,40 @@ def tool_collect_review_bundle(args: dict[str, Any]) -> dict[str, Any]:
 # MCP JSON-RPC 2.0 Server Definition
 # ---------------------------------------------------------------------------
 
+
+def tool_submit_idle_task(args: dict[str, Any]) -> dict[str, Any]:
+    """Queue a task on ZCode's free idle-time (off-peak) lane. Asynchronous: runs minutes to hours later, no normal quota used."""
+    import zcode_idle
+    if not args.get("workspace_dir"):
+        return {"status": "error", "error": "workspace_dir is required"}
+    if args.get("mode") not in (None, "", "ask", "guarded", "plan", "full"):
+        return {"status": "error", "error": "mode must be one of ask, guarded, plan, full"}
+    try:
+        r = zcode_idle.submit(str(args.get("title", "")), str(args.get("instructions", "")), str(args["workspace_dir"]),
+                              str(args.get("mode", "")), template=str(args.get("template", "")))
+    except zcode_idle.ZCodeIdleError as exc:
+        return {"status": "error", "error": str(exc)}
+    r["next"] = "Tell the user the task is queued. Check later with idle_task_status (include_result=true once completed); do not wait or poll in a loop."
+    return r
+
+
+def tool_idle_task_status(args: dict[str, Any]) -> dict[str, Any]:
+    import zcode_idle
+    try:
+        if not args.get("task_id"):
+            return {"status": "error", "error": "task_id is required"}
+        return zcode_idle.status(str(args["task_id"]), bool(args.get("include_result", True)), max(200, min(int(args.get("max_chars", 12000)), 100000)))
+    except zcode_idle.ZCodeIdleError as exc:
+        return {"status": "error", "error": str(exc)}
+
+
+def tool_list_idle_tasks(args: dict[str, Any]) -> dict[str, Any]:
+    import zcode_idle
+    try:
+        return {"tasks": zcode_idle.list_tasks(max(1, min(int(args.get("limit", 10)), 50)))}
+    except zcode_idle.ZCodeIdleError as exc:
+        return {"status": "error", "error": str(exc)}
+
 TOOLS_SPEC = [
     {
         "name": "inspect_project_context",
@@ -2015,6 +2049,36 @@ TOOLS_SPEC = [
         },
     },
     {
+        "name": "submit_idle_task",
+        "description": "Queues a NON-URGENT task on ZCode's free idle-time lane (GLM-5.3, no normal quota used). Asynchronous: it starts minutes to hours later; do not wait. Use for batch/background work (doc-sync checks, CI-failure reports, weekly summaries, read-only audits). Do not use for interactive or urgent work. Needs the ZCode desktop app installed and signed in.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["workspace_dir"],
+            "properties": {
+                "workspace_dir": {"type": "string", "description": "Project folder the task runs in."},
+                "title": {"type": "string", "description": "Short title (<=60 chars). Optional with a template."},
+                "instructions": {"type": "string", "description": "Self-contained prompt: goal, constraints, expected result. The task runs unattended. Optional with a template (then it is added as extra context)."},
+                "template": {"type": "string", "enum": ["standup", "ci-failures", "docs-sync"], "description": "ZCode's built-in idle use cases: standup = weekly git standup summary, ci-failures = failing/flaky test report, docs-sync = docs-vs-code consistency check."},
+                "mode": {"type": "string", "enum": ["ask", "guarded", "plan", "full"],
+                         "description": "ask = pauses before file changes (safe for read-only analysis); full = no confirmations (only when the user explicitly wants unattended changes)."},
+            },
+        },
+    },
+    {
+        "name": "idle_task_status",
+        "description": "Status of an idle-time task (queued -> running -> completed/failed) and, once finished, its result text.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["task_id"],
+            "properties": {"task_id": {"type": "string"}, "include_result": {"type": "boolean", "default": True}, "max_chars": {"type": "integer", "default": 12000}},
+        },
+    },
+    {
+        "name": "list_idle_tasks",
+        "description": "Recent idle-time tasks with their status.",
+        "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer", "default": 10}}},
+    },
+    {
         "name": "collect_review_bundle",
         "description": "Collects git diff, scope contract, implementer summary, and QA report for Opus 5.5 final architectural & security review.",
         "inputSchema": {
@@ -2038,6 +2102,9 @@ TOOL_HANDLERS = {
     "delegate_ui_specialist": tool_delegate_ui_specialist,
     "delegate_qa": tool_delegate_qa,
     "collect_review_bundle": tool_collect_review_bundle,
+    "submit_idle_task": tool_submit_idle_task,
+    "idle_task_status": tool_idle_task_status,
+    "list_idle_tasks": tool_list_idle_tasks,
 }
 
 
@@ -2083,7 +2150,7 @@ def handle_rpc(msg: dict[str, Any]) -> dict[str, Any] | None:
                 "dispatch", sender=_lead_name(), recipient="squad-mcp",
                 repo=str(arguments.get("workspace_dir", "")), task_slug=str(arguments.get("task_slug", "")),
                 status="working", headline=f"{name}",
-                payload={k: v for k, v in arguments.items() if k not in ("plan_markdown",)},
+                payload={k: v for k, v in arguments.items() if k not in ("plan_markdown", "instructions")},
             )
             data = handler(arguments)
             if isinstance(data, dict):
