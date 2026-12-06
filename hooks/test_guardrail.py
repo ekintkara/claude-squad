@@ -159,7 +159,8 @@ class GuardrailTests(unittest.TestCase):
             {
                 "toolCall": {"name": "run_command", "args": {"CommandLine": "git push origin main"}},
                 "cwd": str(self.repo),
-            }
+            },
+            {"SQUAD_ACTIVE_PERSONA": "ui-specialist"},
         )
         self.assertEqual(push_block["decision"], "deny")
 

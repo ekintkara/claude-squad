@@ -36,9 +36,9 @@ SECRET_BASENAME_PATTERNS = [
 ALLOWED_ENV_EXAMPLES = {".env.example", ".env.sample", ".env.template", ".env.test.example"}
 
 DEFAULT_FORBIDDEN_BASH = [
-    (r"\bgit\s+push\b", "Remote 'git push' is blocked by negative constraints; user pushes manually."),
     (r"\bgit\s+reset\s+--hard\b", "'git reset --hard' is blocked to prevent destructive work loss."),
     (r"\brm\s+-rf\s+(/(\s|$)|~|\$HOME|\.\.?(\s|/|$)|src\b|tests?\b)", "Destructive 'rm -rf' on critical paths is blocked."),
+    (r"\b(Remove-Item|ri|del|rd|rmdir)\b.*(-Recurse|/s).*(\bsrc\b|\btests?\b|[A-Za-z]:\\$)", "Destructive Windows recursive delete on critical paths is blocked."),
     (r"\bterraform\s+(apply|destroy)\b", "Infrastructure mutation ('terraform apply/destroy') requires manual execution."),
     (r"\baz\s+.*\b(delete|create|update|set)\b", "Mutating Azure CLI commands are blocked by negative constraints."),
 ]
@@ -188,6 +188,8 @@ def evaluate_tool_call(
     # 2. Shell command guardrails
     if t_lower in BASH_TOOLS:
         cmd = extract_command(args)
+        if active_persona and re.search(r"\bgit\s+push\b", cmd):
+            return False, "GUARDRAIL BLOCKED: Autonomous Squad personas may not run 'git push'; user pushes manually."
         for rx, msg in DEFAULT_FORBIDDEN_BASH:
             if re.search(rx, cmd):
                 return False, f"GUARDRAIL BLOCKED: {msg}"
@@ -277,6 +279,11 @@ def evaluate_tool_call(
 
 
 def main() -> int:
+    try:
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+    except Exception:
+        pass
     raw = sys.stdin.read().strip()
     if not raw:
         return 0

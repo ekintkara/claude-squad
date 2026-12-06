@@ -23,6 +23,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any
@@ -42,8 +43,28 @@ ORCH_ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ORCH_ROOT / "hooks"))
 import guardrail  # type: ignore  # noqa: E402
 
-OPENCODE_BIN = _resolve_bin("opencode", ["~/.opencode/bin/opencode", "/opt/homebrew/bin/opencode", "/usr/local/bin/opencode"])
-AGY_BIN = _resolve_bin("agy", ["~/.local/bin/agy", "/opt/homebrew/bin/agy", "/usr/local/bin/agy"])
+OPENCODE_BIN = _resolve_bin(
+    "opencode",
+    [
+        "~/.opencode/bin/opencode",
+        "~/.opencode/bin/opencode.exe",
+        "~/AppData/Local/Programs/opencode/opencode.exe",
+        "~/AppData/Roaming/npm/opencode.cmd",
+        "/opt/homebrew/bin/opencode",
+        "/usr/local/bin/opencode",
+    ],
+)
+AGY_BIN = _resolve_bin(
+    "agy",
+    [
+        "~/.local/bin/agy",
+        "~/.local/bin/agy.exe",
+        "~/AppData/Local/agy/bin/agy.exe",
+        "~/AppData/Local/agy/bin/agy.cmd",
+        "/opt/homebrew/bin/agy",
+        "/usr/local/bin/agy",
+    ],
+)
 SCHEMAS_DIR = ORCH_ROOT / "schemas"
 TEMPLATES_DIR = ORCH_ROOT / "templates"
 
@@ -345,6 +366,8 @@ def run_worker_subprocess(
             env=env,
             stdin=subprocess.DEVNULL,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             timeout=timeout_sec,
         )
@@ -361,6 +384,21 @@ def run_worker_subprocess(
             "stderr": f"Worker timed out after {timeout_sec}s.",
             "duration_sec": round(time.time() - started, 2),
         }
+
+
+def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Terminates a subprocess and all its children cleanly on Windows, macOS, and Linux."""
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            capture_output=True,
+            check=False,
+        )
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except Exception:
+            proc.terminate()
 
 
 def run_opencode_with_gemini_failover(
@@ -387,6 +425,12 @@ def run_opencode_with_gemini_failover(
     if "--print-logs" not in cmd_with_logs and len(cmd_with_logs) >= 2 and cmd_with_logs[1] == "run":
         cmd_with_logs.insert(2, "--print-logs")
 
+    popen_kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
+
     started = time.time()
     proc = subprocess.Popen(
         cmd_with_logs,
@@ -396,7 +440,9 @@ def run_opencode_with_gemini_failover(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        start_new_session=True,
+        encoding="utf-8",
+        errors="replace",
+        **popen_kwargs,
     )
 
     stdout_chunks: list[str] = []
@@ -418,10 +464,7 @@ def run_opencode_with_gemini_failover(
                 rate_limit_hits += 1
                 if rate_limit_hits >= 2:
                     rate_limited_abort.set()
-                    try:
-                        os.killpg(proc.pid, signal.SIGTERM)
-                    except Exception:
-                        proc.terminate()
+                    _terminate_process_tree(proc)
                     break
 
     t_out = threading.Thread(target=_read_stdout, daemon=True)
@@ -432,7 +475,7 @@ def run_opencode_with_gemini_failover(
     try:
         proc.wait(timeout=timeout_sec)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        _terminate_process_tree(proc)
         return {
             "returncode": 124,
             "stdout": "".join(stdout_chunks),
@@ -511,7 +554,7 @@ def _run_single_slice(
     work_dir = base_repo
     wt_dir: pathlib.Path | None = None
     if use_worktree and (base_repo / ".git").exists():
-        wt_dir = pathlib.Path(f"/private/tmp/squad-wt-{slug}-{slice_id}-{os.getpid()}")
+        wt_dir = pathlib.Path(tempfile.gettempdir()).resolve() / f"squad-wt-{slug}-{slice_id}-{os.getpid()}"
         shutil.rmtree(wt_dir, ignore_errors=True)
         subprocess.run(
             ["git", "worktree", "add", "--detach", str(wt_dir), "HEAD"],
