@@ -904,7 +904,8 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     var st = s.status;
     if (st === "done" && now - s.ts > 6) return "idle";
     if (st === "failed" && now - s.ts > 40) return "idle";
-    if ((st === "working" || st === "thinking") && now - s.ts > 1800) return "idle";
+    if (st === "thinking" && now - s.ts > 600) return "idle";   // Esc-interrupted turns never fire Stop: do not stay "thinking" for long
+    if (st === "working" && now - s.ts > 1800) return "idle";
     return st;
   }
   var PRIO = {working: 5, thinking: 4, failed: 2, done: 1, idle: 0};

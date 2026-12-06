@@ -118,12 +118,12 @@ def _emit_usage(telemetry, payload: dict, agent: str, cwd: str, slug: str, sub_a
 
 
 def _is_external_session(payload: dict) -> bool:
-    """Nested Claude session (not the claude-squad session that exported SQUAD_SESSION_ID): see guardrail.py."""
-    if os.environ.get("SQUAD_WORKER") == "1":
+    try:
+        import session_scope  # type: ignore
+
+        return session_scope.is_external_session(payload)
+    except Exception:
         return False
-    mine = os.environ.get("SQUAD_SESSION_ID", "").strip()
-    theirs = str(payload.get("session_id") or "").strip()
-    return bool(mine and theirs and mine != theirs)
 
 
 EXTERNAL = "external-claude"

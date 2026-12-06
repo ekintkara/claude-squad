@@ -314,16 +314,12 @@ def _emit_tool_event(tool_name: str, args: dict[str, Any], allowed: bool, reason
 
 
 def _is_external_session(payload: dict) -> bool:
-    """True when this hook fires inside a Claude session that is NOT the claude-squad session that exported
-    SQUAD_SESSION_ID (e.g. a nested `claude -p` started by a skill/script from the squad session's Bash tool).
-    Such sessions inherit SQUAD_ACTIVE_PERSONA but are not squad personas and must not be bound by persona rules.
-    In-process subagents share the parent's session_id, Claude fallback workers set SQUAD_WORKER=1, and Antigravity
-    payloads carry no session_id, so all of those keep the squad rules."""
-    if os.environ.get("SQUAD_WORKER") == "1":
-        return False
-    mine = os.environ.get("SQUAD_SESSION_ID", "").strip()
-    theirs = str(payload.get("session_id") or "").strip()
-    return bool(mine and theirs and mine != theirs)
+    try:
+        import session_scope  # type: ignore
+
+        return session_scope.is_external_session(payload)
+    except Exception:
+        return False  # never fail open on a bug here: keep the squad rules
 
 
 def main() -> int:

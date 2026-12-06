@@ -573,18 +573,11 @@ def main() -> int:
 
     os.environ["SQUAD_ACTIVE_PERSONA"] = persona
     apply_context_limits(ctx_window_arg, no_ctx_limit)
-    # Identify THIS Claude session so hooks can tell it apart from nested Claude sessions that skills/scripts start
-    # from its Bash tool (they inherit SQUAD_ACTIVE_PERSONA but must not be bound by squad persona rules).
-    session_args: list[str] = []
-    resume_flags = {"--resume", "-r", "--continue", "-c", "--session-id", "--fork-session", "--from-pr"}
-    if not any(f in resume_flags or f.startswith("--session-id=") or f.startswith("--resume=") for f in forwarded):
-        import uuid
-
-        sid = str(uuid.uuid4())
-        os.environ["SQUAD_SESSION_ID"] = sid
-        session_args = ["--session-id", sid]
-    else:
-        os.environ.pop("SQUAD_SESSION_ID", None)  # resumed/forked: legacy behavior (all sessions below are treated as squad)
+    # Hooks tell the squad session apart from nested Claude sessions (started by skills/scripts from its Bash tool) by
+    # PROCESS identity, not session id (/clear, /resume change the id inside the same process): see hooks/session_scope.py.
+    # On POSIX execv keeps this pid as the claude pid; register_this_session() also records it in sessions/<pid>.json.
+    if os.name != "nt":
+        os.environ["SQUAD_LAUNCH_PID"] = str(os.getpid())
     register_this_session(persona)
 
     cmd = [
@@ -611,7 +604,6 @@ def main() -> int:
     if merged:
         cmd.extend(["--settings", session_settings_path(merged)])
 
-    cmd.extend(session_args)
     cmd.extend(forwarded)
 
     if os.name == "nt":
