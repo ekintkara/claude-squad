@@ -195,15 +195,17 @@ class FeedbackAndBackfillTests(Base):
         self.assertEqual(self.met.feedback_map(), {turn_id: -1})
         self.assertFalse(self.met.add_feedback(9999, 1))
 
-    def test_backfill_replays_only_older_events_and_runs_once(self):
+    def test_first_ingest_backfills_older_events_once(self):
         old = [{"id": "a", "ts": time.time() - 500, "type": "chat", "from": "user", "to": "squad-dispatcher", "repo": "r", "repo_path": "/r", "payload": {"text": "x"}},
                {"id": "b", "ts": time.time() - 490, "type": "chat", "from": "squad-dispatcher", "to": "user", "repo": "r", "repo_path": "/r", "payload": {"text": "y"}}]
         (self.d / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in old))
-        self.emit("chat", "user", "squad-dispatcher", repo="/r2", headline="live", payload={"text": "live"})  # live feeding starts now
-        n = self.met.backfill(self.d)
-        self.assertEqual(n, 2)
-        self.assertEqual(self.met.backfill(self.d), 0)
+        self.emit("chat", "user", "squad-dispatcher", repo="/r2", headline="live", payload={"text": "live"})  # first live event triggers the one-time replay
+        self.assertEqual(self.rows("SELECT COUNT(*) c FROM turns")[0]["c"], 2)    # 1 replayed (closed) + 1 live (open)
+        self.assertEqual(self.met.ensure_backfill(), 0)                           # idempotent
         self.assertEqual(self.rows("SELECT COUNT(*) c FROM turns")[0]["c"], 2)
+        st = {r["repo_path"]: r["status"] for r in self.rows("SELECT repo_path, status FROM turns")}
+        self.assertEqual(st["/r"], "ok")                                          # replay did not hijack/close the live turn of another repo
+        self.assertIsNone(st["/r2"])
 
 
 class ReportTests(Base):

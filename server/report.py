@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sqlite3
 import sys
 import time
@@ -34,19 +35,15 @@ def _pct(a: float, b: float) -> float:
 
 
 def _percentile(vals: list[float], p: float) -> float:
+    """Nearest-rank percentile."""
     if not vals:
         return 0.0
     vals = sorted(vals)
-    return round(vals[min(len(vals) - 1, int(p * len(vals)))], 1)
+    return round(vals[max(0, math.ceil(p * len(vals)) - 1)], 1)
 
 
 def compute(days: int = 7, repo: str = "") -> dict[str, Any]:
-    try:  # first use: import whatever the detail logs still hold (idempotent, older-than-live events only)
-        import telemetry  # type: ignore
-
-        metrics.backfill(telemetry.TELEMETRY_DIR)
-    except Exception:
-        pass
+    metrics.ensure_backfill()  # first use: import whatever the detail logs still hold (one-time, idempotent)
     since = time.time() - days * 86400
     con = metrics.connect()
     try:
@@ -56,11 +53,13 @@ def compute(days: int = 7, repo: str = "") -> dict[str, Any]:
         usage_rows = _q(con, f"SELECT * FROM usage WHERE ts>=?{rflt}", (since, *rargs))
         inc = _q(con, f"SELECT * FROM incidents WHERE ts>=?{rflt}", (since, *rargs))
         outc = _q(con, f"SELECT * FROM outcomes WHERE ts>=?{rflt}", (since, *rargs))
+        dayflt = time.strftime("%Y-%m-%d", time.localtime(since))
         tools = _q(con, "SELECT tool, SUM(calls) calls, SUM(fails) fails, SUM(blocked) blocked, SUM(total_ms) ms FROM tool_daily "
-                        f"WHERE day>=?{rflt} GROUP BY tool ORDER BY calls DESC LIMIT 15", (time.strftime("%Y-%m-%d", time.localtime(since)), *rargs))
+                        f"WHERE day>=?{rflt} GROUP BY tool ORDER BY calls DESC", (dayflt, *rargs))  # all tools: totals must not depend on the display limit
         tool_agent = _q(con, "SELECT agent, SUM(calls) calls, SUM(fails) fails, SUM(blocked) blocked FROM tool_daily "
                              f"WHERE day>=?{rflt} GROUP BY agent", (time.strftime("%Y-%m-%d", time.localtime(since)), *rargs))
-        fb = _q(con, "SELECT f.rating, f.turn_id FROM feedback f JOIN turns t ON t.id=f.turn_id WHERE t.start_ts>=?", (since,))
+        fb = _q(con, "SELECT f.rating, f.turn_id FROM feedback f JOIN turns t ON t.id=f.turn_id WHERE t.start_ts>=?" + (" AND t.repo=?" if repo else ""),
+                (since, *rargs))
     finally:
         con.close()
 
@@ -68,8 +67,9 @@ def compute(days: int = 7, repo: str = "") -> dict[str, Any]:
     done = [t for t in turns if t["end_ts"] is not None and t["status"] == "ok"]
     interrupted = [t for t in turns if t["status"] == "interrupted" or (t["end_ts"] is None and now - t["start_ts"] > 1800)]
     durs = [t["duration_s"] for t in done if t["duration_s"] is not None]
-    tin = sum(t["tok_in"] + t["tok_cw"] + t["tok_cr"] for t in turns)
-    cache_hit = round(sum(t["tok_cr"] for t in turns) / tin, 3) if tin else 0.0
+    claude_rows = [u for u in usage_rows if any(k in (u["model"] or "").lower() for k in ("opus", "sonnet", "haiku", "claude")) and u["source"] != "estimated"]
+    tin = sum(u["tok_in"] + u["tok_cw"] + u["tok_cr"] for u in claude_rows)   # cache hit only makes sense for Claude transcripts
+    cache_hit = round(sum(u["tok_cr"] for u in claude_rows) / tin, 3) if tin else 0.0
     total_units = round(sum(t["units"] for t in turns), 1)
 
     overview = {
@@ -83,9 +83,10 @@ def compute(days: int = 7, repo: str = "") -> dict[str, Any]:
     # per agent (runs) + the lead's own work
     agents: dict[str, dict[str, Any]] = {}
     for r in runs:
-        a = agents.setdefault(f"{r['agent']}", {"agent": r["agent"], "kind": r["kind"], "runs": 0, "ok": 0, "fail": 0, "interrupted": 0, "dur": [], "units": 0.0, "tools": 0, "tool_fail": 0, "blocked": 0, "failover": 0})
+        a = agents.setdefault(f"{r['agent']}", {"agent": r["agent"], "kind": r["kind"], "runs": 0, "ok": 0, "fail": 0, "interrupted": 0, "orphaned": 0, "running": 0, "dur": [], "units": 0.0, "tools": 0, "tool_fail": 0, "blocked": 0, "failover": 0})
         a["runs"] += 1
-        a[r["status"] if r["status"] in ("ok", "fail", "interrupted") else "interrupted"] += 1
+        st = r["status"] if r["status"] in ("ok", "fail", "interrupted", "orphaned") else "running"  # NULL = still open
+        a[st] += 1
         if r["duration_s"]:
             a["dur"].append(r["duration_s"])
         a["units"] += r["units"] or 0
@@ -95,7 +96,7 @@ def compute(days: int = 7, repo: str = "") -> dict[str, Any]:
         d = a.pop("dur")
         a["avg_duration_s"] = round(sum(d) / len(d), 1) if d else 0
         a["units"] = round(a["units"], 1)
-        a["success_pct"] = _pct(a["ok"], a["runs"])
+        a["success_pct"] = _pct(a["ok"], a["ok"] + a["fail"] + a["interrupted"])   # running/orphaned runs are unknown, not failures
         a["tool_fail_pct"] = _pct(a["tool_fail"], a["tools"])
         agent_rows.append(a)
     agent_rows.sort(key=lambda a: -a["units"])
@@ -202,7 +203,7 @@ def findings(rep: dict[str, Any], turns: list[sqlite3.Row], fb: list[sqlite3.Row
     if n >= 4 and ov["turns_interrupted"] / n >= 0.25:
         add("medium", "interrupted", "Many turns end without a reply", f"{ov['turns_interrupted']} of {n} turns were interrupted or never finished.",
             "Long or stuck turns: look for tool loops or runs without SubagentStop; consider smaller tasks.")
-    if ov["p90_duration_s"] > LONG_TURN_S and len(rep["expensive_turns"]) >= 3:
+    if ov["p90_duration_s"] > LONG_TURN_S and ov["turns_ok"] >= 10:
         add("medium", "long-turns", "Turns are long", f"p90 turn duration {ov['p90_duration_s']/60:.1f} min (avg {ov['avg_duration_s']/60:.1f} min).",
             "Delegate in parallel, split tasks, or check which phase dominates (Operations tab).")
     if q["compactions"] >= 1 and n >= 5 and q["compactions"] / n >= 0.05:

@@ -162,3 +162,22 @@ Kod yazma/test işi aynı kalır: GLM/Gemini işçileri (Tier 1), mimari için `
 * **Arayüz:** topolojide "Uzmanlar" sütunu (dispatcher'dan kesikli hatlar), Ajanlar listesinde satırlar, `delegate` olayları. Profillerde (`~/.claude/squad-profiles.json`) bu ajanlara ajan bazlı MCP/skill verilebilir (ör. Azure MCP yalnızca `devops-engineer`'a).
 * **Maliyet notu:** bir uzmana vermek yeni bir bağlam açar (ilk tur ~25-30k token); karşılığında lead'in bağlamı uzun araştırmalarla şişmez. 1-3 aramalık işler dispatcher'da kalır. Gerçek kazanç/kayıp ölçülmedi.
 * **Sınırlar:** yönlendirme kararı bir modelin (Sonnet) prompt'a uymasına bağlı, kod ile zorlanmıyor; `browser-tester` Playwright MCP'si yerine `playwright-cli` skill'ini kullanır; global guardrail'in cloud-değiştiren komut engeli (`az` ile oluşturma/silme/güncelleme) bu ajanlar için de geçerli.
+
+## Loglama ve Metrikler (SQLite)
+
+İki katman var; her şeyi değil, ölçmeye yetecek kadarını tutar:
+
+- **Metrik defteri** (`metrics.db`, SQLite WAL, içerik YOK): tur (turn), ajan/işçi çalıştırması (run), olay (incident: engel, failover, tekrarlayan hata), sonuç (test geçti/kaldı), token kullanımı, araç sayıları, geri bildirim. Komut/prompt/yanıt metni saklanmaz; olay ayrıntıları kısaltılıp sır maskelemesinden geçer.
+- **Ayrıntı günlüğü** (`events*.jsonl`, kısa ömürlü): UI'nin canlı akışı için. Sırlar yazılmadan önce maskelenir. `SQUAD_LOG_CONTENT=0` ile yalnızca izinli alanlar yazılır, başlık/metinler boşaltılır (metrikler etkilenmez). `SQUAD_LOG_RETENTION_DAYS` (varsayılan 7) eski arşivleri siler.
+
+Komutlar:
+
+```bash
+claude-squad --report            # son 7 gün: maliyet, yönlendirme, verimlilik, kalite, sağlayıcı sağlığı + bulgular
+claude-squad --logs              # boyutlar, politika, ingest hata sayısı
+claude-squad --logs prune --metrics-days 365
+```
+
+Web UI'daki **Metrics** sekmesi aynı raporu gösterir; yanıtlara 👍/👎 verilebilir (`POST /api/feedback`, yalnız 127.0.0.1 kaynaklı; not metni saklanmaz). Maliyet birimleri göreli token ağırlığıdır (input 1, cache yazma 1.25, cache okuma 0.1, output 5), para değildir.
+
+Bilinen sınırlar: OpenCode/Gemini'nin kendi iç araç çağrıları görünmez; Gemini token alanları başarı durumunda doğrulanmadı (tahmin işaretlenir); Windows'ta süreç soyağacı denetimi yok.

@@ -37,7 +37,7 @@ def status() -> str:
         if (d / name).is_file():
             L.append(f"    {name:<34} {_size(d / name):>9}")
     db = metrics.db_path()
-    L.append(f"  metrics ledger: {db.name} {_size(db)}")
+    L.append(f"  metrics ledger: {db.name} {_size(db)}  (ingest errors: {metrics.ingest_errors()})")
     if db.is_file():
         con = metrics.connect()
         try:
@@ -72,6 +72,9 @@ def main(argv: list[str]) -> int:
                 days = int(argv[argv.index("--metrics-days") + 1])
             except (ValueError, IndexError):
                 print("--metrics-days needs a number")
+                return 2
+            if days < 1:
+                print("--metrics-days must be >= 1 (0 or negative would delete the whole ledger)")
                 return 2
         print(prune(days))
         return 0

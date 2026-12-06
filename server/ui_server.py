@@ -181,13 +181,18 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, b"not found", "text/plain")
             return
         origin = self.headers.get("Origin") or ""
-        if origin and urlparse(origin).hostname not in ("127.0.0.1", "localhost"):  # no cross-site posts to the local dashboard
-            self._send(403, b"forbidden", "text/plain")
+        host = (self.headers.get("Host") or "").split(":")[0]
+        if (origin and urlparse(origin).hostname not in ("127.0.0.1", "localhost")) or host not in ("127.0.0.1", "localhost"):
+            self._send(403, b"forbidden", "text/plain")   # no cross-site posts / DNS-rebinding to the local dashboard
             return
         try:
-            n = min(int(self.headers.get("Content-Length") or 0), 4096)
+            n = int(self.headers.get("Content-Length") or 0)
+            if n < 0 or n > 4096:
+                self._send(413, b"too large", "text/plain")
+                return
             body = json.loads(self.rfile.read(n) or b"{}")
-            ok = metrics.add_feedback(int(body["turn"]), int(body["rating"]), str(body.get("note") or ""))
+            rating = int(body["rating"])
+            ok = rating in (-1, 1) and metrics.add_feedback(int(body["turn"]), rating)
         except Exception:
             ok = False
         self._send(200 if ok else 400, json.dumps({"ok": ok}).encode("utf-8"), "application/json")

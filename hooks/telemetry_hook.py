@@ -218,7 +218,8 @@ def main() -> int:
             text = str(payload.get("last_assistant_message") or "")
             sub = str(payload.get("agent_type") or "subagent")
             telemetry.emit_event("chat", sub, persona, repo=cwd, task_slug=slug, status="ok",
-                                 headline=(text.strip()[:300] or "(finished)"), payload={"text": text[:MAX_TEXT]})
+                                 headline=(text.strip()[:300] or "(finished)"),
+                                 payload={"text": text[:MAX_TEXT], "agent_id": payload.get("agent_id", "")})
             _emit_usage(telemetry, payload, persona, cwd, slug, sub_agent=sub)
         elif event == "SessionStart":
             src = str(payload.get("source") or "")
@@ -245,7 +246,7 @@ def main() -> int:
                 short = _short(payload.get("tool_input") or {})
                 telemetry.emit_event("tool_use", agent, "tools", repo=cwd, task_slug=slug, status="ok",
                                      headline=f"{name}: {short}" if short else name,
-                                     payload={"tool_use_id": payload.get("tool_use_id", "")})
+                                     payload={"tool_use_id": payload.get("tool_use_id", ""), "agent_id": payload.get("agent_id", "")})
         elif event in ("PostToolUse", "PostToolUseFailure"):
             failed = event == "PostToolUseFailure"
             resp = payload.get("tool_response")
@@ -254,7 +255,7 @@ def main() -> int:
             out = str(payload.get("error") or "")[:600] if failed and payload.get("error") else _preview(resp)
             telemetry.emit_event("tool_done", agent, "tools", repo=cwd, task_slug=slug,
                                  status="fail" if failed else "ok", headline=str(payload.get("tool_name") or ""),
-                                 payload={"tool_use_id": payload.get("tool_use_id", ""),
+                                 payload={"tool_use_id": payload.get("tool_use_id", ""), "agent_id": payload.get("agent_id", ""),
                                           "duration_ms": payload.get("duration_ms"), "output": out})
     except Exception:
         pass

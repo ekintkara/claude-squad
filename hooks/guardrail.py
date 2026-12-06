@@ -320,7 +320,7 @@ def evaluate_tool_call(
     return True, ""
 
 
-def _emit_tool_event(tool_name: str, args: dict[str, Any], allowed: bool, reason: str, cwd: str, agent_type: str = "", tool_use_id: str = "", session_id: str = "") -> None:
+def _emit_tool_event(tool_name: str, args: dict[str, Any], allowed: bool, reason: str, cwd: str, agent_type: str = "", tool_use_id: str = "", session_id: str = "", agent_id: str = "") -> None:
     """Streams every guarded tool call to the live Squad dashboard (best-effort, never blocks)."""
     persona = os.environ.get("SQUAD_ACTIVE_PERSONA", "").strip()
     if not persona:
@@ -340,7 +340,7 @@ def _emit_tool_event(tool_name: str, args: dict[str, Any], allowed: bool, reason
             task_slug=os.environ.get("SQUAD_TASK_SLUG", ""),
             status="ok" if allowed else "blocked",
             headline=f"{tool_name}: {target}" if target else tool_name,
-            payload={k: v for k, v in (("reason", reason), ("tool_use_id", tool_use_id)) if v},
+            payload={k: v for k, v in (("reason", reason), ("tool_use_id", tool_use_id), ("agent_id", agent_id)) if v},
         )
     except Exception:
         pass
@@ -397,7 +397,7 @@ def main() -> int:
     args = payload.get("tool_input") or {}
     allowed, reason = evaluate_tool_call(tool_name, args, cwd)
     # Newer Claude Code versions may include "agent_type" for sub-agent calls; absent => inherited persona.
-    _emit_tool_event(tool_name, args, allowed, reason, cwd, str(payload.get("agent_type") or ""), str(payload.get("tool_use_id") or ""), str(payload.get("session_id") or ""))
+    _emit_tool_event(tool_name, args, allowed, reason, cwd, str(payload.get("agent_type") or ""), str(payload.get("tool_use_id") or ""), str(payload.get("session_id") or ""), str(payload.get("agent_id") or ""))
     if not allowed:
         print(
             json.dumps(
