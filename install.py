@@ -237,9 +237,125 @@ def install_all() -> None:
         print("  [WARN] 'claude' CLI not installed yet; install Claude Code then re-run install.py.")
 
 
+def _strip_ansi(text: str) -> str:
+    import re
+    return re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
+
+
+def check_claude_auth(claude_bin: str) -> tuple[bool, str]:
+    try:
+        proc = subprocess.run(
+            [claude_bin, "auth", "status"],
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+            timeout=15,
+        )
+        raw = _strip_ansi((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        start = raw.find("{")
+        end = raw.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            data = json.loads(raw[start : end + 1])
+            if data.get("loggedIn") is True:
+                method = data.get("authMethod") or "authenticated"
+                sub = data.get("subscriptionType") or ""
+                extra = f" ({method}{', ' + sub if sub else ''})"
+                return True, f"Claude Code logged in{extra}"
+            return False, "Not logged in -> run `claude auth login` (or open `claude` and run `/login`) with your Claude Max account"
+    except Exception as exc:
+        return False, f"Could not verify `claude auth status` ({exc}) -> run `claude auth login`"
+    return False, "Not logged in -> run `claude auth login` with your Claude Max account"
+
+
+def check_opencode_zai_auth(oc_bin: str) -> tuple[bool, str]:
+    try:
+        auth_proc = subprocess.run(
+            [oc_bin, "auth", "list"],
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+            timeout=15,
+        )
+        auth_out = _strip_ansi((auth_proc.stdout or "") + "\n" + (auth_proc.stderr or "")).lower()
+        has_zai_cred = ("z.ai" in auth_out) or ("zai" in auth_out)
+
+        mod_proc = subprocess.run(
+            [oc_bin, "models"],
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+            timeout=20,
+        )
+        has_glm54 = "zai-coding-plan/glm-5.4" in (mod_proc.stdout or "")
+
+        if has_zai_cred and has_glm54:
+            return True, "Z.AI Coding Plan stored & model `zai-coding-plan/glm-5.4` active"
+        if not has_zai_cred:
+            return False, "Z.AI credential missing -> run `opencode auth login`, choose `Z.AI Coding Plan`, and paste your Z.ai API key"
+        return False, "Z.AI stored, but `zai-coding-plan/glm-5.4` not listed -> verify your Z.ai Coding Plan subscription in `opencode models`"
+    except Exception as exc:
+        return False, f"Could not verify OpenCode Z.ai auth ({exc}) -> run `opencode auth login`"
+
+
+def check_agy_gemini_auth(agy_bin: str) -> tuple[bool, str]:
+    try:
+        proc = subprocess.run(
+            [agy_bin, "models"],
+            stdin=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+            timeout=25,
+        )
+        out = _strip_ansi((proc.stdout or "") + "\n" + (proc.stderr or ""))
+        if proc.returncode == 0 and "gemini-4" in out:
+            return True, "Gemini Pro authenticated (`gemini-4` models available)"
+        return False, "Not signed into Gemini Pro -> run `agy` once interactively and complete Google account login"
+    except subprocess.TimeoutExpired:
+        return False, "`agy models` timed out waiting for interactive login -> run `agy` once in terminal to sign in with Google"
+    except Exception as exc:
+        return False, f"Could not verify `agy` login ({exc}) -> run `agy` to sign in"
+
+
+def check_hindsight_status() -> tuple[bool, str]:
+    hs_dir = HOME / ".hindsight"
+    cfg_file = hs_dir / "coding-agent.json"
+    if not hs_dir.is_dir():
+        return False, "Hindsight not installed -> run `npx -y @vectorize-io/hindsight-coding-agents install all`"
+    if cfg_file.is_file():
+        try:
+            cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+            mode = cfg.get("serverMode", "cloud")
+            if mode == "daemon":
+                return True, "Hindsight configured in local `daemon` mode (no cloud login needed)"
+            if mode == "self-hosted":
+                url = cfg.get("apiUrl") or os.environ.get("HINDSIGHT_API_URL")
+                return (bool(url), f"Hindsight `self-hosted` mode ({'URL set' if url else 'missing apiUrl in ~/.hindsight/coding-agent.json'})")
+            has_token = bool(cfg.get("apiToken") or os.environ.get("HINDSIGHT_API_TOKEN"))
+            if has_token:
+                return True, "Hindsight `cloud` mode authenticated (API token present)"
+            return (
+                False,
+                "Hindsight is in `cloud` mode without token -> either set `\"serverMode\": \"daemon\"` in ~/.hindsight/coding-agent.json (local, no login) or add your Hindsight API token",
+            )
+        except Exception:
+            pass
+    if os.environ.get("HINDSIGHT_SERVER_MODE") == "daemon" or os.environ.get("HINDSIGHT_API_TOKEN"):
+        return True, "Hindsight configured via environment variables"
+    return (
+        False,
+        "Configure ~/.hindsight/coding-agent.json with `{\"serverMode\": \"daemon\"}` for local zero-login memory (or add Hindsight cloud token)",
+    )
+
+
 def run_doctor() -> int:
-    print("\n==> Squad Orchestrator Doctor")
+    print("\n==> Squad Orchestrator Doctor (Binaries, Auth & Guardrails)")
     issues = 0
+    login_actions: list[str] = []
 
     local_bin = str(HOME / ".local" / "bin")
     path_entries = [os.path.normcase(os.path.normpath(p)) for p in os.environ.get("PATH", "").split(os.pathsep) if p]
@@ -268,21 +384,43 @@ def run_doctor() -> int:
     }
     for label, path in clis.items():
         if path:
-            print(f"  [OK] {label}: {path}")
+            print(f"  [OK] Binary {label}: {path}")
         else:
-            print(f"  [MISSING] {label} not found! See INSTALL_FOR_AI.md to install.")
+            print(f"  [MISSING] Binary {label} not found! See INSTALL_FOR_AI.md to install.")
+            issues += 1
+
+    print("\n==> Subscription & Memory Login Status")
+    claude_bin = clis["claude (Opus 5.5 Lead)"]
+    if claude_bin:
+        ok, msg = check_claude_auth(claude_bin)
+        print(f"  [{'OK' if ok else 'LOGIN REQUIRED'}] Claude Max (Opus 5.5): {msg}")
+        if not ok:
+            login_actions.append(f"Claude Max: {msg}")
             issues += 1
 
     oc_bin = clis["opencode (GLM 5.4 Worker)"]
     if oc_bin:
-        m_proc = subprocess.run([oc_bin, "models"], text=True, encoding="utf-8", errors="replace", capture_output=True)
-        if "zai-coding-plan/glm-5.4" in (m_proc.stdout or ""):
-            print("  [OK] OpenCode model 'zai-coding-plan/glm-5.4' available")
-        else:
-            print("  [ACTION] Connect Z.ai Coding Plan in OpenCode (`opencode auth login` -> Z.ai)")
+        ok, msg = check_opencode_zai_auth(oc_bin)
+        print(f"  [{'OK' if ok else 'LOGIN REQUIRED'}] Z.ai Coding Plan (GLM 5.4): {msg}")
+        if not ok:
+            login_actions.append(f"Z.ai GLM 5.4: {msg}")
             issues += 1
 
     agy_bin = clis["agy (Gemini 4 Worker)"]
+    if agy_bin:
+        ok, msg = check_agy_gemini_auth(agy_bin)
+        print(f"  [{'OK' if ok else 'LOGIN REQUIRED'}] Gemini Pro (Gemini 4): {msg}")
+        if not ok:
+            login_actions.append(f"Gemini Pro: {msg}")
+            issues += 1
+
+    hs_ok, hs_msg = check_hindsight_status()
+    print(f"  [{'OK' if hs_ok else 'ACTION'}] Hindsight Memory: {hs_msg}")
+    if not hs_ok:
+        login_actions.append(f"Hindsight: {hs_msg}")
+        issues += 1
+
+    print("\n==> Plugin & Guardrail Integrity")
     plugin_dir = HOME / ".gemini" / "config" / "plugins" / "squad-personas"
     if agy_bin and plugin_dir.is_dir():
         v_proc = subprocess.run([agy_bin, "plugin", "validate", "--strict", str(plugin_dir)], text=True, encoding="utf-8", errors="replace", capture_output=True)
@@ -292,11 +430,6 @@ def run_doctor() -> int:
             print(f"  [WARN] Antigravity plugin validation output: {v_proc.stdout.strip()}")
             issues += 1
 
-    if (HOME / ".hindsight").is_dir():
-        print("  [OK] Hindsight memory directory (~/.hindsight) present")
-    else:
-        print("  [OPTIONAL] Hindsight not installed yet (`npx @vectorize-io/hindsight-coding-agents install all`)")
-
     t_proc = subprocess.run([PYTHON_BIN, str(REPO_ROOT / "hooks" / "test_guardrail.py")], text=True, encoding="utf-8", errors="replace", capture_output=True)
     if t_proc.returncode == 0:
         print("  [OK] Guardrail unit tests passed (6/6)")
@@ -305,9 +438,11 @@ def run_doctor() -> int:
         issues += 1
 
     if issues == 0:
-        print("\nREADY: Run `claude-squad` inside any repository to start auto-orchestrating!")
+        print("\nALL SYSTEMS & LOGINS READY: Run `claude-squad` inside any repository!")
     else:
-        print(f"\nCOMPLETED WITH {issues} ACTION ITEM(S) ABOVE.")
+        print(f"\nCOMPLETED WITH {issues} ITEM(S) NEEDING ATTENTION:")
+        for idx, act in enumerate(login_actions, 1):
+            print(f"  {idx}. {act}")
     return 0 if issues == 0 else 1
 
 

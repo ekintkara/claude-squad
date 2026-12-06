@@ -76,10 +76,11 @@ Check each binary before installing — skip anything already installed!
 
 Register missing companion MCP servers (skip any already present in `claude mcp list`):
 
-* **All Platforms (Hindsight Per-Repo Memory):**
+* **All Platforms (Hindsight Per-Repo Memory — Local Daemon Mode by Default):**
   ```bash
   npx -y @vectorize-io/hindsight-coding-agents install all
   ```
+  If `~/.hindsight/coding-agent.json` (`$HOME\.hindsight\coding-agent.json` on Windows) does not exist yet, write `{"serverMode": "daemon"}` to it so Hindsight runs locally with zero cloud login required!
 * **macOS / Linux MCP Registration:**
   ```bash
   claude mcp add --scope user context7 -- npx -y @upstash/context7-mcp@latest
