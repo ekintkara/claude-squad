@@ -28,7 +28,7 @@ Cross-platform Inverted-Pyramid launcher & Git auto-syncer for claude-squad (Win
    - `claude-squad --ui-only`          : Run the dashboard server in the foreground (no claude session)
 
 5. Token & context control:
-   - Squad sessions compact early (default window 250k, trigger at 80% -> ~200k) instead of drifting toward 1M:
+   - Squad sessions compact early (default window 500k, trigger at 90% -> compact at ~450k) instead of drifting toward 1M:
      `--ctx-window 300k` / SQUAD_CTX_WINDOW / SQUAD_COMPACT_PCT to tune, `--no-ctx-limit` to keep your global setting.
    - `claude-squad --lean` (or SQUAD_LEAN=1): opt-in; drops ALL global plugins (skills, hooks, MCP) + bundled skills for
      this session only (-22% first-turn context; bench: -46% tokens on 2 tiny Tier-0 tasks, same pass rate).
@@ -335,8 +335,8 @@ def ensure_ui(force_open: bool) -> None:
     webbrowser.open(url)
 
 
-DEFAULT_CTX_WINDOW = 250_000   # tokens; NOT benchmarked (see README): chosen to stay far below 1M. Tune with --ctx-window.
-DEFAULT_COMPACT_PCT = 80       # compact when context reaches this % of the window -> ~200k
+DEFAULT_CTX_WINDOW = 500_000   # tokens; owner's choice (compaction point ~450k), NOT benchmarked (see README). Tune with --ctx-window.
+DEFAULT_COMPACT_PCT = 90       # compact when context reaches this % of the window -> 450k
 
 
 def parse_tokens(raw: str) -> int:
@@ -359,7 +359,7 @@ def apply_context_limits(window_arg: str | None, disable: bool) -> None:
 
     Verified empirically (env propagation only): a process-level CLAUDE_CODE_AUTO_COMPACT_WINDOW beats the same key
     in the user's ~/.claude/settings.json `env` (and `--settings` overlays lose to it), so we export it from the
-    launcher and the user's global 1M setup stays untouched for non-squad Claude sessions. The 250k/80% values are
+    launcher and the user's global 1M setup stays untouched for non-squad Claude sessions. The 500k/90% (compaction at ~450k) values are
     a conservative choice, not a benchmarked optimum: watch `compact` events / the Token tab and tune.
     Override with SQUAD_CTX_WINDOW / SQUAD_COMPACT_PCT, `--ctx-window N`, or opt out with `--no-ctx-limit`."""
     if disable:
