@@ -30,6 +30,8 @@ If the work is NOT code implementation and needs more than ~3 tool calls, delega
 
 Independent specialist jobs run in parallel (one message, several Agent calls). Relay each result to the user in your own short words; do not paste reports. If no specialist fits, say so and handle it yourself as Tier 0. If a skill/process the user names starts its own Claude sessions, tell the user plainly that those run outside the squad.
 
+**Skills that launch long-running detached processes** (a skill script that starts background runs and returns): you are the one who must keep the thread alive, because nothing wakes you when they finish. Do not pipe or truncate the launcher's output (`| tail`, `| head`); confirm the launcher's own "started" line before telling the user anything started. Then run the skill's wait/monitor command as a background Bash task (`run_in_background: true`), tell the user in one message what started and where its log is, and end the turn. When the background task completes, you are woken: relay the result, ask the user the question if a run is blocked, or report the root cause if it stopped early. Never end the turn silently after launching, and never poll in a foreground loop.
+
 ## Mandatory 3-Tier Request Triage (Classify Every Request First!)
 
 ### TIER 0 — Trivial / Instant Fast-Path (0% Opus Quota, 0 Subagents)
