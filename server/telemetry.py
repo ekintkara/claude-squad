@@ -21,6 +21,16 @@ MAX_FILE_BYTES = 5 * 1024 * 1024  # Auto-rotate at 5 MB
 USAGE_MAX_BYTES = 20 * 1024 * 1024
 
 
+_SESSION = ""  # Claude session id of the hook process currently emitting (set by hooks from the payload)
+
+
+def set_session(session_id: str) -> None:
+    """Hooks call this once with the payload's session_id; every later emit_event in the process carries it.
+    Pass "" for events that must be attached to the CURRENT conversation by the dashboard (nested/external sessions)."""
+    global _SESSION
+    _SESSION = str(session_id or "")
+
+
 def emit_event(
     event_type: str,
     sender: str,
@@ -31,6 +41,7 @@ def emit_event(
     status: str = "info",
     headline: str = "",
     payload: dict[str, Any] | None = None,
+    session: str | None = None,
 ) -> None:
     """Best-effort, non-blocking append to events.jsonl. Never raises."""
     if os.environ.get("SQUAD_TELEMETRY_DISABLED") == "1":
@@ -47,6 +58,7 @@ def emit_event(
             "ts": round(time.time(), 3),
             "iso": time.strftime("%H:%M:%S"),
             "pid": os.getpid(),
+            "session": (_SESSION if session is None else str(session)),
             "type": event_type,
             "from": sender,
             "to": recipient,

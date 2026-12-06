@@ -245,6 +245,10 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
 .ops-only .tl{margin-left:0}
 .ops-only .tl-wrap .detail{margin-left:0}
 
+/* conversations */
+#convs{padding:0 10px 10px;display:flex;flex-direction:column;gap:6px;max-height:30vh;overflow:auto}
+.sess.conv .nm span{font-weight:600}
+.sess.conv.follow{border-style:dashed}
 /* agent drawer */
 .convo{position:relative}
 .drawer{position:absolute;inset:0;z-index:20;background:var(--s1);display:flex;flex-direction:column;animation:slidein .22s var(--ease)}
@@ -355,6 +359,10 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       <div class="ph"><span data-i18n="sessions">Sessions</span><em id="sess-count">0</em></div>
       <div id="sessions"></div>
     </section>
+    <section data-i18n-aria="convs" aria-label="Conversations">
+      <div class="ph"><span data-i18n="convs">Conversations</span><em id="conv-count">0</em></div>
+      <div id="convs"></div>
+    </section>
     <section data-i18n-aria="agents" aria-label="Agents">
       <div class="ph"><span data-i18n="agents">Agents</span><em id="agent-count">0</em></div>
       <div id="roster"></div>
@@ -437,6 +445,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       tok_total: "Total units", tok_cache: "Cache hit", tok_out: "Output tokens", tok_compacts: "Compactions", tok_in: "input", tok_cr: "cache read", tok_cw: "cache write",
       tok_provider: "By provider", tok_model: "By model", tok_agent: "By agent", tok_task: "By task", tok_context: "Context vs compaction line",
       tok_est: "{0} worker run(s) are estimates (provider reported no tokens)", tok_none: "No usage data yet — it appears after a turn finishes.",
+      convs: "Conversations", conv_latest: "Latest chat (auto)", conv_all: "All conversations", conv_untitled: "New chat", conv_legacy: "Earlier activity", conv_following: "follows the newest chat",
       mod_tip: "units by model · input {0} · cache read {1} · output {2}", dr_about: "About", dr_perms: "Can write", dr_now: "Doing now", dr_stats: "Stats", dr_activity: "Activity", dr_close: "Close",
       dr_tools: "Tools", dr_failed: "Failed/blocked", dr_msgs: "Messages", dr_deleg: "Delegations", dr_units: "Units", dr_out: "Output", dr_all: "All", dr_empty: "No activity recorded for this agent yet.",
       thinking: "thinking", ctx_short: "ctx", tok_ctx_line: "{0} / compact at {1}", tok_window: "window {0}", tok_compacts_n: "{0} compaction(s)", tok_no_line: "threshold unknown",
@@ -470,6 +479,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       tok_total: "Toplam birim", tok_cache: "Cache isabeti", tok_out: "Çıktı token'ı", tok_compacts: "Sıkıştırma", tok_in: "girdi", tok_cr: "cache okuma", tok_cw: "cache yazma",
       tok_provider: "Sağlayıcıya göre", tok_model: "Modele göre", tok_agent: "Ajana göre", tok_task: "Göreve göre", tok_context: "Bağlam / sıkıştırma çizgisi",
       tok_est: "{0} işçi çalışması tahmini (sağlayıcı token bildirmedi)", tok_none: "Henüz kullanım verisi yok — bir tur bitince görünür.",
+      convs: "Konuşmalar", conv_latest: "En yeni sohbet (otomatik)", conv_all: "Tüm konuşmalar", conv_untitled: "Yeni sohbet", conv_legacy: "Önceki etkinlik", conv_following: "en yeni sohbeti izler",
       mod_tip: "modele göre birim · girdi {0} · cache okuma {1} · çıktı {2}", dr_about: "Hakkında", dr_perms: "Yazabildiği", dr_now: "Şu an yaptığı", dr_stats: "İstatistik", dr_activity: "Etkinlik", dr_close: "Kapat",
       dr_tools: "Araçlar", dr_failed: "Hata/engel", dr_msgs: "Mesajlar", dr_deleg: "Görev verme", dr_units: "Birim", dr_out: "Çıktı", dr_all: "Tümü", dr_empty: "Bu ajan için henüz kayıtlı etkinlik yok.",
       thinking: "düşünme", ctx_short: "bağlam", tok_ctx_line: "{0} / {1}'da sıkıştırılır", tok_window: "pencere {0}", tok_compacts_n: "{0} sıkıştırma", tok_no_line: "eşik bilinmiyor",
@@ -668,6 +678,9 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
   var agentLog = {};         // agent -> its events (from or to), newest last, capped
   var selAgent = "", drawerFilter = "all", drawerTimer = null;
   var showTools = true, selSession = "", tab = "all";
+  // A conversation = one Claude session id (every new chat / /clear / new window is its own). The feed, the agent states and
+  // the roster follow ONE conversation: by default the newest one (auto), or the one the user pinned.
+  var convs = {}, lastSessionByRepo = {}, selConv = "", curConv = "";
 
   var $ = function (id) { return document.getElementById(id); };
   var feed = $("feed"), elEmpty = $("empty"), elNone = $("none"), typingEl = $("typing");
@@ -712,18 +725,83 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     var r = norm(ev.repo_path), s = norm(sp);
     return r === s || r.indexOf(s + "/") === 0;
   }
-  function passes(ev, ignoreTab) {
+  function inScope(ev) {   // project + conversation + repo/task/search filters (everything except tab and tool toggle)
     if (selSession && !inSession(ev, selSession)) return false;
+    if (curConv && ev._s !== curConv) return false;
     if (fRepo.value && ev.repo !== fRepo.value) return false;
     if (fTask.value && ev.task !== fTask.value) return false;
-    if (!ignoreTab && tab !== "all" && cat(ev) !== tab) return false;
-    if ((ignoreTab || tab === "all") && !showTools && ev.type === "tool_use") return false;
     var q = fQ.value.trim().toLowerCase();
     if (q) {
       var hay = [ev.from, ev.to, ev.type, ev.headline, ev.model, ev.task].join(" ").toLowerCase();
       if (hay.indexOf(q) < 0) return false;
     }
     return true;
+  }
+  function passes(ev, ignoreTab) {
+    if (!inScope(ev)) return false;
+    if (!ignoreTab && tab !== "all" && cat(ev) !== tab) return false;
+    if ((ignoreTab || tab === "all") && !showTools && ev.type === "tool_use") return false;
+    return true;
+  }
+
+  /* ---------- conversations (one per Claude session id) ---------- */
+  function assignConv(ev) {
+    var rp = norm(ev.repo_path) || "?", s = ev.session || "";
+    if (s) lastSessionByRepo[rp] = s;
+    else s = lastSessionByRepo[rp] || ("legacy:" + rp);   // MCP / nested-session events carry no id: they belong to the chat running in that repo
+    ev._s = s;
+    var c = convs[s] || (convs[s] = {id: s, repo_path: rp, repo: ev.repo || "", first: ev.ts, last: ev.ts, n: 0, title: "", legacy: s.indexOf("legacy:") === 0});
+    if (ev.ts > c.last) c.last = ev.ts;
+    if (ev.ts < c.first) c.first = ev.ts;
+    if (ev.type !== "usage" && ev.type !== "tool_done") c.n++;
+    if (!c.title && ev.type === "chat" && ev.from === "user") {
+      var tx = String((ev.payload && ev.payload.text) || ev.headline || "").trim().split("\n")[0];
+      c.title = tx.slice(0, 70);
+    }
+  }
+  function convInProject(c) { return !selSession || norm(c.repo_path) === norm(selSession) || norm(c.repo_path).indexOf(norm(selSession) + "/") === 0; }
+  function computeCurConv() {
+    if (selConv === "all") return "";
+    if (selConv && convs[selConv]) return selConv;
+    var best = null;
+    Object.keys(convs).forEach(function (k) { var c = convs[k]; if (convInProject(c) && (!best || c.last > best.last)) best = c; });
+    return best ? best.id : "";
+  }
+  function refreshConv() {   // re-evaluate which conversation the views follow; switch everything when it changes
+    var next = computeCurConv();
+    if (next === curConv) return false;
+    curConv = next;
+    applyFilters();
+    feed.scrollTop = feed.scrollHeight;
+    renderConvs(); scheduleView(); scheduleDrawer();
+    return true;
+  }
+  function convAge(c) { return fmtAge(Date.now() / 1000 - c.last); }
+  function renderConvs() {
+    var box = $("convs"); if (!box) return;
+    box.textContent = "";
+    var list = Object.keys(convs).map(function (k) { return convs[k]; }).filter(convInProject).sort(function (a, b) { return b.last - a.last; });
+    $("conv-count").textContent = list.length;
+    function card(title, l1, l2, pressed, busy, follow, onclick) {
+      var b = el("button", "sess conv " + (busy ? "busy" : "idle") + (follow ? " follow" : ""));
+      b.type = "button"; b.setAttribute("aria-pressed", String(pressed));
+      var nm = el("div", "nm"); nm.appendChild(el("i", "led")); nm.appendChild(el("span", "", title)); nm.title = title; b.appendChild(nm);
+      if (l1) b.appendChild(el("div", "meta", l1));
+      if (l2) b.appendChild(el("div", "meta m2", l2));
+      b.addEventListener("click", onclick);
+      return b;
+    }
+    var cur = curConv && convs[curConv];
+    box.appendChild(card(t("conv_latest"), cur ? (cur.title || t("conv_untitled")) : "", cur ? t("conv_following") : "", selConv === "", false, true,
+      function () { selConv = ""; refreshConv(); renderConvs(); }));
+    box.appendChild(card(t("conv_all"), t("events_n", counts.ev), "", selConv === "all", false, false,
+      function () { selConv = (selConv === "all") ? "" : "all"; refreshConv(); applyFilters(); renderConvs(); scheduleView(); }));
+    var now = Date.now() / 1000;
+    list.slice(0, 12).forEach(function (c) {
+      var title = c.title || (c.legacy ? t("conv_legacy") : t("conv_untitled"));
+      box.appendChild(card(title, (c.repo || c.repo_path) + " · " + t("ago", convAge(c)), t("events_n", c.n), selConv === c.id || (selConv === "" && curConv === c.id), (now - c.last) < 90, false,
+        function () { selConv = (selConv === c.id) ? "" : c.id; refreshConv(); applyFilters(); renderConvs(); scheduleView(); }));
+    });
   }
   function addOpt(sel, val, store) {
     if (!val || store[val]) return;
@@ -745,7 +823,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
   }
   function updateTabCounts() {
     var c = {all: 0, chat: 0, agents: 0, ops: 0};
-    dom.forEach(function (d) { c.all++; c[cat(d.ev)]++; });
+    dom.forEach(function (d) { if (!inScope(d.ev)) return; c.all++; c[cat(d.ev)]++; });
     Object.keys(c).forEach(function (k) { $("n-" + k).textContent = c[k]; });
   }
   fRepo.addEventListener("change", applyFilters);
@@ -925,7 +1003,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
 
   /* ---------- agent state machine ---------- */
   function applyState(ev) {
-    var key = norm(ev.repo_path) || "?";
+    var key = ev._s || norm(ev.repo_path) || "?";
     var S = states[key] || (states[key] = {});
     function A(n) { return S[n] || (S[n] = {status: "idle", since: 0, ts: 0, now: "", model: "", tools: 0, fo: false, turn: false}); }
     var ts = ev.ts || Date.now() / 1000, a;
@@ -972,7 +1050,8 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
   function agentView(name, now) {
     var best = null;
     Object.keys(states).forEach(function (key) {
-      if (selSession && !(key === norm(selSession) || key.indexOf(norm(selSession) + "/") === 0)) return;
+      if (curConv) { if (key !== curConv) return; }                        // the followed conversation only
+      else if (selSession) { var crp = convs[key] && norm(convs[key].repo_path); if (!crp || !(crp === norm(selSession) || crp.indexOf(norm(selSession) + "/") === 0)) return; }
       var s = states[key][name]; if (!s) return;
       var e = eff(s, now, name);
       if (!best || PRIO[e] > PRIO[best.status] || (PRIO[e] === PRIO[best.status] && s.ts > best.ts)) {
@@ -1139,6 +1218,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
   function ingest(ev, live) {
     if (!ev || !ev.id || seenIds[ev.id]) return;
     seenIds[ev.id] = 1;
+    assignConv(ev);
     if (ev.type === "usage") { if (live) scheduleUsage(); return; }  // accounted for by /api/usage, not shown in the feed
     lastSeen.push(ev); if (lastSeen.length > 3000) lastSeen.shift();
     counts.ev++;
@@ -1152,6 +1232,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
 
     var sticky = nearBottom();
     var node = renderEvent(ev);
+    if (live) refreshConv();                       // a new chat's first event switches the view BEFORE it is shown
     node.style.display = passes(ev) ? "" : "none";
     if (elEmpty.parentNode) elEmpty.parentNode.removeChild(elEmpty);
     feed.insertBefore(node, elNone);
@@ -1160,8 +1241,11 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     if (sticky) feed.scrollTop = feed.scrollHeight;
 
     if (live && passes(ev, true)) animate(ev);
+    if (live) { if (!refreshConv()) renderConvsSoon(); }
     scheduleView(); updateStats(); scheduleShown();
   }
+  var convTimer = null;
+  function renderConvsSoon() { if (!convTimer) convTimer = setTimeout(function () { convTimer = null; renderConvs(); }, 800); }
 
   function indexAgentLog(ev) {
     if (ev.type === "tool_done") {            // completion is shown on the tool row (via doneMap), not as its own entry
@@ -1211,7 +1295,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
   function loadHistory() {
     return fetch("/api/history?n=1200", {cache: "no-store"}).then(function (r) { return r.json(); }).then(function (arr) {
       arr.forEach(function (e) { ingest(e, false); });
-      historyLoaded = true; applyFilters(); feed.scrollTop = feed.scrollHeight;
+      historyLoaded = true; refreshConv(); applyFilters(); renderConvs(); feed.scrollTop = feed.scrollHeight;
     }).catch(function () {});
   }
   function connect() {
@@ -1369,7 +1453,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     var body0 = drawer.querySelector(".dbody"), st0 = body0 ? body0.scrollTop : 0;
     drawer.textContent = "";
     var now = Date.now() / 1000, v = agentView(name, now);
-    var log = (agentLog[name] || []).filter(function (ev) { return !selSession || inSession(ev, selSession); });
+    var log = (agentLog[name] || []).filter(function (ev) { return (!selSession || inSession(ev, selSession)) && (!curConv || ev._s === curConv); });
 
     var head = el("div", "dh");
     var av = el("div", "av"); av.setAttribute("aria-hidden", "true");
@@ -1486,7 +1570,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     var keep = document.activeElement && document.activeElement.closest && document.activeElement.closest("#sessions");
     box.textContent = "";
     $("sess-count").textContent = sessions.length;
-    box.appendChild(sessCard(t("all_sessions"), [t("events_n", counts.ev), ""], t("combined"), "idle", !selSession, function () { selSession = ""; renderSessions(); applyFilters(); fetchUsage(); scheduleDrawer(); }));
+    box.appendChild(sessCard(t("all_sessions"), [t("events_n", counts.ev), ""], t("combined"), "idle", !selSession, function () { selSession = ""; selConv = ""; refreshConv(); renderSessions(); applyFilters(); renderConvs(); fetchUsage(); scheduleDrawer(); }));
     sessions.forEach(function (se) {
       var n = 0, last = 0;
       lastSeen.forEach(function (ev) { if (inSession(ev, se.repo_path)) { n++; if (ev.ts > last) last = ev.ts; } });
@@ -1495,7 +1579,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
         [se.persona, busy ? t("active") : t("idle")],
         t("up", fmtAge(now - se.started)) + " · " + t("events_n", n) + (last ? " · " + t("ago", fmtAge(now - last)) : ""),
         busy ? "busy" : "idle", selSession === se.repo_path,
-        function () { selSession = (selSession === se.repo_path) ? "" : se.repo_path; renderSessions(); applyFilters(); fetchUsage(); scheduleDrawer(); },
+        function () { selSession = (selSession === se.repo_path) ? "" : se.repo_path; selConv = ""; refreshConv(); renderSessions(); applyFilters(); renderConvs(); fetchUsage(); scheduleDrawer(); },
         se.repo_path + " (pid " + se.pid + ")", sessionCtx(se.repo_path, se.started)));
     });
     if (!sessions.length) box.appendChild(el("div", "hint", t("no_sessions")));
@@ -1527,7 +1611,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     renderSessions(); applyFilters(); updateView();
     if (tab === "tokens") renderTokens();
     if (selAgent) renderDrawer();
-    renderModels();
+    renderModels(); renderConvs();
   }
   $("b-lang").addEventListener("click", function () {
     lang = lang === "en" ? "tr" : "en";
@@ -1537,6 +1621,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
   setInterval(pollSessions, 3000);
   fetchUsage();
   setInterval(renderSessions, 5000);
+  setInterval(renderConvs, 10000);
   pollSessions();
   updateStats();
   applyI18n();

@@ -140,6 +140,7 @@ def _handle_external(payload: dict) -> None:
     cwd = payload.get("cwd") or os.getcwd()
     slug = os.environ.get("SQUAD_TASK_SLUG", "")
     sid = str(payload.get("session_id") or "")[:8]
+    telemetry.set_session("")  # nested session: attach its events to the squad conversation that started it
     if event == "UserPromptSubmit":
         text = str(payload.get("prompt") or "").strip()
         first = next((ln.strip("# ").strip() for ln in text.splitlines() if ln.strip()), "external session")
@@ -186,6 +187,7 @@ def main() -> int:
         sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "server"))
         import telemetry  # type: ignore
 
+        telemetry.set_session(str(payload.get("session_id") or ""))  # every event of this chat carries its session id
         event = payload.get("hook_event_name", "")
         cwd = payload.get("cwd") or os.getcwd()
         agent = str(payload.get("agent_type") or "") or persona
@@ -214,7 +216,12 @@ def main() -> int:
                                  headline=(text.strip()[:300] or "(finished)"), payload={"text": text[:MAX_TEXT]})
             _emit_usage(telemetry, payload, persona, cwd, slug, sub_agent=sub)
         elif event == "SessionStart":
-            if str(payload.get("source") or "") == "compact":
+            src = str(payload.get("source") or "")
+            if src in ("startup", "clear", "resume") and not worker:  # a new chat: the dashboard switches to it
+                telemetry.emit_event("session_start", persona, "", repo=cwd, task_slug=slug, status="info",
+                                     headline={"startup": "new session", "clear": "new chat (/clear)", "resume": "session resumed"}[src],
+                                     payload={"source": src})
+            if src == "compact":
                 before = 0
                 try:  # context size just before compaction = real trigger point (validates the configured threshold)
                     sd = pathlib.Path(os.environ.get("SQUAD_USAGE_STATE_DIR") or (telemetry.TELEMETRY_DIR / "usage-state"))

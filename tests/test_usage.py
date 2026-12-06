@@ -160,7 +160,7 @@ class HookTests(unittest.TestCase):
     def test_compact_event_on_session_start(self):
         evs = self.run_hook({"hook_event_name": "SessionStart", "source": "compact", "cwd": "/tmp/p"})
         self.assertEqual([e["type"] for e in evs], ["compact"])
-        self.assertEqual(self.run_hook({"hook_event_name": "SessionStart", "source": "startup", "cwd": "/tmp/p"}), [])
+        self.assertEqual([e["type"] for e in self.run_hook({"hook_event_name": "SessionStart", "source": "startup", "cwd": "/tmp/p"})], ["session_start"])  # a new chat announces itself; never a "compact"
 
 
 class HookConcurrencyTests(unittest.TestCase):
