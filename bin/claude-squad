@@ -1,0 +1,21 @@
+#!/usr/bin/env sh
+# Portable launcher for Claude Code Chief Architect & Squad Orchestrator mode (Opus 5.5)
+set -e
+
+CLAUDE_BIN="$(command -v claude || true)"
+if [ -z "$CLAUDE_BIN" ]; then
+  for cand in "$HOME/.local/bin/claude" "/opt/homebrew/bin/claude" "/usr/local/bin/claude"; do
+    if [ -x "$cand" ]; then
+      CLAUDE_BIN="$cand"
+      break
+    fi
+  done
+fi
+
+if [ -z "$CLAUDE_BIN" ]; then
+  echo "Error: 'claude' CLI not found on PATH. Install Claude Code first." >&2
+  exit 1
+fi
+
+export SQUAD_ACTIVE_PERSONA="architect-lead"
+exec "$CLAUDE_BIN" --agent architect-lead --model opus "$@"

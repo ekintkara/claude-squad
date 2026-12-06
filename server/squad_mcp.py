@@ -1,0 +1,1471 @@
+#!/usr/bin/env python3
+"""
+squad-orchestrator-mcp: Zero-dependency stdio MCP server bridging:
+- Lead Architect & Reviewer: Claude Opus 5.5 (Claude Max 5x)
+- Core Implementer & QA Engineer: GLM 5.4 via OpenCode v2.4.1 (Z.ai Coding Plan 5x)
+- Repo Cartographer & UI Specialist: Gemini 4 via Antigravity CLI (Gemini Pro)
+
+Enforces:
+- Local-only .ai/ state via .git/info/exclude
+- Hindsight Single-Writer Principle (HINDSIGHT_DISABLED=true on noisy subagent runs)
+- Pre- and Post-run deterministic file scope & negative-constraint enforcement
+- Circuit breaker (max fix iterations between Implementer and QA)
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import os
+import pathlib
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+
+def _resolve_bin(name: str, extra_candidates: list[str]) -> str:
+    found = shutil.which(name)
+    if found:
+        return found
+    for cand in extra_candidates:
+        expanded = os.path.expanduser(cand)
+        if os.path.isfile(expanded) and os.access(expanded, os.X_OK):
+            return expanded
+    return name
+
+
+ORCH_ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ORCH_ROOT / "hooks"))
+import guardrail  # type: ignore  # noqa: E402
+
+OPENCODE_BIN = _resolve_bin("opencode", ["~/.opencode/bin/opencode", "/opt/homebrew/bin/opencode", "/usr/local/bin/opencode"])
+AGY_BIN = _resolve_bin("agy", ["~/.local/bin/agy", "/opt/homebrew/bin/agy", "/usr/local/bin/agy"])
+SCHEMAS_DIR = ORCH_ROOT / "schemas"
+TEMPLATES_DIR = ORCH_ROOT / "templates"
+
+
+def ensure_git_exclude(repo_root: pathlib.Path) -> None:
+    """Keep .ai/ strictly local via .git/info/exclude without polluting tracked .gitignore."""
+    git_dir = repo_root / ".git"
+    if git_dir.is_file():
+        # git worktree pointer file: "gitdir: /path/to/.git/worktrees/..."
+        raw = git_dir.read_text(encoding="utf-8").strip()
+        if raw.startswith("gitdir:"):
+            git_dir = (repo_root / raw.split("gitdir:", 1)[1].strip()).resolve()
+    info_dir = git_dir / "info"
+    if git_dir.is_dir():
+        info_dir.mkdir(parents=True, exist_ok=True)
+        exclude_file = info_dir / "exclude"
+        existing = exclude_file.read_text(encoding="utf-8") if exclude_file.is_file() else ""
+        lines = [ln.strip() for ln in existing.splitlines()]
+        if ".ai/" not in lines and ".ai" not in lines:
+            prefix = "" if (not existing or existing.endswith("\n")) else "\n"
+            exclude_file.write_text(
+                existing + f"{prefix}# Local multi-agent orchestrator state\n.ai/\n",
+                encoding="utf-8",
+            )
+
+
+EXISTING_DOC_CANDIDATES = [
+    "AGENTS.md",
+    "CLAUDE.md",
+    "GEMINI.md",
+    "README.md",
+    ".cursorrules",
+    ".github/copilot-instructions.md",
+    "CONTRIBUTING.md",
+]
+
+
+def discover_existing_repo_context(repo_root: pathlib.Path) -> dict[str, Any]:
+    """Discovers existing context docs (AGENTS.md, CLAUDE.md, docs/, etc.) in <50ms without overwriting them."""
+    found_files: list[str] = []
+    extracted_negatives: list[str] = []
+
+    for rel in EXISTING_DOC_CANDIDATES:
+        p = repo_root / rel
+        if p.is_file():
+            found_files.append(rel)
+            try:
+                text = p.read_text(encoding="utf-8", errors="ignore")
+                for line in text.splitlines():
+                    s = line.strip()
+                    if re.search(r"\b(NEVER|DO NOT|DON'T|FORBIDDEN|ASLA|YASAK|No Blazor|must not)\b", s, re.IGNORECASE):
+                        if len(s) <= 240 and s not in extracted_negatives:
+                            extracted_negatives.append(f"[{rel}] {s}")
+            except Exception:
+                pass
+
+    for doc_dir_name in ("context", ".context", "docs", "thoughts", ".agents/rules", ".claude/rules"):
+        d = repo_root / doc_dir_name
+        if d.is_dir():
+            md_files = sorted(str(p.relative_to(repo_root)) for p in d.rglob("*.md"))[:25]
+            found_files.extend(md_files)
+
+    return {
+        "has_existing_context": len(found_files) > 0,
+        "discovered_files": found_files,
+        "extracted_negatives": extracted_negatives[:40],
+    }
+
+
+def ensure_ai_dirs(repo_root: pathlib.Path) -> pathlib.Path:
+    ai_dir = repo_root / ".ai"
+    (ai_dir / "context").mkdir(parents=True, exist_ok=True)
+    (ai_dir / "specs").mkdir(parents=True, exist_ok=True)
+    ensure_git_exclude(repo_root)
+
+    proj_name = repo_root.name
+    discovered = discover_existing_repo_context(repo_root)
+    ctx_file = ai_dir / "context" / "PROJECT_CONTEXT.md"
+    neg_file = ai_dir / "context" / "NEGATIVE_CONSTRAINTS.md"
+    map_file = ai_dir / "context" / "TECH_MAP.json"
+
+    if not ctx_file.is_file():
+        if discovered["has_existing_context"]:
+            refs = "\n".join(f"- `{f}`" for f in discovered["discovered_files"])
+            ctx_file.write_text(
+                f"# Project Context ({proj_name})\n\n"
+                "## Authoritative Existing Project Context (Read Directly — Do Not Duplicate)\n"
+                "This repository ALREADY contains authoritative context documents. Read the relevant files below first:\n"
+                f"{refs}\n",
+                encoding="utf-8",
+            )
+        else:
+            tpl = (TEMPLATES_DIR / "PROJECT_CONTEXT.template.md").read_text(encoding="utf-8")
+            ctx_file.write_text(
+                tpl.replace("{{PROJECT_NAME}}", proj_name)
+                .replace("{{PRIMARY_STACK}}", "Auto-detect pending")
+                .replace("{{ARCH_PATTERN}}", "See repository docs")
+                .replace("{{BUILD_CMD}}", "TBD")
+                .replace("{{TEST_CMD}}", "TBD")
+                .replace("{{LINT_CMD}}", "TBD")
+                .replace("{{E2E_CMD}}", "TBD"),
+                encoding="utf-8",
+            )
+
+    if not neg_file.is_file():
+        if discovered["extracted_negatives"]:
+            extra_rules = "\n".join(f"- {item}" for item in discovered["extracted_negatives"])
+        else:
+            extra_rules = "- Respect all instructions in repository `AGENTS.md` / `CLAUDE.md`."
+        tpl = (TEMPLATES_DIR / "NEGATIVE_CONSTRAINTS.template.md").read_text(encoding="utf-8")
+        neg_file.write_text(
+            tpl.replace("{{PROJECT_NAME}}", proj_name).replace("{{PROJECT_SPECIFIC_NEGATIVES}}", extra_rules),
+            encoding="utf-8",
+        )
+
+    if not map_file.is_file():
+        tpl = (TEMPLATES_DIR / "TECH_MAP.template.json").read_text(encoding="utf-8")
+        map_file.write_text(tpl.replace("{{PROJECT_NAME}}", proj_name), encoding="utf-8")
+
+    return ai_dir
+
+
+def git_changed_paths(repo_root: pathlib.Path) -> set[str]:
+    if not (repo_root / ".git").exists():
+        return set()
+    proc = subprocess.run(
+        ["git", "status", "--porcelain", "-uall"],
+        cwd=str(repo_root),
+        text=True,
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        return set()
+    paths: set[str] = set()
+    for line in proc.stdout.splitlines():
+        if len(line) > 3:
+            entry = line[3:].strip()
+            if " -> " in entry:
+                entry = entry.split(" -> ", 1)[1].strip()
+            entry = entry.strip('"')
+            if (
+                not entry.startswith(".ai/")
+                and "__pycache__/" not in entry
+                and not entry.endswith(".pyc")
+                and not entry.endswith(".DS_Store")
+            ):
+                paths.add(entry)
+    return paths
+
+
+def enforce_post_run_scope(
+    repo_root: pathlib.Path,
+    before_paths: set[str],
+    persona: str,
+    task_slug: str,
+) -> list[str]:
+    """Reverts any unauthorized newly touched files if a worker bypassed prompt rules."""
+    after_paths = git_changed_paths(repo_root)
+    newly_touched = sorted(after_paths - before_paths)
+    violations: list[str] = []
+
+    old_persona = os.environ.get("SQUAD_ACTIVE_PERSONA")
+    old_slug = os.environ.get("SQUAD_TASK_SLUG")
+    os.environ["SQUAD_ACTIVE_PERSONA"] = persona
+    if task_slug:
+        os.environ["SQUAD_TASK_SLUG"] = task_slug
+    try:
+        for rel in newly_touched:
+            full = repo_root / rel
+            content = ""
+            if full.is_file():
+                try:
+                    content = full.read_text(encoding="utf-8", errors="ignore")
+                except Exception:
+                    content = ""
+            allowed, reason = guardrail.evaluate_tool_call(
+                "Edit",
+                {"file_path": rel, "new_string": content},
+                str(repo_root),
+                persona=persona,
+            )
+            if not allowed:
+                violations.append(f"{rel}: {reason}")
+                # Revert tracked file or delete newly created untracked file
+                tracked = subprocess.run(
+                    ["git", "ls-files", "--error-unmatch", rel],
+                    cwd=str(repo_root),
+                    capture_output=True,
+                ).returncode == 0
+                if tracked:
+                    subprocess.run(["git", "checkout", "--", rel], cwd=str(repo_root), capture_output=True)
+                elif full.is_file():
+                    full.unlink(missing_ok=True)
+    finally:
+        if old_persona is None:
+            os.environ.pop("SQUAD_ACTIVE_PERSONA", None)
+        else:
+            os.environ["SQUAD_ACTIVE_PERSONA"] = old_persona
+        if old_slug is None:
+            os.environ.pop("SQUAD_TASK_SLUG", None)
+        else:
+            os.environ["SQUAD_TASK_SLUG"] = old_slug
+
+    return violations
+
+
+def extract_json_object(raw_text: str) -> dict[str, Any]:
+    """Extracts the final JSON object from CLI stdout or OpenCode JSON event stream."""
+    text = raw_text.strip()
+    if not text:
+        return {}
+
+    # If OpenCode --format json emitted JSONL events, concatenate assistant text parts first
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    collected_text_parts: list[str] = []
+    jsonl_detected = False
+    for ln in lines:
+        if ln.startswith("{") and ln.endswith("}"):
+            try:
+                ev = json.loads(ln)
+                if isinstance(ev, dict) and ("type" in ev or "part" in ev):
+                    jsonl_detected = True
+                    part = ev.get("part") or {}
+                    if isinstance(part, dict) and isinstance(part.get("text"), str):
+                        collected_text_parts.append(part["text"])
+                    elif isinstance(ev.get("text"), str):
+                        collected_text_parts.append(ev["text"])
+            except Exception:
+                pass
+
+    search_blob = "\n".join(collected_text_parts) if jsonl_detected and collected_text_parts else text
+
+    # Try direct parse
+    try:
+        parsed = json.loads(search_blob)
+        if isinstance(parsed, dict):
+            # Unwrap Antigravity CLI --output-format json envelope if present
+            if "response" in parsed and isinstance(parsed["response"], str) and "conversation_id" in parsed:
+                inner = extract_json_object(parsed["response"])
+                if inner and "raw_output" not in inner:
+                    return inner
+            return parsed
+    except Exception:
+        pass
+
+    # Try fenced ```json blocks (last one wins)
+    fenced = re.findall(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", search_blob)
+    for candidate in reversed(fenced):
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            continue
+
+    # Try balanced braces from end
+    last_close = search_blob.rfind("}")
+    while last_close != -1:
+        idx = search_blob.rfind("{", 0, last_close)
+        while idx != -1:
+            snippet = search_blob[idx : last_close + 1]
+            try:
+                parsed = json.loads(snippet)
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                pass
+            idx = search_blob.rfind("{", 0, idx)
+        last_close = search_blob.rfind("}", 0, last_close)
+
+    return {"raw_output": search_blob[-4000:]}
+
+
+def find_repo_root_real(path_str: str) -> pathlib.Path:
+    return guardrail.find_repo_root(os.path.realpath(path_str))
+
+
+def run_worker_subprocess(
+    cmd: list[str],
+    cwd: pathlib.Path,
+    persona: str,
+    task_slug: str = "",
+    timeout_sec: int = 900,
+    extra_env: dict[str, str] | None = None,
+) -> TupleResult:
+    env = os.environ.copy()
+    env["PWD"] = str(cwd)
+    env["SQUAD_ACTIVE_PERSONA"] = persona
+    env["HINDSIGHT_DISABLED"] = "true"
+    if task_slug:
+        env["SQUAD_TASK_SLUG"] = task_slug
+    if extra_env:
+        env.update(extra_env)
+    started = time.time()
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            capture_output=True,
+            timeout=timeout_sec,
+        )
+        return {
+            "returncode": proc.returncode,
+            "stdout": proc.stdout,
+            "stderr": proc.stderr,
+            "duration_sec": round(time.time() - started, 2),
+        }
+    except subprocess.TimeoutExpired as exc:
+        return {
+            "returncode": 124,
+            "stdout": exc.stdout or "",
+            "stderr": f"Worker timed out after {timeout_sec}s.",
+            "duration_sec": round(time.time() - started, 2),
+        }
+
+
+def run_opencode_with_gemini_failover(
+    opencode_cmd: list[str],
+    gemini_fallback_cmd: list[str],
+    cwd: pathlib.Path,
+    persona: str,
+    task_slug: str,
+    opencode_extra_env: dict[str, str],
+    fallback_model: str = "gemini-4-carbon-high",
+    timeout_sec: int = 900,
+) -> TupleResult:
+    """Runs OpenCode (GLM 5.4) first; if Z.ai hits 429 rate-limit retries, fails over cleanly to Gemini 4."""
+    env = os.environ.copy()
+    env["PWD"] = str(cwd)
+    env["SQUAD_ACTIVE_PERSONA"] = persona
+    env["HINDSIGHT_DISABLED"] = "true"
+    if task_slug:
+        env["SQUAD_TASK_SLUG"] = task_slug
+    env.update(opencode_extra_env)
+
+    # Add --print-logs after 'run' so rate-limit retry lines appear promptly on stderr
+    cmd_with_logs = list(opencode_cmd)
+    if "--print-logs" not in cmd_with_logs and len(cmd_with_logs) >= 2 and cmd_with_logs[1] == "run":
+        cmd_with_logs.insert(2, "--print-logs")
+
+    started = time.time()
+    proc = subprocess.Popen(
+        cmd_with_logs,
+        cwd=str(cwd),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+    rate_limit_hits = 0
+    rate_limited_abort = threading.Event()
+
+    def _read_stdout() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            stdout_chunks.append(line)
+
+    def _read_stderr() -> None:
+        nonlocal rate_limit_hits
+        assert proc.stderr is not None
+        for line in proc.stderr:
+            stderr_chunks.append(line)
+            if "rate limit reached" in line.lower() or "429" in line:
+                rate_limit_hits += 1
+                if rate_limit_hits >= 2:
+                    rate_limited_abort.set()
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    except Exception:
+                        proc.terminate()
+                    break
+
+    t_out = threading.Thread(target=_read_stdout, daemon=True)
+    t_err = threading.Thread(target=_read_stderr, daemon=True)
+    t_out.start()
+    t_err.start()
+
+    try:
+        proc.wait(timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        return {
+            "returncode": 124,
+            "stdout": "".join(stdout_chunks),
+            "stderr": "OpenCode worker timed out.",
+            "duration_sec": round(time.time() - started, 2),
+            "failover_used": False,
+        }
+
+    t_out.join(timeout=2)
+    t_err.join(timeout=2)
+
+    if rate_limited_abort.is_set():
+        fb_res = run_worker_subprocess(
+            gemini_fallback_cmd,
+            cwd=cwd,
+            persona=persona,
+            task_slug=task_slug,
+            timeout_sec=timeout_sec,
+        )
+        fb_res["failover_used"] = True
+        fb_res["actual_model"] = fallback_model
+        fb_res["failover_reason"] = f"Z.ai GLM rate-limit hit ({rate_limit_hits}x) -> automatic failover to {fallback_model}"
+        return fb_res
+
+    return {
+        "returncode": proc.returncode,
+        "stdout": "".join(stdout_chunks),
+        "stderr": "".join(stderr_chunks),
+        "duration_sec": round(time.time() - started, 2),
+        "failover_used": False,
+    }
+
+
+TupleResult = dict[str, Any]
+
+
+# ---------------------------------------------------------------------------
+# Tool Implementations
+# ---------------------------------------------------------------------------
+
+def tool_inspect_project_context(args: dict[str, Any]) -> dict[str, Any]:
+    """Zero-setup context check: uses existing AGENTS.md/CLAUDE.md/docs immediately if present."""
+    repo_root = find_repo_root_real(args["workspace_dir"])
+    discovered = discover_existing_repo_context(repo_root)
+    ai_dir = ensure_ai_dirs(repo_root)
+    return {
+        "workspace_dir": str(repo_root),
+        "has_existing_context": discovered["has_existing_context"],
+        "discovered_files": discovered["discovered_files"],
+        "extracted_negatives_count": len(discovered["extracted_negatives"]),
+        "ai_context_dir": str(ai_dir / "context"),
+        "recommendation": (
+            "Existing project docs found and indexed into .ai/context/ instantly (<50ms). "
+            "Read the listed files directly — DO NOT run bootstrap_project_context unless deep unseen module mapping is needed."
+            if discovered["has_existing_context"]
+            else "No AGENTS.md/CLAUDE.md/docs found. Call bootstrap_project_context (Gemini 4) to map the repo."
+        ),
+    }
+
+
+def _run_single_slice(
+    idx: int,
+    slice_spec: dict[str, Any],
+    base_repo: pathlib.Path,
+    slug: str,
+    use_worktree: bool,
+) -> dict[str, Any]:
+    slice_id = re.sub(r"[^a-zA-Z0-9._-]+", "-", slice_spec["slice_id"].strip())
+    persona = slice_spec["persona"].strip()
+    allowed_paths = slice_spec.get("allowed_paths") or []
+    forbidden_paths = slice_spec.get("forbidden_paths") or []
+    instruction = slice_spec["instruction"]
+    engine_pref = (slice_spec.get("engine") or "auto").lower()
+
+    # Determine execution directory (shared repo for disjoint file edits, or isolated git worktree)
+    work_dir = base_repo
+    wt_dir: pathlib.Path | None = None
+    if use_worktree and (base_repo / ".git").exists():
+        wt_dir = pathlib.Path(f"/private/tmp/squad-wt-{slug}-{slice_id}-{os.getpid()}")
+        shutil.rmtree(wt_dir, ignore_errors=True)
+        subprocess.run(
+            ["git", "worktree", "add", "--detach", str(wt_dir), "HEAD"],
+            cwd=str(base_repo),
+            capture_output=True,
+            check=False,
+        )
+        if wt_dir.is_dir():
+            shutil.copytree(base_repo / ".ai", wt_dir / ".ai", dirs_exist_ok=True)
+            work_dir = wt_dir
+
+    # Write per-slice scope file so guardrail + post-run audit lock this worker strictly to its own slice!
+    slice_slug = f"{slug}--{slice_id}"
+    slice_dir = work_dir / ".ai" / "specs" / slice_slug
+    slice_dir.mkdir(parents=True, exist_ok=True)
+    main_plan = (base_repo / ".ai" / "specs" / slug / "01-plan.md").read_text(encoding="utf-8")
+    (slice_dir / "01-plan.md").write_text(main_plan, encoding="utf-8")
+    (slice_dir / "01-scope.json").write_text(
+        json.dumps(
+            {
+                "task_slug": slice_slug,
+                "allowed_paths": allowed_paths,
+                "forbidden_paths": forbidden_paths,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    # Smart Dual-Subscription Load Balancing:
+    # Spread concurrent slices across GLM 5.4 (Z.ai) and Gemini 4 (Gemini Pro) so neither hits concurrency walls!
+    if persona in ("ui-specialist", "repo-cartographer"):
+        chosen_engine = "gemini"
+    elif engine_pref in ("glm", "gemini"):
+        chosen_engine = engine_pref
+    else:
+        # Even-indexed slices -> GLM 5.4 (with Gemini failover), Odd-indexed slices -> Gemini 4 directly!
+        chosen_engine = "glm" if (idx % 2 == 0) else "gemini"
+
+    schema_file = "qa-report.schema.json" if persona == "qa-engineer" else "impl-result.schema.json"
+    schema_path = str(SCHEMAS_DIR / schema_file)
+    schema_text = (SCHEMAS_DIR / schema_file).read_text(encoding="utf-8")
+
+    prompt = (
+        f"PARALLEL SLICE `{slice_id}` OF TASK `{slug}`\n"
+        f"1. Read `.ai/context/PROJECT_CONTEXT.md`, `.ai/context/NEGATIVE_CONSTRAINTS.md`, "
+        f"`.ai/specs/{slice_slug}/01-plan.md`, and `.ai/specs/{slice_slug}/01-scope.json`.\n"
+        f"2. YOUR EXCLUSIVE ALLOWED PATHS: {allowed_paths}. Do NOT touch any file outside this slice (sibling agents are editing other slices concurrently!).\n"
+        f"3. Assignment:\n{instruction}\n"
+        f"4. Output ONLY valid JSON matching:\n```json\n{schema_text}\n```"
+    )
+
+    before = git_changed_paths(work_dir)
+    gemini_model = slice_spec.get("gemini_model") or "gemini-4-carbon-high"
+    glm_model = slice_spec.get("glm_model") or "zai-coding-plan/glm-5.4"
+
+    gemini_cmd = [
+        AGY_BIN,
+        "--agent", persona,
+        "--model", gemini_model,
+        "--dangerously-skip-permissions",
+        "--output-format", "json",
+        "--json-schema", schema_path,
+        "-p", prompt,
+    ]
+
+    try:
+        if chosen_engine == "gemini":
+            res = run_worker_subprocess(gemini_cmd, work_dir, persona=persona, task_slug=slice_slug)
+            effective_model = gemini_model
+            failover_used = False
+        else:
+            opencode_mcp_override = json.dumps(
+                {
+                    "mcp": {
+                        "Playwright": {"enabled": bool(slice_spec.get("run_e2e", False))},
+                        "sonarqube": {"enabled": False},
+                        "azure": {"enabled": False},
+                        "postman": {"enabled": False},
+                        "yargi-mcp": {"enabled": False},
+                        "hindsight": {"enabled": False},
+                    }
+                }
+            )
+            opencode_cmd = [
+                OPENCODE_BIN, "run",
+                "--standalone",
+                "--agent", persona,
+                "--model", glm_model,
+                "--auto",
+                "--archived",
+                "--title", f"squad:{slug}:{slice_id}",
+                prompt,
+            ]
+            res = run_opencode_with_gemini_failover(
+                opencode_cmd=opencode_cmd,
+                gemini_fallback_cmd=gemini_cmd,
+                cwd=work_dir,
+                persona=persona,
+                task_slug=slice_slug,
+                opencode_extra_env={"OPENCODE_CONFIG_CONTENT": opencode_mcp_override},
+                fallback_model=gemini_model,
+            )
+            effective_model = res.get("actual_model", glm_model)
+            failover_used = bool(res.get("failover_used"))
+
+        violations = enforce_post_run_scope(work_dir, before, persona, slice_slug)
+        after = git_changed_paths(work_dir)
+        touched_in_slice = sorted(after - before)
+
+        # If isolated worktree was used, copy authorized touched files back to base_repo
+        if wt_dir and work_dir == wt_dir:
+            for rel in touched_in_slice:
+                src_f = wt_dir / rel
+                dst_f = base_repo / rel
+                if src_f.is_file():
+                    dst_f.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_f, dst_f)
+                elif not src_f.exists() and dst_f.is_file():
+                    dst_f.unlink(missing_ok=True)
+
+        parsed = extract_json_object(res["stdout"])
+        out_record = {
+            "slice_id": slice_id,
+            "persona": persona,
+            "engine_selected": chosen_engine,
+            "model": effective_model,
+            "failover_used": failover_used,
+            "duration_sec": res["duration_sec"],
+            "returncode": res["returncode"],
+            "touched_files": touched_in_slice,
+            "scope_violations_reverted": violations,
+            "output": parsed,
+        }
+        (base_repo / ".ai" / "specs" / slug / f"02-slice-{slice_id}.json").write_text(
+            json.dumps(out_record, indent=2), encoding="utf-8"
+        )
+        return out_record
+    finally:
+        if wt_dir and wt_dir.exists():
+            subprocess.run(
+                ["git", "worktree", "remove", "--force", str(wt_dir)],
+                cwd=str(base_repo),
+                capture_output=True,
+                check=False,
+            )
+            shutil.rmtree(wt_dir, ignore_errors=True)
+
+
+def tool_dispatch_parallel_wave(args: dict[str, Any]) -> dict[str, Any]:
+    """Executes multiple independent persona slices concurrently across GLM 5.4 and Gemini 4."""
+    repo_root = find_repo_root_real(args["workspace_dir"])
+    ai_dir = ensure_ai_dirs(repo_root)
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", args["task_slug"].strip()).strip("-")
+    task_dir = ai_dir / "specs" / slug
+    task_dir.mkdir(parents=True, exist_ok=True)
+
+    # Allow inline contract creation in the same call to save an extra round-trip!
+    if args.get("plan_markdown"):
+        all_allowed: list[str] = []
+        for s in args["slices"]:
+            for p in s.get("allowed_paths") or []:
+                if p not in all_allowed:
+                    all_allowed.append(p)
+        tool_init_task_contract(
+            {
+                "workspace_dir": str(repo_root),
+                "task_slug": slug,
+                "plan_markdown": args["plan_markdown"],
+                "allowed_paths": all_allowed,
+                "forbidden_paths": args.get("forbidden_paths") or [],
+            }
+        )
+    elif not (task_dir / "01-plan.md").is_file():
+        return {"status": "error", "error": f"Missing .ai/specs/{slug}/01-plan.md. Pass plan_markdown or call init_task_contract first."}
+
+    slices: list[dict[str, Any]] = args["slices"]
+    use_worktree = bool(args.get("isolate_worktrees", False))
+
+    # Pre-flight check: verify exact file paths aren't duplicated across two concurrent slices
+    seen_exact: dict[str, str] = {}
+    for s in slices:
+        sid = s["slice_id"]
+        for pat in s.get("allowed_paths") or []:
+            if "*" not in pat:
+                norm = pat.lstrip("./")
+                if norm in seen_exact:
+                    return {
+                        "status": "error",
+                        "error": f"Parallel slice collision: exact file '{norm}' is claimed by both '{seen_exact[norm]}' and '{sid}'. Keep parallel slices disjoint!",
+                    }
+                seen_exact[norm] = sid
+
+    wall_start = time.time()
+    max_workers = min(len(slices), 6)
+    results: list[dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = [
+            pool.submit(_run_single_slice, idx, s, repo_root, slug, use_worktree)
+            for idx, s in enumerate(slices)
+        ]
+        for fut in concurrent.futures.as_completed(futs):
+            results.append(fut.result())
+
+    # Sort back into original slice order
+    order = {s["slice_id"]: i for i, s in enumerate(slices)}
+    results.sort(key=lambda r: order.get(r["slice_id"], 999))
+    wall_sec = round(time.time() - wall_start, 2)
+    sum_individual_sec = round(sum(r["duration_sec"] for r in results), 2)
+
+    wave_summary = {
+        "status": "completed" if all(r["returncode"] == 0 and not r["scope_violations_reverted"] for r in results) else "partial_issues",
+        "task_slug": slug,
+        "slices_count": len(results),
+        "wall_clock_sec": wall_sec,
+        "sequential_equivalent_sec": sum_individual_sec,
+        "speedup_factor": round(sum_individual_sec / max(wall_sec, 0.1), 2),
+        "results": results,
+    }
+    (task_dir / "02-parallel-wave.json").write_text(json.dumps(wave_summary, indent=2), encoding="utf-8")
+    return wave_summary
+
+
+def tool_enrich_context_directory(args: dict[str, Any]) -> dict[str, Any]:
+    """Reads existing structural context files in target_dir and dispatches parallel Gemini 4 cartographers to generate project/domain context docs inside it."""
+    repo_root = find_repo_root_real(args["workspace_dir"])
+    ensure_ai_dirs(repo_root)
+
+    raw_target = args["target_dir"].strip()
+    abs_target = (repo_root / raw_target).resolve() if not os.path.isabs(raw_target) else pathlib.Path(raw_target).resolve()
+    try:
+        rel_target = abs_target.relative_to(repo_root).as_posix()
+    except ValueError:
+        return {"status": "error", "error": f"target_dir '{raw_target}' must be inside workspace '{repo_root}'."}
+
+    abs_target.mkdir(parents=True, exist_ok=True)
+    existing_structural = sorted(
+        str(p.relative_to(repo_root)) for p in abs_target.rglob("*") if p.is_file()
+    )
+    topics: list[dict[str, Any]] = args["topics"]
+    gemini_model = args.get("gemini_model") or "gemini-4-carbon-high"
+    hindsight_notes = args.get("hindsight_notes") or ""
+
+    def _generate_topic(topic: dict[str, Any]) -> dict[str, Any]:
+        filename = topic["filename"].lstrip("/")
+        out_rel = f"{rel_target}/{filename}"
+        focus = topic["focus"]
+        source_hints = topic.get("source_paths") or ["src/**", "tests/**"]
+        prompt = (
+            f"You are enriching the project's context directory `{rel_target}/`.\n"
+            f"1. FIRST read the existing structural context files in `{rel_target}/`: {existing_structural}. "
+            "Preserve their terminology, conventions, and formatting style — DO NOT modify or overwrite existing structural files unless `{out_rel}` is explicitly one of them.\n"
+            f"2. Scan the codebase focusing on {source_hints} to author `{repo_root}/{out_rel}` covering:\n{focus}\n"
+            f"{('3. Incorporate these verified Hindsight project memories/decisions:\n' + hindsight_notes) if hindsight_notes else ''}\n"
+            f"4. Write ONLY `{repo_root}/{out_rel}` with concrete file paths, real class/type names, data flows, invariants, and domain edge cases (zero generic filler)."
+        )
+        cmd = [
+            AGY_BIN,
+            "--agent", "repo-cartographer",
+            "--model", gemini_model,
+            "--dangerously-skip-permissions",
+            "-p", prompt,
+        ]
+        res = run_worker_subprocess(
+            cmd,
+            repo_root,
+            persona="repo-cartographer",
+            extra_env={"SQUAD_CONTEXT_DIR": rel_target},
+        )
+        return {
+            "file": out_rel,
+            "returncode": res["returncode"],
+            "duration_sec": res["duration_sec"],
+            "exists": (repo_root / out_rel).is_file(),
+        }
+
+    wall_start = time.time()
+    results: list[dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(topics), 5)) as pool:
+        futs = [pool.submit(_generate_topic, t) for t in topics]
+        for f in concurrent.futures.as_completed(futs):
+            results.append(f.result())
+
+    # Re-index .ai/context/PROJECT_CONTEXT.md so all future GLM 5.4 & Gemini 4 workers see the new files!
+    discovered = discover_existing_repo_context(repo_root)
+    refs = "\n".join(f"- `{f}`" for f in discovered["discovered_files"])
+    (repo_root / ".ai" / "context" / "PROJECT_CONTEXT.md").write_text(
+        f"# Project Context ({repo_root.name})\n\n"
+        f"## Authoritative Context Directory (`{rel_target}/`) & Repo Docs\n"
+        f"{refs}\n",
+        encoding="utf-8",
+    )
+
+    return {
+        "status": "completed" if all(r["returncode"] == 0 and r["exists"] for r in results) else "partial",
+        "target_dir": rel_target,
+        "existing_structural_files_preserved": existing_structural,
+        "wall_clock_sec": round(time.time() - wall_start, 2),
+        "generated_files": results,
+    }
+
+
+def tool_bootstrap_project_context(args: dict[str, Any]) -> dict[str, Any]:
+    repo_root = find_repo_root_real(args["workspace_dir"])
+    ai_dir = ensure_ai_dirs(repo_root)
+    gemini_model = args.get("gemini_model") or "gemini-4-carbon-high"
+    focus_notes = args.get("focus_notes") or ""
+
+    before = git_changed_paths(repo_root)
+    prompt = (
+        "Scan this repository using your context-cartographer skill and overwrite these 3 files with real, accurate project details:\n"
+        f"1. `{repo_root}/.ai/context/PROJECT_CONTEXT.md` (stack, architecture layers, real build/test/lint/e2e commands, key conventions)\n"
+        f"2. `{repo_root}/.ai/context/NEGATIVE_CONSTRAINTS.md` (keep universal + role sections, populate Section 3 with every project-specific rule from README.md, AGENTS.md, CLAUDE.md, or CI workflows)\n"
+        f"3. `{repo_root}/.ai/context/TECH_MAP.json` (accurate backend_paths, frontend_paths, test_paths, protected_paths, commands, and project-specific forbidden_content_patterns)\n"
+        f"{('Extra focus notes: ' + focus_notes) if focus_notes else ''}\n"
+        "Use write_file/edit_file to update those 3 files now. Do NOT touch any file outside `.ai/context/`. Return a concise summary."
+    )
+
+    cmd = [
+        AGY_BIN,
+        "--agent", "repo-cartographer",
+        "--model", gemini_model,
+        "--dangerously-skip-permissions",
+        "-p", prompt,
+    ]
+    res = run_worker_subprocess(cmd, repo_root, persona="repo-cartographer", timeout_sec=600)
+    violations = enforce_post_run_scope(repo_root, before, "repo-cartographer", "")
+
+    return {
+        "status": "ok" if res["returncode"] == 0 and not violations else "warning",
+        "model_used": gemini_model,
+        "duration_sec": res["duration_sec"],
+        "context_files": [
+            str(ai_dir / "context" / "PROJECT_CONTEXT.md"),
+            str(ai_dir / "context" / "NEGATIVE_CONSTRAINTS.md"),
+            str(ai_dir / "context" / "TECH_MAP.json"),
+        ],
+        "scope_violations_reverted": violations,
+        "summary": res["stdout"][-3000:] if res["stdout"] else res["stderr"][-1500:],
+    }
+
+
+def tool_init_task_contract(args: dict[str, Any]) -> dict[str, Any]:
+    repo_root = find_repo_root_real(args["workspace_dir"])
+    ai_dir = ensure_ai_dirs(repo_root)
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", args["task_slug"].strip()).strip("-")
+    task_dir = ai_dir / "specs" / slug
+    task_dir.mkdir(parents=True, exist_ok=True)
+
+    plan_file = task_dir / "01-plan.md"
+    scope_file = task_dir / "01-scope.json"
+    state_file = task_dir / "state.json"
+
+    plan_file.write_text(args["plan_markdown"], encoding="utf-8")
+    scope_payload = {
+        "task_slug": slug,
+        "allowed_paths": args["allowed_paths"],
+        "forbidden_paths": args.get("forbidden_paths") or [],
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    scope_file.write_text(json.dumps(scope_payload, indent=2), encoding="utf-8")
+
+    max_fix = int(args.get("max_fix_iterations", 2))
+    state_payload = {
+        "task_slug": slug,
+        "fix_attempts": 0,
+        "max_fix_iterations": max_fix,
+        "history": [],
+    }
+    if not state_file.is_file():
+        state_file.write_text(json.dumps(state_payload, indent=2), encoding="utf-8")
+
+    (ai_dir / "specs" / "ACTIVE_TASK").write_text(slug, encoding="utf-8")
+
+    return {
+        "status": "initialized",
+        "task_slug": slug,
+        "plan_path": str(plan_file),
+        "scope_path": str(scope_file),
+        "git_excluded": True,
+    }
+
+
+def _load_task_state(task_dir: pathlib.Path) -> dict[str, Any]:
+    state_file = task_dir / "state.json"
+    if state_file.is_file():
+        return json.loads(state_file.read_text(encoding="utf-8"))
+    return {"fix_attempts": 0, "max_fix_iterations": 2, "history": []}
+
+
+def _save_task_state(task_dir: pathlib.Path, state: dict[str, Any]) -> None:
+    (task_dir / "state.json").write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
+def tool_delegate_implementer(args: dict[str, Any]) -> dict[str, Any]:
+    repo_root = find_repo_root_real(args["workspace_dir"])
+    ai_dir = ensure_ai_dirs(repo_root)
+    slug = args["task_slug"].strip()
+    task_dir = ai_dir / "specs" / slug
+    if not (task_dir / "01-plan.md").is_file():
+        return {"status": "error", "error": f"Missing .ai/specs/{slug}/01-plan.md. Call init_task_contract first."}
+
+    state = _load_task_state(task_dir)
+    if state["fix_attempts"] > state["max_fix_iterations"]:
+        return {
+            "status": "circuit_breaker_tripped",
+            "fix_attempts": state["fix_attempts"],
+            "max_fix_iterations": state["max_fix_iterations"],
+            "message": "Circuit breaker tripped: maximum implementer<->QA fix cycles exceeded. Escalate root cause to user.",
+        }
+
+    glm_model = args.get("glm_model") or "zai-coding-plan/glm-5.4"
+    instruction = args["instruction"]
+    schema_text = (SCHEMAS_DIR / "impl-result.schema.json").read_text(encoding="utf-8")
+
+    prompt = (
+        f"ACTIVE TASK: `{slug}`\n"
+        f"1. Read `.ai/context/PROJECT_CONTEXT.md`, `.ai/context/NEGATIVE_CONSTRAINTS.md`, "
+        f"`.ai/specs/{slug}/01-plan.md`, and `.ai/specs/{slug}/01-scope.json`.\n"
+        f"2. Execute this specific assignment strictly within `allowed_paths`:\n{instruction}\n"
+        f"3. Run build/compile verification.\n"
+        f"4. Respond at the end with ONLY a valid JSON object conforming to this schema:\n```json\n{schema_text}\n```"
+    )
+
+    before = git_changed_paths(repo_root)
+    cmd = [
+        OPENCODE_BIN, "run",
+        "--standalone",
+        "--agent", "core-implementer",
+        "--model", glm_model,
+        "--auto",
+        "--archived",
+        "--title", f"squad:{slug}:impl",
+        prompt,
+    ]
+    # Process-level MCP isolation: do not even boot Playwright/SonarQube/Azure/Postman for core-implementer!
+    opencode_mcp_override = json.dumps({
+        "mcp": {
+            "Playwright": {"enabled": False},
+            "sonarqube": {"enabled": False},
+            "azure": {"enabled": False},
+            "postman": {"enabled": False},
+            "yargi-mcp": {"enabled": False},
+            "hindsight": {"enabled": False},
+        }
+    })
+    gemini_fallback_model = args.get("fallback_gemini_model") or "gemini-4-carbon-high"
+    schema_path = str(SCHEMAS_DIR / "impl-result.schema.json")
+    gemini_fallback_cmd = [
+        AGY_BIN,
+        "--agent", "core-implementer",
+        "--model", gemini_fallback_model,
+        "--dangerously-skip-permissions",
+        "--output-format", "json",
+        "--json-schema", schema_path,
+        "-p", prompt,
+    ]
+    res = run_opencode_with_gemini_failover(
+        opencode_cmd=cmd,
+        gemini_fallback_cmd=gemini_fallback_cmd,
+        cwd=repo_root,
+        persona="core-implementer",
+        task_slug=slug,
+        opencode_extra_env={"OPENCODE_CONFIG_CONTENT": opencode_mcp_override},
+        fallback_model=gemini_fallback_model,
+    )
+    effective_model = res.get("actual_model", glm_model)
+    violations = enforce_post_run_scope(repo_root, before, "core-implementer", slug)
+    parsed = extract_json_object(res["stdout"])
+    if violations:
+        parsed["scope_violations_reverted"] = violations
+        parsed["status"] = "blocked"
+
+    (task_dir / "02-impl-summary.json").write_text(json.dumps(parsed, indent=2), encoding="utf-8")
+    state["history"].append(
+        {
+            "step": "core-implementer",
+            "model": effective_model,
+            "failover": bool(res.get("failover_used")),
+            "duration_sec": res["duration_sec"],
+            "rc": res["returncode"],
+        }
+    )
+    _save_task_state(task_dir, state)
+    return {
+        "worker": "core-implementer",
+        "model": effective_model,
+        "failover_used": bool(res.get("failover_used")),
+        "failover_reason": res.get("failover_reason", ""),
+        "returncode": res["returncode"],
+        "duration_sec": res["duration_sec"],
+        "scope_violations_reverted": violations,
+        "result": parsed,
+        "stderr_tail": res["stderr"][-1000:] if res["returncode"] != 0 else "",
+    }
+
+
+def tool_delegate_ui_specialist(args: dict[str, Any]) -> dict[str, Any]:
+    repo_root = find_repo_root_real(args["workspace_dir"])
+    ai_dir = ensure_ai_dirs(repo_root)
+    slug = args["task_slug"].strip()
+    task_dir = ai_dir / "specs" / slug
+    if not (task_dir / "01-plan.md").is_file():
+        return {"status": "error", "error": f"Missing .ai/specs/{slug}/01-plan.md. Call init_task_contract first."}
+
+    gemini_model = args.get("gemini_model") or "gemini-4-carbon-high"
+    instruction = args["instruction"]
+    schema_path = str(SCHEMAS_DIR / "impl-result.schema.json")
+
+    prompt = (
+        f"ACTIVE TASK: `{slug}`\n"
+        f"Read `.ai/context/PROJECT_CONTEXT.md`, `.ai/context/NEGATIVE_CONSTRAINTS.md`, "
+        f"`.ai/specs/{slug}/01-plan.md`, and `.ai/specs/{slug}/01-scope.json`.\n"
+        f"Assignment:\n{instruction}\n"
+        f"Stay strictly inside frontend `allowed_paths`, run frontend build/typecheck, and return JSON matching the schema."
+    )
+
+    before = git_changed_paths(repo_root)
+    cmd = [
+        AGY_BIN,
+        "--agent", "ui-specialist",
+        "--model", gemini_model,
+        "--dangerously-skip-permissions",
+        "--output-format", "json",
+        "--json-schema", schema_path,
+        "-p", prompt,
+    ]
+    res = run_worker_subprocess(cmd, repo_root, persona="ui-specialist", task_slug=slug)
+    violations = enforce_post_run_scope(repo_root, before, "ui-specialist", slug)
+    parsed = extract_json_object(res["stdout"])
+    if violations:
+        parsed["scope_violations_reverted"] = violations
+        parsed["status"] = "blocked"
+
+    (task_dir / "02-ui-summary.json").write_text(json.dumps(parsed, indent=2), encoding="utf-8")
+    state = _load_task_state(task_dir)
+    state["history"].append(
+        {"step": "ui-specialist", "model": gemini_model, "duration_sec": res["duration_sec"], "rc": res["returncode"]}
+    )
+    _save_task_state(task_dir, state)
+    return {
+        "worker": "ui-specialist",
+        "model": gemini_model,
+        "returncode": res["returncode"],
+        "duration_sec": res["duration_sec"],
+        "scope_violations_reverted": violations,
+        "result": parsed,
+        "stderr_tail": res["stderr"][-1000:] if res["returncode"] != 0 else "",
+    }
+
+
+def tool_delegate_qa(args: dict[str, Any]) -> dict[str, Any]:
+    repo_root = find_repo_root_real(args["workspace_dir"])
+    ai_dir = ensure_ai_dirs(repo_root)
+    slug = args["task_slug"].strip()
+    task_dir = ai_dir / "specs" / slug
+    if not (task_dir / "01-plan.md").is_file():
+        return {"status": "error", "error": f"Missing .ai/specs/{slug}/01-plan.md. Call init_task_contract first."}
+
+    glm_model = args.get("glm_model") or "zai-coding-plan/glm-5.4"
+    test_command = args.get("test_command") or ""
+    run_e2e = bool(args.get("run_e2e", False))
+    instruction = args.get("instruction") or "Write/verify regression tests for 01-plan.md and execute test suite."
+    schema_text = (SCHEMAS_DIR / "qa-report.schema.json").read_text(encoding="utf-8")
+
+    prompt = (
+        f"ACTIVE TASK: `{slug}`\n"
+        f"1. Read `.ai/context/PROJECT_CONTEXT.md`, `.ai/context/NEGATIVE_CONSTRAINTS.md`, and `.ai/specs/{slug}/01-plan.md`.\n"
+        f"2. DO NOT edit production source code (`src/**`). You may only write/update tests under test paths.\n"
+        f"3. {instruction}\n"
+        f"{('Canonical test command to run: `' + test_command + '`') if test_command else ''}\n"
+        f"{'E2E browser verification requested: use Playwright MCP or playwright-cli skill.' if run_e2e else ''}\n"
+        f"4. Save and output ONLY valid JSON matching:\n```json\n{schema_text}\n```"
+    )
+
+    before = git_changed_paths(repo_root)
+    cmd = [
+        OPENCODE_BIN, "run",
+        "--standalone",
+        "--agent", "qa-engineer",
+        "--model", glm_model,
+        "--auto",
+        "--archived",
+        "--title", f"squad:{slug}:qa",
+        prompt,
+    ]
+    opencode_qa_mcp_override = json.dumps({
+        "mcp": {
+            "Playwright": {"enabled": bool(run_e2e)},
+            "sonarqube": {"enabled": False},
+            "azure": {"enabled": False},
+            "postman": {"enabled": False},
+            "yargi-mcp": {"enabled": False},
+            "hindsight": {"enabled": False},
+        }
+    })
+    gemini_fallback_model = args.get("fallback_gemini_model") or "gemini-4-carbon-high"
+    qa_schema_path = str(SCHEMAS_DIR / "qa-report.schema.json")
+    gemini_qa_fallback_cmd = [
+        AGY_BIN,
+        "--agent", "qa-engineer",
+        "--model", gemini_fallback_model,
+        "--dangerously-skip-permissions",
+        "--output-format", "json",
+        "--json-schema", qa_schema_path,
+        "-p", prompt,
+    ]
+    res = run_opencode_with_gemini_failover(
+        opencode_cmd=cmd,
+        gemini_fallback_cmd=gemini_qa_fallback_cmd,
+        cwd=repo_root,
+        persona="qa-engineer",
+        task_slug=slug,
+        opencode_extra_env={"OPENCODE_CONFIG_CONTENT": opencode_qa_mcp_override},
+        fallback_model=gemini_fallback_model,
+    )
+    effective_qa_model = res.get("actual_model", glm_model)
+    violations = enforce_post_run_scope(repo_root, before, "qa-engineer", slug)
+    parsed = extract_json_object(res["stdout"])
+    if violations:
+        parsed["scope_violations_reverted"] = violations
+        parsed["verdict"] = "blocked"
+
+    (task_dir / "03-qa-report.json").write_text(json.dumps(parsed, indent=2), encoding="utf-8")
+
+    state = _load_task_state(task_dir)
+    if parsed.get("verdict") == "fail":
+        state["fix_attempts"] = state.get("fix_attempts", 0) + 1
+    state["history"].append(
+        {
+            "step": "qa-engineer",
+            "model": effective_qa_model,
+            "failover": bool(res.get("failover_used")),
+            "verdict": parsed.get("verdict", "unknown"),
+            "fix_attempts_now": state["fix_attempts"],
+            "duration_sec": res["duration_sec"],
+        }
+    )
+    _save_task_state(task_dir, state)
+
+    return {
+        "worker": "qa-engineer",
+        "model": effective_qa_model,
+        "failover_used": bool(res.get("failover_used")),
+        "failover_reason": res.get("failover_reason", ""),
+        "returncode": res["returncode"],
+        "duration_sec": res["duration_sec"],
+        "fix_attempts": state["fix_attempts"],
+        "max_fix_iterations": state["max_fix_iterations"],
+        "scope_violations_reverted": violations,
+        "qa_report": parsed,
+    }
+
+
+def tool_collect_review_bundle(args: dict[str, Any]) -> dict[str, Any]:
+    repo_root = find_repo_root_real(args["workspace_dir"])
+    slug = args["task_slug"].strip()
+    task_dir = repo_root / ".ai" / "specs" / slug
+
+    status_out = subprocess.run(
+        ["git", "status", "--short"], cwd=str(repo_root), text=True, capture_output=True
+    ).stdout
+    diff_stat = subprocess.run(
+        ["git", "diff", "--stat"], cwd=str(repo_root), text=True, capture_output=True
+    ).stdout
+    diff_full = subprocess.run(
+        ["git", "diff"], cwd=str(repo_root), text=True, capture_output=True
+    ).stdout
+
+    return {
+        "task_slug": slug,
+        "git_status": status_out,
+        "git_diff_stat": diff_stat,
+        "git_diff_excerpt": diff_full[:25000],
+        "scope": guardrail.load_json_safe(task_dir / "01-scope.json"),
+        "impl_summary": guardrail.load_json_safe(task_dir / "02-impl-summary.json"),
+        "ui_summary": guardrail.load_json_safe(task_dir / "02-ui-summary.json"),
+        "qa_report": guardrail.load_json_safe(task_dir / "03-qa-report.json"),
+        "state": guardrail.load_json_safe(task_dir / "state.json"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# MCP JSON-RPC 2.0 Server Definition
+# ---------------------------------------------------------------------------
+
+TOOLS_SPEC = [
+    {
+        "name": "inspect_project_context",
+        "description": "Instant (<50ms) zero-setup check: discovers existing AGENTS.md, CLAUDE.md, README.md, docs/, thoughts/ and wires them into .ai/context/ without manual setup or overwriting.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["workspace_dir"],
+            "properties": {
+                "workspace_dir": {"type": "string", "description": "Absolute path to the project repository."},
+            },
+        },
+    },
+    {
+        "name": "dispatch_parallel_wave",
+        "description": "PRIMARY HIGH-SPEED EXECUTION TOOL: Launches multiple disjoint persona slices (Backend, Frontend, Contract/Unit Tests, Docs) SIMULTANEOUSLY in parallel across GLM 5.4 (Z.ai) and Gemini 4 (Gemini Pro), cutting wall-clock time by 2x-4x.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["workspace_dir", "task_slug", "slices"],
+            "properties": {
+                "workspace_dir": {"type": "string"},
+                "task_slug": {"type": "string"},
+                "plan_markdown": {"type": "string", "description": "Shared architectural contract (interfaces, DTOs, acceptance criteria) saved automatically to 01-plan.md."},
+                "forbidden_paths": {"type": "array", "items": {"type": "string"}},
+                "isolate_worktrees": {"type": "boolean", "default": False, "description": "Set true when parallel slices run concurrent compiler builds that lock shared obj/target folders."},
+                "slices": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["slice_id", "persona", "allowed_paths", "instruction"],
+                        "properties": {
+                            "slice_id": {"type": "string"},
+                            "persona": {"type": "string", "enum": ["core-implementer", "ui-specialist", "qa-engineer", "repo-cartographer"]},
+                            "allowed_paths": {"type": "array", "items": {"type": "string"}},
+                            "forbidden_paths": {"type": "array", "items": {"type": "string"}},
+                            "instruction": {"type": "string"},
+                            "engine": {"type": "string", "enum": ["auto", "glm", "gemini"], "default": "auto"},
+                            "gemini_model": {"type": "string", "default": "gemini-4-carbon-high"},
+                            "run_e2e": {"type": "boolean", "default": False},
+                        },
+                    },
+                },
+            },
+        },
+    },
+    {
+        "name": "enrich_context_directory",
+        "description": "Reads an existing structural context folder (e.g. 'context/', 'docs/context/') without overwriting its structural files, and runs parallel Gemini 4 (1M+ context) cartographers to generate project/domain-specific context docs inside that folder.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["workspace_dir", "target_dir", "topics"],
+            "properties": {
+                "workspace_dir": {"type": "string"},
+                "target_dir": {"type": "string", "description": "Relative or absolute path to the user's context folder inside the repo (e.g. 'context' or 'docs/architecture')."},
+                "hindsight_notes": {"type": "string", "description": "Key historical decisions retrieved by Opus 5.5 from Hindsight memory to embed into domain docs."},
+                "gemini_model": {"type": "string", "default": "gemini-4-carbon-high"},
+                "topics": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["filename", "focus"],
+                        "properties": {
+                            "filename": {"type": "string", "description": "e.g. 'domain-model.md' or 'api-flows.md'"},
+                            "focus": {"type": "string", "description": "What project/domain knowledge to extract and document."},
+                            "source_paths": {"type": "array", "items": {"type": "string"}},
+                        },
+                    },
+                },
+            },
+        },
+    },
+    {
+        "name": "bootstrap_project_context",
+        "description": "Runs Gemini 4 (repo-cartographer, 1M+ context) to scan the repository and generate/update .ai/context/PROJECT_CONTEXT.md, NEGATIVE_CONSTRAINTS.md, and TECH_MAP.json (auto-hidden via .git/info/exclude).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["workspace_dir"],
+            "properties": {
+                "workspace_dir": {"type": "string", "description": "Absolute path to the project repository."},
+                "focus_notes": {"type": "string", "description": "Optional areas or rules to emphasize."},
+                "gemini_model": {"type": "string", "default": "gemini-4-carbon-high"},
+            },
+        },
+    },
+    {
+        "name": "init_task_contract",
+        "description": "Creates the locked contract (.ai/specs/<task_slug>/01-plan.md + 01-scope.json) before delegating to GLM 5.4 or Gemini 4 workers.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["workspace_dir", "task_slug", "plan_markdown", "allowed_paths"],
+            "properties": {
+                "workspace_dir": {"type": "string"},
+                "task_slug": {"type": "string", "description": "Short kebab-case slug, e.g. '20261204-fix-token-refresh'."},
+                "plan_markdown": {"type": "string", "description": "Exact step-by-step specification, acceptance criteria, and required tests."},
+                "allowed_paths": {"type": "array", "items": {"type": "string"}, "description": "Glob patterns of files workers are allowed to create/modify."},
+                "forbidden_paths": {"type": "array", "items": {"type": "string"}, "description": "Glob patterns explicitly off-limits."},
+                "max_fix_iterations": {"type": "integer", "default": 2},
+            },
+        },
+    },
+    {
+        "name": "delegate_implementer",
+        "description": "Delegates backend, core logic, CLI, or refactoring implementation to GLM 5.4 (core-implementer via OpenCode + Context7 MCP) with hard scope enforcement.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["workspace_dir", "task_slug", "instruction"],
+            "properties": {
+                "workspace_dir": {"type": "string"},
+                "task_slug": {"type": "string"},
+                "instruction": {"type": "string", "description": "Focused slice instruction referencing 01-plan.md."},
+                "glm_model": {"type": "string", "default": "zai-coding-plan/glm-5.4"},
+            },
+        },
+    },
+    {
+        "name": "delegate_ui_specialist",
+        "description": "Delegates frontend, React/TypeScript, CSS, or UI implementation to Gemini 4 (ui-specialist via Antigravity CLI) with backend files blocked.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["workspace_dir", "task_slug", "instruction"],
+            "properties": {
+                "workspace_dir": {"type": "string"},
+                "task_slug": {"type": "string"},
+                "instruction": {"type": "string"},
+                "gemini_model": {"type": "string", "default": "gemini-4-carbon-high"},
+            },
+        },
+    },
+    {
+        "name": "delegate_qa",
+        "description": "Delegates unit, integration, and optional Playwright E2E test authoring & execution to GLM 5.4 (qa-engineer). Production src/ edits are strictly blocked.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["workspace_dir", "task_slug"],
+            "properties": {
+                "workspace_dir": {"type": "string"},
+                "task_slug": {"type": "string"},
+                "instruction": {"type": "string"},
+                "test_command": {"type": "string", "description": "Exact test runner command (e.g. 'dotnet test', 'pytest', 'npm test')."},
+                "run_e2e": {"type": "boolean", "default": False},
+                "glm_model": {"type": "string", "default": "zai-coding-plan/glm-5.4"},
+            },
+        },
+    },
+    {
+        "name": "collect_review_bundle",
+        "description": "Collects git diff, scope contract, implementer summary, and QA report for Opus 5.5 final architectural & security review.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["workspace_dir", "task_slug"],
+            "properties": {
+                "workspace_dir": {"type": "string"},
+                "task_slug": {"type": "string"},
+            },
+        },
+    },
+]
+
+TOOL_HANDLERS = {
+    "inspect_project_context": tool_inspect_project_context,
+    "enrich_context_directory": tool_enrich_context_directory,
+    "dispatch_parallel_wave": tool_dispatch_parallel_wave,
+    "bootstrap_project_context": tool_bootstrap_project_context,
+    "init_task_contract": tool_init_task_contract,
+    "delegate_implementer": tool_delegate_implementer,
+    "delegate_ui_specialist": tool_delegate_ui_specialist,
+    "delegate_qa": tool_delegate_qa,
+    "collect_review_bundle": tool_collect_review_bundle,
+}
+
+
+def handle_rpc(msg: dict[str, Any]) -> dict[str, Any] | None:
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    # Notifications have no id and expect no response
+    if req_id is None:
+        return None
+
+    if method == "initialize":
+        client_proto = params.get("protocolVersion", "2024-11-05")
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": client_proto,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "squad-orchestrator", "version": "1.0.0"},
+            },
+        }
+
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS_SPEC}}
+
+    if method == "tools/call":
+        name = params.get("name", "")
+        arguments = params.get("arguments") or {}
+        handler = TOOL_HANDLERS.get(name)
+        if not handler:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32601, "message": f"Unknown tool: {name}"},
+            }
+        try:
+            data = handler(arguments)
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(data, indent=2, ensure_ascii=False)}],
+                    "isError": False,
+                },
+            }
+        except Exception as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps({"status": "error", "error": str(exc)})}],
+                    "isError": True,
+                },
+            }
+
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }
+
+
+def serve_stdio() -> None:
+    stdin = sys.stdin.buffer
+    stdout = sys.stdout.buffer
+
+    while True:
+        first_line = stdin.readline()
+        if not first_line:
+            break
+
+        stripped = first_line.strip()
+        if not stripped:
+            continue
+
+        # Support both Content-Length framed stdio and newline-delimited JSON stdio
+        if stripped.lower().startswith(b"content-length:"):
+            length = int(stripped.split(b":", 1)[1].strip())
+            while True:
+                hdr = stdin.readline()
+                if not hdr or hdr in (b"\r\n", b"\n"):
+                    break
+            body = stdin.read(length)
+            msg = json.loads(body.decode("utf-8"))
+            resp = handle_rpc(msg)
+            if resp is not None:
+                out_bytes = json.dumps(resp).encode("utf-8")
+                stdout.write(f"Content-Length: {len(out_bytes)}\r\n\r\n".encode("ascii") + out_bytes)
+                stdout.flush()
+        else:
+            msg = json.loads(stripped.decode("utf-8"))
+            resp = handle_rpc(msg)
+            if resp is not None:
+                stdout.write(json.dumps(resp).encode("utf-8") + b"\n")
+                stdout.flush()
+
+
+if __name__ == "__main__":
+    serve_stdio()

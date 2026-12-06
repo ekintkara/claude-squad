@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Unit tests for guardrail.py across Claude Code and Antigravity PreToolUse protocols."""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+GUARDRAIL = str(Path(__file__).resolve().with_name("guardrail.py"))
+
+
+def run_hook(payload: dict, env_extra: dict | None = None) -> dict:
+    env = os.environ.copy()
+    env.pop("SQUAD_ACTIVE_PERSONA", None)
+    env.pop("SQUAD_TASK_SLUG", None)
+    if env_extra:
+        env.update(env_extra)
+    proc = subprocess.run(
+        [sys.executable, GUARDRAIL],
+        input=json.dumps(payload),
+        text=True,
+        capture_output=True,
+        env=env,
+        check=True,
+    )
+    out = proc.stdout.strip()
+    return json.loads(out) if out else {}
+
+
+class GuardrailTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = Path(self.tmp.name)
+        (self.repo / ".git").mkdir()
+        (self.repo / ".ai" / "context").mkdir(parents=True)
+        (self.repo / ".ai" / "specs" / "feat-auth").mkdir(parents=True)
+        (self.repo / ".ai" / "specs" / "feat-auth" / "01-scope.json").write_text(
+            json.dumps(
+                {
+                    "allowed_paths": ["src/auth/**", "src/frontend/**"],
+                    "forbidden_paths": ["src/auth/legacy.py"],
+                }
+            )
+        )
+        (self.repo / ".ai" / "context" / "TECH_MAP.json").write_text(
+            json.dumps(
+                {
+                    "forbidden_content_patterns": [
+                        {
+                            "pattern": "Microsoft\\.AspNetCore\\.Components",
+                            "applies_to_personas": ["core-implementer", "ui-specialist"],
+                            "reason": "Blazor is forbidden in this repository.",
+                        }
+                    ]
+                }
+            )
+        )
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_claude_blocks_secret_env_read(self):
+        res = run_hook(
+            {"tool_name": "Read", "tool_input": {"file_path": ".env.production"}, "cwd": str(self.repo)}
+        )
+        self.assertEqual(res["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_allows_env_example(self):
+        res = run_hook(
+            {"tool_name": "Read", "tool_input": {"file_path": ".env.example"}, "cwd": str(self.repo)}
+        )
+        self.assertEqual(res, {})
+
+    def test_architect_cannot_edit_src_but_can_write_specs(self):
+        blocked = run_hook(
+            {"tool_name": "Edit", "tool_input": {"file_path": "src/app.py", "new_string": "x=1"}, "cwd": str(self.repo)},
+            {"SQUAD_ACTIVE_PERSONA": "architect-lead"},
+        )
+        self.assertEqual(blocked["hookSpecificOutput"]["permissionDecision"], "deny")
+
+        allowed = run_hook(
+            {"tool_name": "Write", "tool_input": {"file_path": ".ai/specs/feat-auth/01-plan.md", "content": "# Plan"}, "cwd": str(self.repo)},
+            {"SQUAD_ACTIVE_PERSONA": "architect-lead"},
+        )
+        self.assertEqual(allowed, {})
+
+    def test_qa_cannot_edit_src_but_can_edit_tests(self):
+        blocked = run_hook(
+            {"tool_name": "Edit", "tool_input": {"file_path": "src/auth/login.py", "new_string": "pass"}, "cwd": str(self.repo)},
+            {"SQUAD_ACTIVE_PERSONA": "qa-engineer"},
+        )
+        self.assertEqual(blocked["hookSpecificOutput"]["permissionDecision"], "deny")
+
+        allowed = run_hook(
+            {"tool_name": "Write", "tool_input": {"file_path": "tests/test_login.py", "content": "def test_ok(): assert True"}, "cwd": str(self.repo)},
+            {"SQUAD_ACTIVE_PERSONA": "qa-engineer"},
+        )
+        self.assertEqual(allowed, {})
+
+    def test_implementer_scope_and_skip_test_and_custom_pattern(self):
+        # Out of scope
+        out_scope = run_hook(
+            {"tool_name": "Edit", "tool_input": {"file_path": "src/billing/pay.py", "new_string": "x=1"}, "cwd": str(self.repo)},
+            {"SQUAD_ACTIVE_PERSONA": "core-implementer", "SQUAD_TASK_SLUG": "feat-auth"},
+        )
+        self.assertEqual(out_scope["hookSpecificOutput"]["permissionDecision"], "deny")
+
+        # Forbidden path inside allowed tree
+        forb = run_hook(
+            {"tool_name": "Edit", "tool_input": {"file_path": "src/auth/legacy.py", "new_string": "x=1"}, "cwd": str(self.repo)},
+            {"SQUAD_ACTIVE_PERSONA": "core-implementer", "SQUAD_TASK_SLUG": "feat-auth"},
+        )
+        self.assertEqual(forb["hookSpecificOutput"]["permissionDecision"], "deny")
+
+        # Allowed path, clean code
+        ok = run_hook(
+            {"tool_name": "Edit", "tool_input": {"file_path": "src/auth/token.py", "new_string": "def verify(): return True"}, "cwd": str(self.repo)},
+            {"SQUAD_ACTIVE_PERSONA": "core-implementer", "SQUAD_TASK_SLUG": "feat-auth"},
+        )
+        self.assertEqual(ok, {})
+
+        # Anti-skip test annotation
+        skip = run_hook(
+            {"tool_name": "Edit", "tool_input": {"file_path": "src/auth/token.py", "new_string": "@pytest.mark.skip\ndef test_a(): pass"}, "cwd": str(self.repo)},
+            {"SQUAD_ACTIVE_PERSONA": "core-implementer", "SQUAD_TASK_SLUG": "feat-auth"},
+        )
+        self.assertEqual(skip["hookSpecificOutput"]["permissionDecision"], "deny")
+
+        # Project custom regex (Blazor)
+        blazor = run_hook(
+            {"tool_name": "Edit", "tool_input": {"file_path": "src/auth/ui.cs", "new_string": "using Microsoft.AspNetCore.Components;"}, "cwd": str(self.repo)},
+            {"SQUAD_ACTIVE_PERSONA": "core-implementer", "SQUAD_TASK_SLUG": "feat-auth"},
+        )
+        self.assertEqual(blazor["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_antigravity_protocol_ui_specialist_blocks_backend_and_git_push(self):
+        cs_block = run_hook(
+            {
+                "toolCall": {"name": "edit_file", "args": {"Path": "src/Backend/Api.cs", "Replacement": "class A {}"}},
+                "cwd": str(self.repo),
+            },
+            {"SQUAD_ACTIVE_PERSONA": "ui-specialist", "SQUAD_TASK_SLUG": "feat-auth"},
+        )
+        self.assertEqual(cs_block["decision"], "deny")
+
+        tsx_allow = run_hook(
+            {
+                "toolCall": {"name": "edit_file", "args": {"Path": "src/frontend/Login.tsx", "Replacement": "export const Login = () => null;"}},
+                "cwd": str(self.repo),
+            },
+            {"SQUAD_ACTIVE_PERSONA": "ui-specialist", "SQUAD_TASK_SLUG": "feat-auth"},
+        )
+        self.assertEqual(tsx_allow["decision"], "allow")
+
+        push_block = run_hook(
+            {
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "git push origin main"}},
+                "cwd": str(self.repo),
+            }
+        )
+        self.assertEqual(push_block["decision"], "deny")
+
+
+if __name__ == "__main__":
+    unittest.main()

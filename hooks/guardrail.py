@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""
+Deterministic PreToolUse Negative-Constraint Guardrail Hook.
+Supports both Claude Code PreToolUse JSON protocol and Antigravity PreToolUse JSON protocol,
+plus direct library import for post-run git diff scope auditing on OpenCode workers.
+Zero external dependencies (Python 3 stdlib only).
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import json
+import os
+import pathlib
+import re
+import sys
+from typing import Any, Optional, Tuple
+
+WRITE_TOOLS = {
+    "edit", "write", "multiedit", "notebookedit",
+    "edit_file", "write_file",
+}
+READ_TOOLS = {
+    "read", "read_file", "view_file",
+}
+BASH_TOOLS = {
+    "bash", "run_command",
+}
+
+SECRET_BASENAME_PATTERNS = [
+    r"^\.env(\..+)?$",
+    r"^id_(rsa|ed25519|ecdsa)$",
+    r".*credentials.*\.json$",
+    r"^secrets\.json$",
+]
+ALLOWED_ENV_EXAMPLES = {".env.example", ".env.sample", ".env.template", ".env.test.example"}
+
+DEFAULT_FORBIDDEN_BASH = [
+    (r"\bgit\s+push\b", "Remote 'git push' is blocked by negative constraints; user pushes manually."),
+    (r"\bgit\s+reset\s+--hard\b", "'git reset --hard' is blocked to prevent destructive work loss."),
+    (r"\brm\s+-rf\s+(/(\s|$)|~|\$HOME|\.\.?(\s|/|$)|src\b|tests?\b)", "Destructive 'rm -rf' on critical paths is blocked."),
+    (r"\bterraform\s+(apply|destroy)\b", "Infrastructure mutation ('terraform apply/destroy') requires manual execution."),
+    (r"\baz\s+.*\b(delete|create|update|set)\b", "Mutating Azure CLI commands are blocked by negative constraints."),
+]
+
+SKIP_TEST_REGEX = re.compile(
+    r"(\[(?:Fact|Theory)\s*\([^\]]*Skip\s*=|"
+    r"\b(?:it|test|describe)\.skip\s*\(|"
+    r"@pytest\.mark\.skip\b|"
+    r"@unittest\.skip\b|"
+    r"#\[ignore\b)"
+)
+
+BACKEND_EXTENSIONS_BLOCKED_FOR_UI = {
+    ".cs", ".csproj", ".sln", ".fs", ".go", ".rs", ".java", ".kt", ".tf", ".tfvars", ".sql"
+}
+
+
+def find_repo_root(start_dir: str) -> pathlib.Path:
+    cur = pathlib.Path(start_dir).resolve()
+    for candidate in [cur, *cur.parents]:
+        if (candidate / ".git").exists() or (candidate / ".ai").exists():
+            return candidate
+    return cur
+
+
+def glob_matches(rel_path: str, patterns: list[str]) -> bool:
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    for pat in patterns:
+        p = pat.replace("\\", "/").lstrip("./")
+        if fnmatch.fnmatch(norm, p):
+            return True
+        if p.endswith("/**") and (norm == p[:-3] or norm.startswith(p[:-2])):
+            return True
+        if "/**" in p:
+            prefix = p.split("/**", 1)[0]
+            suffix = p.split("/**", 1)[1]
+            if norm.startswith(prefix + "/") and (not suffix or fnmatch.fnmatch(norm, "*" + suffix)):
+                return True
+    return False
+
+
+def is_secret_file(rel_path: str) -> bool:
+    name = pathlib.PurePosixPath(rel_path.replace("\\", "/")).name
+    if name in ALLOWED_ENV_EXAMPLES:
+        return False
+    return any(re.match(rx, name, re.IGNORECASE) for rx in SECRET_BASENAME_PATTERNS)
+
+
+def is_test_path(rel_path: str, tech_map: dict[str, Any]) -> bool:
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    custom = tech_map.get("layers", {}).get("test_paths", [])
+    default_test_globs = [
+        "tests/**", "test/**", "__tests__/**", "e2e/**",
+        "*.test.*", "*/*.test.*", "*.spec.*", "*/*.spec.*",
+        "*Tests/**", "tests_*", "test_*", "*_test.py", "*_test.go",
+    ]
+    if glob_matches(norm, custom + default_test_globs):
+        return True
+    parts = norm.split("/")
+    return any(
+        p in ("tests", "test", "__tests__", "e2e") or p.endswith("Tests") or p.endswith(".Tests")
+        for p in parts[:-1]
+    ) or bool(re.search(r"(\.test\.|\.spec\.|_test\.|^test_)", parts[-1]))
+
+
+def load_json_safe(path: pathlib.Path) -> dict[str, Any]:
+    try:
+        if path.is_file():
+            return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return {}
+
+
+def resolve_active_scope(repo_root: pathlib.Path) -> Tuple[Optional[str], dict[str, Any]]:
+    task_slug = os.environ.get("SQUAD_TASK_SLUG", "").strip()
+    if not task_slug:
+        active_marker = repo_root / ".ai" / "specs" / "ACTIVE_TASK"
+        if active_marker.is_file():
+            task_slug = active_marker.read_text(encoding="utf-8").strip()
+    if not task_slug:
+        return None, {}
+    scope_file = repo_root / ".ai" / "specs" / task_slug / "01-scope.json"
+    return task_slug, load_json_safe(scope_file)
+
+
+def extract_target_path(args: dict[str, Any]) -> Optional[str]:
+    for key in ("file_path", "Path", "path", "TargetFile", "notebook_path"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def extract_written_text(args: dict[str, Any]) -> str:
+    chunks: list[str] = []
+    for key in ("content", "Content", "new_string", "Replacement"):
+        val = args.get(key)
+        if isinstance(val, str):
+            chunks.append(val)
+    for list_key in ("edits", "Edits"):
+        edits = args.get(list_key)
+        if isinstance(edits, list):
+            for item in edits:
+                if isinstance(item, dict):
+                    for k in ("new_string", "Replacement", "content"):
+                        if isinstance(item.get(k), str):
+                            chunks.append(item[k])
+    return "\n".join(chunks)
+
+
+def extract_command(args: dict[str, Any]) -> str:
+    for key in ("command", "CommandLine", "cmd"):
+        val = args.get(key)
+        if isinstance(val, str):
+            return val
+    return ""
+
+
+def evaluate_tool_call(
+    tool_name: str,
+    args: dict[str, Any],
+    cwd: str,
+    persona: str = "",
+) -> Tuple[bool, str]:
+    """Returns (allowed: bool, reason_if_blocked: str)."""
+    t_lower = tool_name.lower()
+    repo_root = find_repo_root(cwd or os.getcwd())
+    tech_map = load_json_safe(repo_root / ".ai" / "context" / "TECH_MAP.json")
+    active_persona = (persona or os.environ.get("SQUAD_ACTIVE_PERSONA", "")).strip().lower()
+    task_slug, scope = resolve_active_scope(repo_root)
+
+    target_raw = extract_target_path(args)
+    rel_path: Optional[str] = None
+    if target_raw:
+        abs_target = (pathlib.Path(cwd) / target_raw).resolve() if not os.path.isabs(target_raw) else pathlib.Path(target_raw).resolve()
+        try:
+            rel_path = abs_target.relative_to(repo_root).as_posix()
+        except ValueError:
+            rel_path = abs_target.as_posix()
+
+    # 1. Secret file protection (Read & Write)
+    if rel_path and (t_lower in WRITE_TOOLS or t_lower in READ_TOOLS):
+        if is_secret_file(rel_path):
+            return False, f"GUARDRAIL BLOCKED: Access to secret/credential file '{rel_path}' is forbidden."
+
+    # 2. Shell command guardrails
+    if t_lower in BASH_TOOLS:
+        cmd = extract_command(args)
+        for rx, msg in DEFAULT_FORBIDDEN_BASH:
+            if re.search(rx, cmd):
+                return False, f"GUARDRAIL BLOCKED: {msg}"
+        for custom_rx in tech_map.get("forbidden_bash_patterns", []):
+            if re.search(custom_rx, cmd):
+                return False, f"GUARDRAIL BLOCKED: Command violates project TECH_MAP forbidden pattern ({custom_rx})."
+        if active_persona in ("repo-cartographer", "adversarial-reviewer"):
+            mutating_rx = r"\b(rm|mv|cp|chmod|chown|npm\s+install|pnpm\s+add|yarn\s+add|pip\s+install|dotnet\s+add|git\s+(commit|checkout|merge|rebase|clean|stash))\b"
+            if re.search(mutating_rx, cmd):
+                return False, f"GUARDRAIL BLOCKED: Persona '{active_persona}' is read-only and cannot run mutating command: {cmd}"
+
+    # 3. File write/edit guardrails
+    if t_lower in WRITE_TOOLS and rel_path:
+        # Protected paths in TECH_MAP
+        protected = tech_map.get("layers", {}).get("protected_paths", [])
+        if protected and glob_matches(rel_path, protected):
+            return False, f"GUARDRAIL BLOCKED: '{rel_path}' is listed in TECH_MAP protected_paths."
+
+        # Role-based separation when a Squad persona is active
+        if active_persona == "architect-lead":
+            if not glob_matches(rel_path, [".ai/**", "docs/adr/**", "docs/specs/**"]):
+                return (
+                    False,
+                    f"GUARDRAIL BLOCKED: 'architect-lead' (Opus 5.5) may only write contracts/docs under .ai/** (attempted '{rel_path}'). "
+                    "Delegate production/test edits via mcp__squad-orchestrator__*.",
+                )
+
+        elif active_persona == "adversarial-reviewer":
+            if not glob_matches(rel_path, [".ai/specs/**"]):
+                return False, f"GUARDRAIL BLOCKED: 'adversarial-reviewer' is strictly read-only (attempted '{rel_path}')."
+
+        elif active_persona == "repo-cartographer":
+            extra_ctx = os.environ.get("SQUAD_CONTEXT_DIR", "").strip().strip("/")
+            allowed_carto = [".ai/context/**", ".ai/specs/**"]
+            if extra_ctx:
+                allowed_carto.append(f"{extra_ctx}/**")
+            if not glob_matches(rel_path, allowed_carto):
+                return False, f"GUARDRAIL BLOCKED: 'repo-cartographer' may only write inside {allowed_carto} (attempted '{rel_path}')."
+
+        elif active_persona == "qa-engineer":
+            if not (is_test_path(rel_path, tech_map) or glob_matches(rel_path, [".ai/specs/**"])):
+                return (
+                    False,
+                    f"GUARDRAIL BLOCKED: 'qa-engineer' is forbidden from editing production code ('{rel_path}'). "
+                    "Write tests under test directories only and record code bugs in 03-qa-report.json.",
+                )
+
+        elif active_persona == "ui-specialist":
+            ext = pathlib.PurePosixPath(rel_path).suffix.lower()
+            if ext in BACKEND_EXTENSIONS_BLOCKED_FOR_UI:
+                return (
+                    False,
+                    f"GUARDRAIL BLOCKED: 'ui-specialist' cannot modify backend/infra file '{rel_path}' ({ext}). "
+                    "Escalate backend changes to 'core-implementer'.",
+                )
+
+        # Scope contract enforcement (01-scope.json) for implementation personas
+        if active_persona in ("core-implementer", "ui-specialist") and scope:
+            forbidden_paths = scope.get("forbidden_paths", [])
+            allowed_paths = scope.get("allowed_paths", [])
+            if forbidden_paths and glob_matches(rel_path, forbidden_paths):
+                return False, f"GUARDRAIL BLOCKED: '{rel_path}' is explicitly forbidden in .ai/specs/{task_slug}/01-scope.json."
+            if allowed_paths and not (
+                glob_matches(rel_path, allowed_paths) or glob_matches(rel_path, [".ai/specs/**"])
+            ):
+                return (
+                    False,
+                    f"GUARDRAIL BLOCKED: '{rel_path}' is outside allowed_paths {allowed_paths} in .ai/specs/{task_slug}/01-scope.json.",
+                )
+
+        # Anti-test-skipping & project regex checks
+        written_text = extract_written_text(args)
+        if written_text:
+            if active_persona in ("core-implementer", "ui-specialist") and SKIP_TEST_REGEX.search(written_text):
+                return (
+                    False,
+                    "GUARDRAIL BLOCKED: Adding test skip/ignore annotations is forbidden by negative constraints. Fix the root cause instead.",
+                )
+            for rule in tech_map.get("forbidden_content_patterns", []):
+                personas_for_rule = [p.lower() for p in rule.get("applies_to_personas", [])]
+                if not personas_for_rule or not active_persona or active_persona in personas_for_rule:
+                    pat = rule.get("pattern")
+                    if pat and re.search(pat, written_text):
+                        return False, f"GUARDRAIL BLOCKED: {rule.get('reason', f'Content matches forbidden pattern: {pat}')}"
+
+    return True, ""
+
+
+def main() -> int:
+    raw = sys.stdin.read().strip()
+    if not raw:
+        return 0
+    try:
+        payload = json.loads(raw)
+    except Exception:
+        return 0
+
+    cwd = payload.get("cwd") or os.getcwd()
+
+    # Detect Antigravity PreToolUse vs Claude Code PreToolUse
+    if "toolCall" in payload and isinstance(payload["toolCall"], dict):
+        tc = payload["toolCall"]
+        tool_name = tc.get("name", "")
+        args = tc.get("args") or {}
+        allowed, reason = evaluate_tool_call(tool_name, args, cwd)
+        if allowed:
+            print(json.dumps({"decision": "allow"}))
+        else:
+            print(json.dumps({"decision": "deny", "reason": reason}))
+        return 0
+
+    # Claude Code PreToolUse
+    tool_name = payload.get("tool_name", "")
+    args = payload.get("tool_input") or {}
+    allowed, reason = evaluate_tool_call(tool_name, args, cwd)
+    if not allowed:
+        print(
+            json.dumps(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": reason,
+                    }
+                }
+            )
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

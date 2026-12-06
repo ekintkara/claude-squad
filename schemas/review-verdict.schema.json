@@ -1,0 +1,27 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "required": ["approved", "scope_compliance", "negative_rules_compliance", "findings", "memory_notes"],
+  "properties": {
+    "approved": { "type": "boolean" },
+    "scope_compliance": { "type": "boolean" },
+    "negative_rules_compliance": { "type": "boolean" },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["severity", "file", "issue", "required_fix"],
+        "properties": {
+          "severity": { "type": "string", "enum": ["critical", "major", "minor"] },
+          "file": { "type": "string" },
+          "issue": { "type": "string" },
+          "required_fix": { "type": "string" }
+        }
+      }
+    },
+    "memory_notes": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}

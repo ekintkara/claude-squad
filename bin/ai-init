@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""
+ai-init: Optional manual helper to initialize local-only .ai/context/ and .ai/specs/
+in any repository, hide .ai/ in .git/info/exclude, and optionally run Gemini 4
+(repo-cartographer) to map the codebase.
+"""
+
+import argparse
+import json
+import pathlib
+import sys
+
+ORCH_ROOT = pathlib.Path(__file__).resolve().parent.parent
+if not (ORCH_ROOT / "server" / "squad_mcp.py").is_file():
+    ORCH_ROOT = pathlib.Path.home() / ".ai-orchestrator"
+
+sys.path.insert(0, str(ORCH_ROOT / "server"))
+import squad_mcp  # type: ignore  # noqa: E402
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Initialize local .ai/ context & negative constraints for Squad Orchestrator.")
+    parser.add_argument("path", nargs="?", default=".", help="Target repository directory (default: current directory)")
+    parser.add_argument("--bootstrap", action="store_true", help="Run Gemini 4 (repo-cartographer) immediately to populate PROJECT_CONTEXT.md & NEGATIVE_CONSTRAINTS.md")
+    parser.add_argument("--model", default="gemini-4-carbon-high", help="Gemini 4 model for --bootstrap (default: gemini-4-carbon-high)")
+    parser.add_argument("--notes", default="", help="Optional focus notes for Repo Cartographer")
+    args = parser.parse_args()
+
+    repo_root = pathlib.Path(args.path).resolve()
+    ai_dir = squad_mcp.ensure_ai_dirs(repo_root)
+    print(f"[ai-init] Initialized {ai_dir} (hidden via .git/info/exclude)")
+
+    if args.bootstrap:
+        print(f"[ai-init] Running Gemini 4 repo-cartographer ({args.model}) on {repo_root} ...")
+        res = squad_mcp.tool_bootstrap_project_context(
+            {
+                "workspace_dir": str(repo_root),
+                "gemini_model": args.model,
+                "focus_notes": args.notes,
+            }
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("status") == "ok" else 1
+
+    print("[ai-init] Context ready:")
+    for fn in ("PROJECT_CONTEXT.md", "NEGATIVE_CONSTRAINTS.md", "TECH_MAP.json"):
+        print(f"  - {ai_dir / 'context' / fn}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

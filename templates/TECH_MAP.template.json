@@ -1,0 +1,28 @@
+{
+  "project_name": "{{PROJECT_NAME}}",
+  "layers": {
+    "backend_paths": ["src/**"],
+    "frontend_paths": ["src/**/Frontend/**", "frontend/**", "web/**", "apps/web/**", "client/**"],
+    "test_paths": ["tests/**", "test/**", "**/*.test.*", "**/*.spec.*", "**/*Tests/**"],
+    "protected_paths": [".git/**", ".env*", "**/appsettings.Production.json", "infra/prod/**"]
+  },
+  "commands": {
+    "build": "",
+    "test": "",
+    "lint": "",
+    "e2e": ""
+  },
+  "forbidden_content_patterns": [
+    {
+      "pattern": "(?:Skip\\s*=\\s*\"|it\\.skip\\s*\\(|describe\\.skip\\s*\\(|pytest\\.mark\\.skip)",
+      "applies_to_personas": ["core-implementer", "ui-specialist"],
+      "reason": "Implementers may not skip tests to force a green run."
+    }
+  ],
+  "forbidden_bash_patterns": [
+    "\\bgit\\s+push\\b",
+    "\\bgit\\s+reset\\s+--hard\\b",
+    "\\brm\\s+-rf\\s+(/|~|\\.|src|tests)",
+    "\\bterraform\\s+(apply|destroy)\\b"
+  ]
+}

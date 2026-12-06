@@ -1,0 +1,8 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "squad-personas",
+  "displayName": "Squad Gemini 4 Personas",
+  "version": "1.0.0",
+  "logo": "assets/logo.svg",
+  "description": "Isolated Gemini 4 personas (Repo Cartographer & UI Specialist) with scoped skills and PreToolUse negative-constraint guardrails for the multi-model orchestrator."
+}

@@ -1,0 +1,16 @@
+{
+  "squad-negative-guardrails": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "{{PYTHON_BIN}} {{ORCH_ROOT}}/hooks/guardrail.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

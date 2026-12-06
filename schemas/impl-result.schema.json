@@ -1,0 +1,34 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "required": ["status", "persona", "model", "changed_files", "summary", "verification_commands_run", "risks_or_blockers"],
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": ["completed", "blocked", "failed"]
+    },
+    "persona": { "type": "string" },
+    "model": { "type": "string" },
+    "changed_files": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "summary": { "type": "string" },
+    "verification_commands_run": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["command", "exit_code", "outcome"],
+        "properties": {
+          "command": { "type": "string" },
+          "exit_code": { "type": "integer" },
+          "outcome": { "type": "string" }
+        }
+      }
+    },
+    "risks_or_blockers": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}
