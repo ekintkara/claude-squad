@@ -20,8 +20,11 @@ Cross-platform Inverted-Pyramid launcher & Git auto-syncer for claude-squad (Win
    - `claude-squad --all-mcps`         : Disable strict MCP filtering
    - `claude-squad --no-auto-update`   : Skip startup git update check
 
-4. Squad Mission Control (live web dashboard, 127.0.0.1 only, 0 LLM tokens):
-   - `claude-squad --ui`               : Start the dashboard in the background, open the browser, then launch claude as usual
+4. Squad Mission Control (ONE shared live dashboard for all sessions, 127.0.0.1 only, 0 LLM tokens):
+   - `claude-squad`                    : Attaches to the running dashboard, or starts it (detached) + opens the browser if none runs.
+                                         Every session registers itself so the dashboard lists all open projects.
+   - `claude-squad --ui`               : Same, but always re-open the dashboard page
+   - `claude-squad --no-ui`            : Do not start / attach the dashboard
    - `claude-squad --ui-only`          : Run the dashboard server in the foreground (no claude session)
 """
 
@@ -257,6 +260,24 @@ def build_lean_mcp_config(include_azure: bool) -> pathlib.Path | None:
     return out_path
 
 
+def ui_port() -> int:
+    try:
+        return int(os.environ.get("SQUAD_UI_PORT", "8765"))
+    except ValueError:
+        return 8765
+
+
+def ui_running() -> bool:
+    """True when a Mission Control instance already answers on the port (shared by all sessions)."""
+    try:
+        import urllib.request
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{ui_port()}/api/sessions", timeout=0.6) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
 def ui_server_cmd(open_browser: bool) -> list[str]:
     cmd = [get_python_bin(), str(ORCH_ROOT / "server" / "ui_server.py")]
     if not open_browser:
@@ -264,9 +285,17 @@ def ui_server_cmd(open_browser: bool) -> list[str]:
     return cmd
 
 
-def start_ui_background() -> None:
-    """Start Mission Control detached from this process; the server itself opens the browser
-    (or just re-opens it when an instance is already running)."""
+def ensure_ui(force_open: bool) -> None:
+    """One shared dashboard for every claude-squad session: attach if it is already running,
+    otherwise start it detached and open the browser. `force_open` re-opens the page when attached."""
+    import webbrowser
+
+    url = f"http://127.0.0.1:{ui_port()}/"
+    if ui_running():
+        print(f"[claude-squad] Mission Control already running -> attached: {url}")
+        if force_open:
+            webbrowser.open(url)
+        return
     kwargs: dict = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
@@ -280,11 +309,27 @@ def start_ui_background() -> None:
     else:
         kwargs["start_new_session"] = True
     try:
-        subprocess.Popen(ui_server_cmd(open_browser=True), **kwargs)
-        port = os.environ.get("SQUAD_UI_PORT", "8765")
-        print(f"[claude-squad] Mission Control: http://127.0.0.1:{port}/")
+        subprocess.Popen(ui_server_cmd(open_browser=False), **kwargs)
     except Exception as exc:
         print(f"[claude-squad] Could not start Mission Control: {exc}")
+        return
+    for _ in range(20):  # wait up to ~3s for the server to come up
+        if ui_running():
+            break
+        time.sleep(0.15)
+    print(f"[claude-squad] Mission Control started: {url}")
+    webbrowser.open(url)
+
+
+def register_this_session(persona: str) -> None:
+    """Publish this terminal's session so the dashboard can list every open claude-squad."""
+    try:
+        sys.path.insert(0, str(ORCH_ROOT / "server"))
+        import telemetry  # type: ignore
+
+        telemetry.register_session(os.getcwd(), persona)
+    except Exception:
+        pass
 
 
 def main() -> int:
@@ -318,7 +363,7 @@ def main() -> int:
     force_opus = False
     use_opusplan = False
     skip_auto_update = False
-    start_ui = False
+    ui_mode = "auto"  # auto: attach-or-start; open: also re-open the page; off: --no-ui
     forwarded: list[str] = []
 
     for arg in raw_args:
@@ -333,15 +378,17 @@ def main() -> int:
         elif arg == "--no-auto-update":
             skip_auto_update = True
         elif arg == "--ui":
-            start_ui = True
+            ui_mode = "open"
+        elif arg == "--no-ui":
+            ui_mode = "off"
         else:
             forwarded.append(arg)
 
     if not skip_auto_update:
         auto_update_orchestrator(force=False)
 
-    if start_ui:
-        start_ui_background()
+    if ui_mode != "off" and os.environ.get("SQUAD_TELEMETRY_DISABLED") != "1":
+        ensure_ui(force_open=(ui_mode == "open"))
 
     if force_opus:
         persona = "architect-lead"
@@ -354,6 +401,7 @@ def main() -> int:
         model_args = ["--agent", "squad-dispatcher", "--model", "sonnet", "--effort", "medium"]
 
     os.environ["SQUAD_ACTIVE_PERSONA"] = persona
+    register_this_session(persona)
 
     cmd = [
         claude_bin,

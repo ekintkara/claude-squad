@@ -4,6 +4,7 @@ Squad Mission Control: zero-dependency, local-only (127.0.0.1) live dashboard se
 
   GET /                -> ui/index.html
   GET /api/history?n=  -> last N telemetry events (JSON)
+  GET /api/sessions    -> live claude-squad sessions (one per terminal / project)
   GET /events          -> Server-Sent Events stream tailing events.jsonl in real time
 
 Runs on Windows, macOS, Linux with the Python standard library only. Costs 0 LLM tokens.
@@ -50,6 +51,53 @@ def read_history(limit: int) -> list[dict]:
     return events[-limit:]
 
 
+def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return False
+            code = ctypes.c_ulong()
+            ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
+            k32.CloseHandle(h)
+            return bool(ok) and code.value == 259  # STILL_ACTIVE
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def read_sessions() -> list[dict]:
+    """Live claude-squad sessions; prunes files of dead PIDs."""
+    out: list[dict] = []
+    d = telemetry.SESSIONS_DIR
+    if not d.is_dir():
+        return out
+    for f in d.glob("*.json"):
+        try:
+            rec = json.loads(f.read_text(encoding="utf-8"))
+            if pid_alive(int(rec.get("pid", 0))):
+                out.append(rec)
+            else:
+                f.unlink(missing_ok=True)
+        except Exception:
+            pass
+    out.sort(key=lambda r: r.get("started", 0))
+    return out
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "SquadMissionControl/1.0"
 
@@ -80,6 +128,10 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 n = 400
             self._send(200, json.dumps(read_history(n)).encode("utf-8"), "application/json")
+            return
+
+        if parsed.path == "/api/sessions":
+            self._send(200, json.dumps(read_sessions()).encode("utf-8"), "application/json")
             return
 
         if parsed.path == "/events":

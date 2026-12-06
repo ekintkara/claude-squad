@@ -48,9 +48,13 @@ claude-squad --opusplan # Opsiyonel: Plan modunda Opus, yürütmede Sonnet
 Hangi ajan ne diyor, kim kime ne görev veriyor, hangi araç çağrısı guardrail'e takıldı: hepsini canlı izle.
 
 ```bash
-claude-squad --ui        # dashboard'u arka planda açar, tarayıcıyı başlatır, sonra claude'u normal başlatır
+claude-squad             # dashboard çalışmıyorsa arka planda başlatır + tarayıcıyı açar; çalışıyorsa ona bağlanır
+claude-squad --ui        # aynı, ama çalışsa bile sayfayı yeniden açar
+claude-squad --no-ui     # dashboard'a hiç dokunma
 claude-squad --ui-only   # yalnızca dashboard sunucusu (önde çalışır, Ctrl+C ile durur)
 ```
+
+* **Çok proje / çok terminal:** tüm `claude-squad` oturumları TEK bir dashboard'u paylaşır (ilk başlatan sunucuyu açar, diğerleri bağlanır). Her oturum `~/.claude/squad-telemetry/sessions/<pid>.json` dosyasıyla kendini kaydeder; üstteki **sessions** şeridi açık oturumları (proje, persona, süre, olay sayısı) listeler, tıklayınca akış o projeyle filtrelenir. Kapanan oturumlar PID kontrolüyle otomatik silinir.
 
 * Adres: `http://127.0.0.1:8765/` (yalnızca localhost; port için `SQUAD_UI_PORT`).
 * Canlı topoloji (kullanıcı, Claude ajanları, `squad-mcp`, Gemini/GLM işçileri), sohbet tarzı konuşma akışı (tıklayınca `prompt` / `plan` / `stdout_tail`), `tool_use` gizleme, repo/task filtresi, failover ve guardrail-blok uyarıları.

@@ -62,3 +62,24 @@ def emit_event(
             f.write(line)
     except Exception:
         pass
+
+
+SESSIONS_DIR = TELEMETRY_DIR / "sessions"
+
+
+def register_session(repo: str, persona: str) -> None:
+    """Record a running claude-squad session (one file per PID). Best-effort; never raises.
+    The launcher execv()s into claude on POSIX, so the PID stays valid for the session's lifetime;
+    liveness is checked by PID in ui_server (stale files are pruned there)."""
+    try:
+        SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+        rec = {
+            "pid": os.getpid(),
+            "repo": pathlib.Path(repo).name,
+            "repo_path": str(repo),
+            "persona": persona,
+            "started": round(time.time(), 3),
+        }
+        (SESSIONS_DIR / f"{os.getpid()}.json").write_text(json.dumps(rec), encoding="utf-8")
+    except Exception:
+        pass

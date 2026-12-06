@@ -40,6 +40,17 @@ label.chk{display:flex;gap:4px;align-items:center;color:var(--dim);font-size:12p
 .badge.gemini{color:var(--gemini);border-color:#334a7a}
 .badge.glm{color:var(--glm);border-color:#2b5a56}
 .badge.other{color:var(--dim)}
+.sessions{display:flex;gap:8px;flex-wrap:wrap;padding:6px 14px;background:var(--panel);border-bottom:1px solid var(--line);align-items:center}
+.sessions .lbl{color:var(--dim);font-size:11px;text-transform:uppercase;letter-spacing:.6px}
+.sessions .none{color:var(--dim);font-size:12px}
+.sess{display:flex;flex-direction:column;gap:1px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:3px 10px;cursor:pointer;min-width:130px;user-select:none}
+.sess:hover{border-color:var(--accent)}
+.sess.sel{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
+.sess b{font-size:12px}
+.sess small{color:var(--dim);font:10.5px var(--mono)}
+.sess .led{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--ok);margin-right:5px}
+.sess.busy .led{background:var(--work);animation:pulse 1.1s ease-in-out infinite}
+.sess.all b{color:var(--accent)}
 main{flex:1;display:flex;min-height:0}
 #topo{flex:1.25;min-width:0;position:relative;border-right:1px solid var(--line);background:radial-gradient(ellipse at center,#10162200 0,#0b0e14 80%)}
 #topo svg{width:100%;height:100%;display:block}
@@ -122,6 +133,7 @@ main{flex:1;display:flex;min-height:0}
   </div>
 </header>
 <div class="models"><span class="lbl">models</span><span id="models"></span></div>
+<div class="sessions"><span class="lbl">sessions</span><span id="sessions"><span class="none">no claude-squad sessions registered</span></span></div>
 <main>
   <section id="topo">
     <div id="alertbar"></div>
@@ -267,6 +279,8 @@ main{flex:1;display:flex;min-height:0}
 
   /* ---------- state ---------- */
   var seenIds = {};
+  var lastSeen = [];       // recent events for per-session stats (survives 'clear view')
+  var sessions = [];
   var all = [];           // all events (ordered by arrival)
   var counts = {ev: 0, fo: 0, bl: 0};
   var activeWorkers = {}; // persona -> count
@@ -295,7 +309,14 @@ main{flex:1;display:flex;min-height:0}
   var fRepo = document.getElementById("f-repo"), fTask = document.getElementById("f-task");
   var fQ = document.getElementById("f-q"), fTools = document.getElementById("f-tools");
 
+  var selSession = "";   // repo_path of the selected session ("" = all)
+  function norm(p) { return (p || "").replace(/\\/g, "/").replace(/\/+$/, ""); }
+  function inSession(ev, sp) {
+    var r = norm(ev.repo_path); sp = norm(sp);
+    return r === sp || r.indexOf(sp + "/") === 0;
+  }
   function passes(ev) {
+    if (selSession && !inSession(ev, selSession)) return false;
     if (fRepo.value && ev.repo !== fRepo.value) return false;
     if (fTask.value && ev.task !== fTask.value) return false;
     if (!fTools.checked && ev.type === "tool_use") return false;
@@ -419,6 +440,8 @@ main{flex:1;display:flex;min-height:0}
     if (!ev || !ev.id || seenIds[ev.id]) return;
     seenIds[ev.id] = 1;
     all.push(ev);
+    lastSeen.push(ev);
+    if (lastSeen.length > 3000) lastSeen.shift();
     counts.ev++;
     addOpt(fRepo, ev.repo, repos);
     addOpt(fTask, ev.task, tasks);
@@ -443,7 +466,7 @@ main{flex:1;display:flex;min-height:0}
       if (activeWorkers[ev.from] > 0) activeWorkers[ev.from]--;
       if (live) setWorking(ev.from, -1);
     }
-    if (live) animate(ev);
+    if (live && passes(ev)) animate(ev);
     updateStats();
     applyShownCount();
   }
@@ -525,6 +548,55 @@ main{flex:1;display:flex;min-height:0}
     counts = {ev: 0, fo: 0, bl: 0}; models = {}; renderModels(); updateStats();
     document.getElementById("shown").textContent = "0 shown";
   });
+
+  /* ---------- sessions panel ---------- */
+  function fmtAge(sec) {
+    sec = Math.max(0, Math.floor(sec));
+    if (sec < 60) return sec + "s";
+    if (sec < 3600) return Math.floor(sec / 60) + "m";
+    return Math.floor(sec / 3600) + "h" + Math.floor((sec % 3600) / 60) + "m";
+  }
+  function renderSessions() {
+    var box = document.getElementById("sessions");
+    box.textContent = "";
+    var now = Date.now() / 1000;
+    var allc = txt("div", "sess all" + (selSession ? "" : " sel"), "");
+    allc.appendChild(txt("b", "", "All sessions (" + sessions.length + ")"));
+    allc.appendChild(txt("small", "", counts.ev + " events"));
+    allc.addEventListener("click", function () { selSession = ""; renderSessions(); applyFilters(); });
+    box.appendChild(allc);
+    sessions.forEach(function (se) {
+      var n = 0, last = 0, busy = false;
+      lastSeen.forEach(function (ev) {
+        if (!inSession(ev, se.repo_path)) return;
+        n++; if (ev.ts > last) last = ev.ts;
+      });
+      busy = last && (now - last) < 20;
+      var c = txt("div", "sess" + (selSession === se.repo_path ? " sel" : "") + (busy ? " busy" : ""), "");
+      c.title = se.repo_path + "  (pid " + se.pid + ")";
+      var b = txt("b", "", ""); var led = document.createElement("span"); led.className = "led"; b.appendChild(led);
+      b.appendChild(document.createTextNode(se.repo || se.repo_path));
+      c.appendChild(b);
+      c.appendChild(txt("small", "", se.persona + " · up " + fmtAge(now - se.started)));
+      c.appendChild(txt("small", "", n + " events" + (last ? " · last " + fmtAge(now - last) + " ago" : "")));
+      c.addEventListener("click", function () {
+        selSession = (selSession === se.repo_path) ? "" : se.repo_path;
+        renderSessions(); applyFilters();
+      });
+      box.appendChild(c);
+    });
+    if (!sessions.length) box.appendChild(txt("span", "none", "no claude-squad sessions registered"));
+  }
+  function pollSessions() {
+    fetch("/api/sessions", {cache: "no-store"}).then(function (r) { return r.json(); }).then(function (arr) {
+      sessions = arr;
+      if (selSession && !arr.some(function (x) { return x.repo_path === selSession; })) selSession = "";
+      renderSessions();
+    }).catch(function () {});
+  }
+  setInterval(pollSessions, 3000);
+  setInterval(renderSessions, 5000);
+  pollSessions();
 
   updateStats();
   connect();
