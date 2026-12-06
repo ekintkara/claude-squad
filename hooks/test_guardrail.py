@@ -11,6 +11,9 @@ from pathlib import Path
 
 GUARDRAIL = str(Path(__file__).resolve().with_name("guardrail.py"))
 os.environ["SQUAD_TELEMETRY_DISABLED"] = "1"  # tests must never pollute the live dashboard
+# empty session registry: persona rules are simulated through SQUAD_ACTIVE_PERSONA here; with the REAL registry present,
+# running these tests from inside some other Claude process would (correctly) be classified as a nested session
+os.environ["SQUAD_TELEMETRY_DIR"] = tempfile.mkdtemp(prefix="squad-guardrail-test-")
 
 
 def run_hook(payload: dict, env_extra: dict | None = None) -> dict:
