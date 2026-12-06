@@ -22,6 +22,7 @@ from typing import Any
 import telemetry  # noqa: E402
 
 COOLDOWN = {"auth": 1800, "quota": 3600, "rate_limit": 300}
+COOLDOWN_CAP = {"auth": 7200, "quota": 18000, "rate_limit": 1800}  # backoff ceiling when a provider keeps failing
 _RESET_RE = re.compile(r"resets?\s+in\s+(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+)s)?", re.I)
 
 
@@ -99,6 +100,7 @@ def classify(kind: str, returncode: int, stdout: str, stderr: str) -> tuple[str,
         if m and any(m.groups()):
             h, mi, s = (int(x or 0) for x in m.groups())
             secs = max(60, h * 3600 + mi * 60 + s + 30)
+            return "quota", secs, "reset:" + _first_line(blob, ("quota", "resource_exhausted", "balance"))
         return "quota", secs, _first_line(blob, ("quota", "resource_exhausted", "balance"))
     compact = low.replace(" ", "")
     if '"status":401' in compact or "provider.auth" in low or "unauthorized" in low or "authentication fail" in low or "invalid api key" in low or "身份验证" in blob:
@@ -118,15 +120,33 @@ def _first_line(blob: str, needles: tuple[str, ...]) -> str:
     return ""
 
 
-def mark_down(provider: str, reason: str, seconds: int, detail: str = "") -> None:
+def mark_down(provider: str, reason: str, seconds: int, detail: str = "", exact: bool | None = None) -> None:
+    """Put a provider on cooldown. When it keeps failing right after a cooldown ended, the next cooldown doubles
+    (up to COOLDOWN_CAP) so a still-dead provider costs one cheap failing call per interval instead of one per task.
+    `exact` = the provider told us when it resets ("Resets in 1h46m"): use that, no backoff."""
+    if exact is None:
+        exact = detail.startswith("reset:")
+    detail = detail[6:] if detail.startswith("reset:") else detail
     with _LOCK:
         st = _load()
+        old = st.get(provider) or {}
+        fails = int(old.get("fails", 0)) + 1
+        if not exact and fails > 1:
+            seconds = min(seconds * (2 ** (fails - 1)), COOLDOWN_CAP.get(reason, seconds))
         until = round(time.time() + seconds, 1)
-        old = st.get(provider)
-        if old and float(old.get("until", 0)) > until:  # never shorten an existing (e.g. quota) cooldown
+        if float(old.get("until", 0)) > until:  # never shorten an existing (e.g. quota) cooldown
             return
-        st[provider] = {"until": until, "reason": reason, "detail": detail, "since": round(time.time(), 1)}
+        st[provider] = {"until": until, "reason": reason, "detail": detail, "since": round(time.time(), 1), "fails": fails}
         _save(st)
+
+
+def mark_ok(provider: str) -> None:
+    """A real worker run succeeded on this provider: forget past failures (recovery is automatic and complete)."""
+    with _LOCK:
+        st = _load()
+        if provider in st:
+            st.pop(provider)
+            _save(st)
 
 
 def is_down(provider: str) -> dict[str, Any] | None:

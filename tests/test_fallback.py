@@ -125,6 +125,37 @@ class FallbackTests(unittest.TestCase):
         self.assertIn("chain:", out)
 
 
+@unittest.skipIf(os.name == "nt", "uses POSIX shell fake CLIs")
+class RecoveryTests(FallbackTests):
+    def test_provider_is_used_again_after_cooldown_and_failures_are_forgotten(self):
+        make_bin(self.bins, "agy", AGY_OK)
+        make_bin(self.bins, "claude", CLAUDE_OK)
+        code = ("c=[m.AGY_BIN,'--agent','ui-specialist','--model','gemini-4-carbon-high','-p','x'];"
+                "r=m.run_worker_subprocess(c,R,'ui-specialist','t');print(r.get('failover_used'),r.get('actual_model'))")
+        self.run_py("providers.mark_down('gemini','rate_limit',1)")          # cooldown ends in 1 s
+        self.assertEqual(self.run_py(code).split()[0], "True")                 # still cooling down -> Claude
+        self.assertEqual(self.marks("agy.mark"), 0)
+        __import__("time").sleep(1.3)
+        out = self.run_py(code)
+        self.assertTrue(out.startswith("None") or out.startswith("False"), out)  # cooldown over -> Gemini again
+        self.assertEqual(self.marks("agy.mark"), 1)
+        st = json.loads((self.tel / "provider-state.json").read_text()) if (self.tel / "provider-state.json").is_file() else {}
+        self.assertNotIn("gemini", st)                                         # success cleared the failure history
+
+    def test_backoff_doubles_while_failing_but_exact_reset_is_respected(self):
+        out = self.run_py(
+            "providers.mark_down('glm','quota',3600);a=providers._load()['glm']['until']-__import__('time').time();"
+            "providers.clear('glm');providers.mark_down('glm','rate_limit',300);providers.mark_down('glm','rate_limit',300);"
+            "providers.mark_down('glm','rate_limit',300);b=providers._load()['glm'];"
+            "providers.clear();providers.mark_down('gemini','quota',7000,'reset:Resets in 1h57m');providers.mark_down('gemini','quota',7000,'reset:x');"
+            "print(round(a),b['fails'],round(b['until']-__import__('time').time()),round(providers._load()['gemini']['until']-__import__('time').time()))")
+        a, fails, third, exact = (int(x) for x in out.split())
+        self.assertEqual(a, 3600)
+        self.assertEqual(fails, 3)
+        self.assertEqual(third, 1200)   # 300 * 2**2, below the 1800 cap
+        self.assertEqual(exact, 7000)   # provider-supplied reset is never inflated by backoff
+
+
 class ClassifyTests(unittest.TestCase):
     """Provider verdicts come from provider-structured errors only, never from the model's own output."""
 

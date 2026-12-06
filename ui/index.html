@@ -401,7 +401,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       d_prompt: "prompt", d_plan: "plan", d_stdout_tail: "stdout tail", d_stderr_tail: "stderr tail", d_payload: "payload", d_meta: "meta", d_output: "output",
       al_blocked: "Guardrail blocked: ", al_failover: "Failover: ", lang_next: "TR", al_compact: "Context compacted: ", ty_compact: "compact",
       legend_ext: "external session (skill)", ext_sub: "skill session", ty_ext_start: "external start", ty_ext_end: "external end", d_text: "text",
-      prov_aria: "Worker providers", prov_ok: "ok", prov_down: "down", prov_quota: "quota", prov_auth: "auth", prov_rate_limit: "rate limit", prov_fallback: "fallback → Claude",
+      prov_aria: "Worker providers", prov_back: "available again, workers use it first", prov_ok: "ok", prov_down: "down", prov_quota: "quota", prov_auth: "auth", prov_rate_limit: "rate limit", prov_fallback: "fallback → Claude",
       tab_tokens: "Tokens", k_units: "units", units_hint: "Relative cost units (input 1 · cache write 1.25 · cache read 0.1 · output 5)",
       tok_total: "Total units", tok_cache: "Cache hit", tok_out: "Output tokens", tok_compacts: "Compactions", tok_in: "input", tok_cr: "cache read", tok_cw: "cache write",
       tok_provider: "By provider", tok_model: "By model", tok_agent: "By agent", tok_task: "By task", tok_context: "Context vs compaction line",
@@ -432,7 +432,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       d_prompt: "görev metni (prompt)", d_plan: "plan", d_stdout_tail: "çıktı sonu", d_stderr_tail: "hata çıktısı", d_payload: "yük", d_meta: "meta", d_output: "çıktı",
       al_blocked: "Guardrail engelledi: ", al_failover: "Yedeğe geçildi: ", lang_next: "EN", al_compact: "Bağlam sıkıştırıldı: ", ty_compact: "sıkıştırma",
       legend_ext: "harici oturum (skill)", ext_sub: "skill oturumu", ty_ext_start: "harici oturum başladı", ty_ext_end: "harici oturum bitti", d_text: "metin",
-      prov_aria: "İşçi sağlayıcıları", prov_ok: "tamam", prov_down: "devre dışı", prov_quota: "kota", prov_auth: "yetki", prov_rate_limit: "hız sınırı", prov_fallback: "yedek → Claude",
+      prov_aria: "İşçi sağlayıcıları", prov_back: "tekrar kullanılabilir, işçiler önce bunu kullanır", prov_ok: "tamam", prov_down: "devre dışı", prov_quota: "kota", prov_auth: "yetki", prov_rate_limit: "hız sınırı", prov_fallback: "yedek → Claude",
       tab_tokens: "Token", k_units: "birim", units_hint: "Göreli maliyet birimi (girdi 1 · cache yazma 1,25 · cache okuma 0,1 · çıktı 5)",
       tok_total: "Toplam birim", tok_cache: "Cache isabeti", tok_out: "Çıktı token'ı", tok_compacts: "Sıkıştırma", tok_in: "girdi", tok_cr: "cache okuma", tok_cw: "cache yazma",
       tok_provider: "Sağlayıcıya göre", tok_model: "Modele göre", tok_agent: "Ajana göre", tok_task: "Göreve göre", tok_context: "Bağlam / sıkıştırma çizgisi",
@@ -1241,6 +1241,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       c.title = down ? (v.detail || "") + " — " + t("prov_fallback") : t("prov_ok");
       box.appendChild(c);
       if (down && !provDown[k]) alertBanner("failover", PROV_NAME[k] + ": " + t("prov_" + v.reason) + " → " + t("prov_fallback"));
+      if (!down && provDown[k]) alertBanner("info", PROV_NAME[k] + ": " + t("prov_back"));
       provDown[k] = down;
     });
   }

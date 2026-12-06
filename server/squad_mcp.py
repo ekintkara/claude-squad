@@ -741,6 +741,8 @@ def run_worker_subprocess(
         if fb is not None:
             return fb
     elif kind in ("opencode", "agy"):
+        if prov and int(res.get("returncode") or 0) == 0:
+            providers.mark_ok(prov)  # recovered: later workers use this provider again, no leftover cooldown/backoff
         _emit_worker_usage(res, cmd, persona, cwd, task_slug, model)
     return res
 
@@ -937,6 +939,8 @@ def _run_opencode_with_gemini_failover_impl(
     t_err.join(timeout=2)
 
     oc_stdout, oc_stderr = "".join(stdout_chunks), "".join(stderr_chunks)
+    if proc.returncode == 0 and not rate_limited_abort.is_set():
+        providers.mark_ok("glm")
     reason, secs, detail = providers.classify("opencode", int(proc.returncode or 0), oc_stdout, oc_stderr)
     if rate_limited_abort.is_set() or reason:
         providers.mark_down("glm", reason or "rate_limit", secs or providers.COOLDOWN["rate_limit"], detail)
