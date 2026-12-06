@@ -22,14 +22,21 @@ https://github.com/ekintkara/claude-squad.git reposunu kullanıcı ana dizinimde
 
 ---
 
-## Günlük Kullanım
+## Günlük Kullanım ve 3 Kademeli Akıllı Triyaj (Ters Piramit Mimarisi)
 
-Herhangi bir projenin dizinine girip tek komutla otomatik orkestrasyonu başlat (`AGENTS.md` dosyana hiçbir şey eklemene gerek yoktur; mevcut dökümanlar otomatik algılanır ve `.ai/` çalışma klasörü `.git/info/exclude` ile git'ten gizlenir):
+Herhangi bir projenin dizinine girip tek komutla başlat (`AGENTS.md` dosyana hiçbir şey eklemene gerek yoktur):
 
 ```bash
 cd /path/to/project
-claude-squad
+claude-squad            # Varsayılan: Sonnet Ön Kapı + 3 Kademeli Triyaj (Opus kotasını korur!)
+claude-squad --opus     # Opsiyonel: Doğrudan tam Opus 5.5 Mimar oturumu
+claude-squad --opusplan # Opsiyonel: Plan modunda Opus, yürütmede Sonnet
 ```
+
+### İstek Geldiğinde Nasıl Karar Verir?
+1. **Seviye 0 — Basit İş (`Opus = %0`, Alt Ajan = Yok, ~5 sn):** Soru, typo, config ayarı veya tek dosyada `<= 45` satırlık net değişiklik $\rightarrow$ Ön kapıdaki `squad-dispatcher` (`Sonnet`) anında kendisi yapar (`> 45` satırlık değişiklikleri `guardrail.py` fiziksel olarak engeller ve paralel işçilere devrettirir).
+2. **Seviye 1 — Net Orta Ölçekli İş (`Opus = %0`, Paralel `GLM 5.4` + `Gemini 4`):** Mimarisi belli 1–4 dosyalık bugfix/servis/UI işi $\rightarrow$ `Opus` uyandırılmaz; `dispatch_parallel_wave` ile kod ve testler aynı anda `GLM 5.4` ve `Gemini 4`'te yazılır. **Yalnızca test patlarsa** otomatik olarak `Opus 5.5` (`@oracle-architect`) yardıma çağrılır (*FrugalGPT Escalation*).
+3. **Seviye 2 — Karmaşık Mimari / Çok Katmanlı Özellik (`@oracle-architect` + `@adversarial-reviewer` `Opus 5.5`):** Başta `@oracle-architect` (`Opus 5.5`) Hindsight hafızasını ve kodu analiz edip kontratı kilitler, işi paralel `GLM 5.4` + `Gemini 4` dalgasına yıkar, sonda `@adversarial-reviewer` (`Opus 5.5`) denetler.
 
 * **Normal `claude` içinden çağırmak istersen:** `/squad <yapılacak iş>`
 * **Mevcut yapısal context klasörünün içine projeye/domaine özel dökümanlar ürettirmek için:** `/context-enrich <klasör-yolu>` (örn. `/context-enrich docs/context`)
@@ -40,7 +47,8 @@ claude-squad
 
 | Persona | Motor & Model | Açık MCP'ler | Açık Skill'ler | Fiziksel `guardrail.py` Kilidi |
 | :--- | :--- | :--- | :--- | :--- |
-| **`architect-lead`** | Claude Code (`Opus 5.5`) | `squad-orchestrator`, `hindsight`, `sequentialthinking`, `augmentcode`, `azure` | `squad`, `squad-orchestration`, `context-enrich`, `hindsight-coding-agent` | `src/` ve `tests/` içine doğrudan kod yazamaz; işi kontratla alt personolara dağıtır |
+| **`squad-dispatcher`** *(Varsayılan Ön Kapı)* | Claude Code (`Sonnet 5.5`) | `squad-orchestrator`, `hindsight`, `augmentcode` | `squad`, `context-enrich`, `hindsight-coding-agent` | `<= 45` satır Seviye-0 işleri anında yapar; `> 45` satırda paralel delegasyona zorlanır |
+| **`oracle-architect`** *(Seviye-2 Baş Mimar)* | Claude Code Subagent (`Opus 5.5`) | `hindsight`, `augmentcode` | `hindsight-coding-agent` | `src/` ve `tests/` değiştiremez; yalnızca `.ai/**` mimari kontratlarını üretir |
 | **`repo-cartographer`** | `agy` (`gemini-4-hydrogen-high`) | İzole (`inheritMcp: false`) | `context-cartographer` | Yalnızca `.ai/context/**` veya hedef context klasörüne yazar; `src/` koduna dokunamaz |
 | **`core-implementer`** | OpenCode (`GLM 5.4` $\rightarrow$ *`gemini-4-neon-high` / `carbon-high`*) | `context7`, `sequentialthinking` | `surgical-implementation`, `caveman` | Yalnızca `01-scope.json` `allowed_paths` içine yazabilir; test `skip` eklemesi blokludur |
 | **`ui-specialist`** | `agy` (`gemini-4-carbon-medium` / `carbon-high`) | İzole (`inheritMcp: false`) | `ui-craft` | Yalnızca frontend dosyalarında çalışır; `.cs`, `.sql`, `.tf` gibi backend dosyaları blokludur |

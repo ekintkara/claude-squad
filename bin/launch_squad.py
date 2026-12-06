@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """
-Cross-platform launcher for claude-squad (Windows, macOS, Linux).
-1. Builds a lean, isolated runtime MCP config (~/.claude/squad-runtime-mcp.json, mode 0600)
-   containing ONLY Lead/Reviewer MCP servers (stripping Playwright, Postman, Context7, etc.
-   to save ~12k-18k schema tokens on every Opus 5.5 turn).
-2. Enables --strict-mcp-config and --system-prompt-snapshot on for maximum prompt-cache hits.
-3. Sets SQUAD_ACTIVE_PERSONA=architect-lead so guardrail.py enforces delegation.
+Cross-platform Inverted-Pyramid launcher for claude-squad (Windows, macOS, Linux).
+
+Default mode (Inverted Pyramid — protects Opus 5.5 quota!):
+  - Front-Door Agent: `squad-dispatcher` on `sonnet` (medium effort)
+    * Tier 0 (questions, typos, <=45-line surgical edits): handled directly in ~5s (0% Opus)
+    * Tier 1 (clear multi-file tasks): dispatched in parallel to GLM 5.4 + Gemini 4 (0% Opus)
+    * Tier 2 (complex architecture or escalated QA failures): invokes `@oracle-architect` & `@adversarial-reviewer` (`Opus 5.5` subagents!)
 
 Optional wrapper flags (consumed before forwarding remaining args to `claude`):
-  --with-azure      Include the `azure` MCP server in this Lead session
+  --opus            Launch directly in full `architect-lead` (`Opus 5.5`) session mode
+  --opusplan        Launch `squad-dispatcher` with Claude Code's hybrid `opusplan` model alias
+  --with-azure      Include the `azure` MCP server in this session
   --all-mcps        Disable strict MCP filtering and load all user MCP servers
 """
 
@@ -21,9 +24,6 @@ import shutil
 import subprocess
 import sys
 
-# Lean MCP allowlist for Opus 5.5 Lead & Adversarial Reviewer:
-# Note: sequentialthinking is omitted because Opus 5.5 has native extended thinking;
-# Playwright & context7 are omitted because subagents load them in their own isolated processes.
 LEAN_LEAD_MCPS = {
     "squad-orchestrator",
     "hindsight",
@@ -72,7 +72,6 @@ def build_lean_mcp_config(include_azure: bool) -> pathlib.Path | None:
         except Exception:
             return None
 
-    # Guarantee squad-orchestrator is always present even if ~/.claude.json wasn't populated
     if "squad-orchestrator" not in filtered:
         py_bin = (
             (shutil.which("python") if os.name == "nt" else shutil.which("python3"))
@@ -105,21 +104,37 @@ def main() -> int:
     raw_args = sys.argv[1:]
     include_azure = False
     use_all_mcps = False
+    force_opus = False
+    use_opusplan = False
     forwarded: list[str] = []
+
     for arg in raw_args:
         if arg == "--with-azure":
             include_azure = True
         elif arg == "--all-mcps":
             use_all_mcps = True
+        elif arg == "--opus":
+            force_opus = True
+        elif arg == "--opusplan":
+            use_opusplan = True
         else:
             forwarded.append(arg)
 
-    os.environ["SQUAD_ACTIVE_PERSONA"] = "architect-lead"
+    if force_opus:
+        persona = "architect-lead"
+        model_args = ["--agent", "architect-lead", "--model", "opus"]
+    elif use_opusplan:
+        persona = "squad-dispatcher"
+        model_args = ["--agent", "squad-dispatcher", "--model", "opusplan"]
+    else:
+        persona = "squad-dispatcher"
+        model_args = ["--agent", "squad-dispatcher", "--model", "sonnet", "--effort", "medium"]
+
+    os.environ["SQUAD_ACTIVE_PERSONA"] = persona
 
     cmd = [
         claude_bin,
-        "--agent", "architect-lead",
-        "--model", "opus",
+        *model_args,
         "--system-prompt-snapshot", "on",
     ]
 

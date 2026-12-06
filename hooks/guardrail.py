@@ -209,13 +209,24 @@ def evaluate_tool_call(
             return False, f"GUARDRAIL BLOCKED: '{rel_path}' is listed in TECH_MAP protected_paths."
 
         # Role-based separation when a Squad persona is active
-        if active_persona == "architect-lead":
+        if active_persona in ("architect-lead", "oracle-architect"):
             if not glob_matches(rel_path, [".ai/**", "docs/adr/**", "docs/specs/**"]):
                 return (
                     False,
-                    f"GUARDRAIL BLOCKED: 'architect-lead' (Opus 5.5) may only write contracts/docs under .ai/** (attempted '{rel_path}'). "
+                    f"GUARDRAIL BLOCKED: '{active_persona}' (Opus 5.5) may only write contracts/docs under .ai/** (attempted '{rel_path}'). "
                     "Delegate production/test edits via mcp__squad-orchestrator__*.",
                 )
+
+        elif active_persona == "squad-dispatcher":
+            if not glob_matches(rel_path, [".ai/**", "docs/**"]):
+                disp_text = extract_written_text(args)
+                line_count = len(disp_text.splitlines()) if disp_text else 0
+                if line_count > 45:
+                    return (
+                        False,
+                        f"GUARDRAIL BLOCKED: Edit on '{rel_path}' ({line_count} lines) exceeds Tier-0 fast-path limit (45 lines). "
+                        "Delegate Tier-1/Tier-2 work in parallel to GLM 5.4 & Gemini 4 via mcp__squad-orchestrator__dispatch_parallel_wave!",
+                    )
 
         elif active_persona == "adversarial-reviewer":
             if not glob_matches(rel_path, [".ai/specs/**"]):
@@ -263,7 +274,7 @@ def evaluate_tool_call(
         # Anti-test-skipping & project regex checks
         written_text = extract_written_text(args)
         if written_text:
-            if active_persona in ("core-implementer", "ui-specialist") and SKIP_TEST_REGEX.search(written_text):
+            if active_persona in ("core-implementer", "ui-specialist", "squad-dispatcher") and SKIP_TEST_REGEX.search(written_text):
                 return (
                     False,
                     "GUARDRAIL BLOCKED: Adding test skip/ignore annotations is forbidden by negative constraints. Fix the root cause instead.",

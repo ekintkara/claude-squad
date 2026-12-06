@@ -164,6 +164,27 @@ class GuardrailTests(unittest.TestCase):
         )
         self.assertEqual(push_block["decision"], "deny")
 
+    def test_squad_dispatcher_allows_small_tier0_edit_and_blocks_large_edit(self):
+        small_ok = run_hook(
+            {"tool_name": "Edit", "tool_input": {"file_path": "src/app.py", "new_string": "TIMEOUT = 30\n"}, "cwd": str(self.repo)},
+            {"SQUAD_ACTIVE_PERSONA": "squad-dispatcher"},
+        )
+        self.assertEqual(small_ok, {})
+
+        big_code = "\n".join(f"line_{i} = {i}" for i in range(60))
+        big_blocked = run_hook(
+            {"tool_name": "Write", "tool_input": {"file_path": "src/new_service.py", "content": big_code}, "cwd": str(self.repo)},
+            {"SQUAD_ACTIVE_PERSONA": "squad-dispatcher"},
+        )
+        self.assertEqual(big_blocked["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_oracle_architect_blocks_src_edits(self):
+        blocked = run_hook(
+            {"tool_name": "Edit", "tool_input": {"file_path": "src/app.py", "new_string": "x = 1"}, "cwd": str(self.repo)},
+            {"SQUAD_ACTIVE_PERSONA": "oracle-architect"},
+        )
+        self.assertEqual(blocked["hookSpecificOutput"]["permissionDecision"], "deny")
+
 
 if __name__ == "__main__":
     unittest.main()

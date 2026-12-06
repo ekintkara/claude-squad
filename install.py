@@ -432,7 +432,7 @@ def run_doctor() -> int:
 
     t_proc = subprocess.run([PYTHON_BIN, str(REPO_ROOT / "hooks" / "test_guardrail.py")], text=True, encoding="utf-8", errors="replace", capture_output=True)
     if t_proc.returncode == 0:
-        print("  [OK] Guardrail unit tests passed (6/6)")
+        print("  [OK] Guardrail unit tests passed (8/8)")
     else:
         print(f"  [FAIL] Guardrail unit tests failed:\n{t_proc.stderr}")
         issues += 1

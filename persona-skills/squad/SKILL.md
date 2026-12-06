@@ -1,33 +1,27 @@
 ---
 name: squad
-description: Zero-setup parallel multi-model orchestration (/squad). Automatically reuses existing repo context (AGENTS.md, CLAUDE.md, docs/, Hindsight), plans shared contracts with Opus 5.5, and dispatches independent slices in parallel waves across GLM 5.4 and Gemini 4.
+description: 3-Tier Triage + Parallel Multi-Model Orchestration (/squad). Handles Tier-0 small edits instantly (0% Opus), dispatches Tier-1 clear tasks in parallel to GLM 5.4 + Gemini 4 (0% Opus), and escalates Tier-2 complex architecture & failed QA to Opus 5.5 (@oracle-architect).
 ---
 
-# `/squad` — High-Speed Parallel Multi-Model Execution
+# `/squad` — 3-Tier Triage & Parallel Execution Protocol
 
-When invoked (or when acting as `architect-lead`), execute the user's request with **zero manual setup** and **maximum safe parallelism**:
+Classify every request into **Tier 0**, **Tier 1**, or **Tier 2** before acting so neither wall-clock time nor **Opus 5.5** quota is wasted:
 
-## Step 1: Zero-Setup Context Reuse (<5s)
-1. Call `mcp__squad-orchestrator__inspect_project_context(workspace_dir=...)`.
-   - If the repo ALREADY has `AGENTS.md`, `CLAUDE.md`, `README.md`, `docs/`, or `thoughts/`, **use them directly**! Do NOT ask the user to initialize anything and do NOT run `bootstrap_project_context` unless the repository has zero architectural docs.
-2. Query `mcp__hindsight__hindsight_search_pages` in parallel with reading the relevant target files so past project decisions are respected.
+## Tier 0 — Instant Direct Execution (0% Opus, 0 Subagents)
+- **When:** Question, typo, text/config change, or single-file clear edit **<= 45 lines**.
+- **How:** Answer or edit directly right now (`guardrail.py` allows `squad-dispatcher` edits <= 45 lines). Run a quick quiet check if code changed. Done in seconds.
 
-## Step 2: Contract-First Wave Decomposition (Opus 5.5)
-To avoid sequential waiting without sacrificing quality, **lock interfaces/contracts upfront** in `plan_markdown`:
-- Define exact function signatures, API routes/DTOs, file paths, and error contracts in `plan_markdown`.
-- Partition work into **disjoint `allowed_paths` slices** that can execute **100% simultaneously**:
-  - `backend-*` slices -> `persona: "core-implementer"` (auto-balanced across `GLM 5.4` & `Gemini 4`)
-  - `frontend-*` slices -> `persona: "ui-specialist"` (`Gemini 4`)
-  - `contract-tests` slice -> `persona: "qa-engineer"` (`tests/**` — writes unit/regression tests against the locked contract **in parallel** with implementation instead of waiting!)
+## Tier 1 — Parallel Squad Without Opus (0% Opus, Parallel GLM 5.4 + Gemini 4)
+- **When:** Clear bugfix, standard endpoint/service/UI addition, or test task across 1–4 files where existing repo patterns are clear.
+- **How:**
+  1. Call `mcp__squad-orchestrator__inspect_project_context` (<50ms) to reuse existing `AGENTS.md` / `CLAUDE.md` / `docs/`.
+  2. Write concise `plan_markdown` (exact method/DTO signatures) and call `mcp__squad-orchestrator__dispatch_parallel_wave` with disjoint `allowed_paths` slices (`complexity: "fast" | "standard" | "deep"`).
+  3. Run unified quiet verification (`delegate_qa`) + `collect_review_bundle`.
+  4. **Escalation Rule:** If `delegate_qa` returns `verdict: "fail"` or hidden cross-cutting complexity appears, **escalate immediately to `@oracle-architect` (`Opus 5.5`)**!
 
-## Step 3: Parallel Wave Execution (`dispatch_parallel_wave`) & Gemini 4 Tier Selection
-- Call `mcp__squad-orchestrator__dispatch_parallel_wave` with all independent slices in ONE call!
-- Set `complexity` (`"fast" | "standard" | "deep"`) on each slice so the right Gemini 4 model family (`Hydrogen`, `Neon`, `Carbon`) and effort (`medium`, `high`, `xhigh`) is selected without wasting Carbon quota or wall-clock time:
-  - **`"fast"`**: Boilerplate/DTOs, pure test suite runs, structural file scans (`Hydrogen Medium/High` or `Neon Medium`).
-  - **`"standard"` (default)**: Normal business logic, contract-locked slices, regression test authoring, standard UI components (`Hydrogen High` for Cartographer, `Neon High` for Implementer/QA/Context-Enrich, `Carbon Medium` for UI Specialist).
-  - **`"deep"`**: Complex algorithms/concurrency, intricate design-system/stateful UI, multi-failure root-cause triage (`Carbon High` for UI/Implementer, `Neon XHigh` for QA). Note: Retries after a QA failure automatically escalate `standard` -> `deep`!
-- Set `isolate_worktrees: true` if multiple slices run compiled language builds concurrently (e.g. `.NET`, Rust, Go) that would lock `obj/` or `target/`.
-
-## Step 4: Unified Verification & Opus Gate
-- After the parallel wave lands, run ONE unified verification pass (`delegate_qa` with the full test command, or `run_e2e: true` if UI changed) + `collect_review_bundle`.
-- Verify zero scope violations, zero skipped/weakened tests, and clean build before reporting completion.
+## Tier 2 — Full Opus 5.5 Architectural Pipeline (Complex / Ambiguous / Escalated)
+- **When:** Multi-layer feature, new subsystem, auth/security/data-integrity design, ambiguous requirements, or escalated Tier-1 failure.
+- **How:**
+  1. Delegate architecture & Hindsight consultation to **`@oracle-architect` (`Opus 5.5`)** to produce locked `01-plan.md` + disjoint slices.
+  2. Execute all slices simultaneously via `mcp__squad-orchestrator__dispatch_parallel_wave` across **GLM 5.4** and **Gemini 4**.
+  3. Run unified `delegate_qa` + `collect_review_bundle` and invoke **`@adversarial-reviewer` (`Opus 5.5`)** for final sign-off.
