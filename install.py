@@ -110,7 +110,7 @@ def install_all() -> None:
     print(f"==> Installing Squad Orchestrator ({'Windows' if IS_WINDOWS else 'POSIX'}) from: {REPO_ROOT}")
 
     # 1. Permissions on POSIX scripts
-    for rel in ("bin/claude-squad", "bin/launch_squad.py", "bin/ai-init", "hooks/guardrail.py", "hooks/test_guardrail.py", "server/squad_mcp.py", "server/ui_server.py"):
+    for rel in ("bin/claude-squad", "bin/launch_squad.py", "bin/ai-init", "hooks/guardrail.py", "hooks/test_guardrail.py", "server/squad_mcp.py", "server/ui_server.py", "hooks/telemetry_hook.py"):
         ensure_executable(REPO_ROOT / rel)
 
     # 2. Install CLI launchers into ~/.local/bin (Unix + Windows .cmd/.ps1)
@@ -203,8 +203,30 @@ def install_all() -> None:
                 "hooks": [{"type": "command", "command": guard_cmd, "timeout": 10}],
             }
         )
+    # 6b. Observe-only telemetry hooks for the live Mission Control dashboard (chat + tool completion)
+    tel_cmd = format_hook_command(PYTHON_BIN, REPO_ROOT / "hooks" / "telemetry_hook.py")
+    for event_name, matcher in (
+        ("UserPromptSubmit", None),
+        ("PreToolUse", "*"),
+        ("PostToolUse", "*"),
+        ("PostToolUseFailure", "*"),
+        ("Stop", None),
+        ("SubagentStop", None),
+    ):
+        groups = hooks.setdefault(event_name, [])
+        done = False
+        for entry in groups:
+            for h in entry.get("hooks", []):
+                if "telemetry_hook.py" in h.get("command", ""):
+                    h["command"] = tel_cmd
+                    done = True
+        if not done:
+            group: dict = {"hooks": [{"type": "command", "command": tel_cmd, "timeout": 10, "async": True}]}
+            if matcher:
+                group["matcher"] = matcher
+            groups.append(group)
     claude_settings.write_text(json.dumps(settings_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print("  [OK] Configured PreToolUse guardrail hook in ~/.claude/settings.json")
+    print("  [OK] Configured PreToolUse guardrail + telemetry hooks in ~/.claude/settings.json")
 
     # 7. Register squad-orchestrator MCP server in Claude Code
     claude_bin = find_cli(
