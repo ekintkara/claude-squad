@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""
+Zero-dependency, cross-platform telemetry emitter for Squad Live Mission Control Web UI.
+Writes newline-delimited JSON events to ~/.claude/squad-telemetry/events.jsonl (<0.5ms, zero LLM token cost).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import time
+import uuid
+from typing import Any
+
+TELEMETRY_DIR = pathlib.Path(
+    os.environ.get("SQUAD_TELEMETRY_DIR") or (pathlib.Path.home() / ".claude" / "squad-telemetry")
+)
+EVENTS_FILE = TELEMETRY_DIR / "events.jsonl"
+MAX_FILE_BYTES = 5 * 1024 * 1024  # Auto-rotate at 5 MB
+
+
+def emit_event(
+    event_type: str,
+    sender: str,
+    recipient: str = "",
+    repo: str = "",
+    task_slug: str = "",
+    model: str = "",
+    status: str = "info",
+    headline: str = "",
+    payload: dict[str, Any] | None = None,
+) -> None:
+    """Best-effort, non-blocking append to events.jsonl. Never raises."""
+    if os.environ.get("SQUAD_TELEMETRY_DISABLED") == "1":
+        return
+    try:
+        TELEMETRY_DIR.mkdir(parents=True, exist_ok=True)
+        if EVENTS_FILE.is_file() and EVENTS_FILE.stat().st_size > MAX_FILE_BYTES:
+            bak = TELEMETRY_DIR / "events.prev.jsonl"
+            bak.unlink(missing_ok=True)
+            EVENTS_FILE.replace(bak)
+
+        record = {
+            "id": uuid.uuid4().hex[:10],
+            "ts": round(time.time(), 3),
+            "iso": time.strftime("%H:%M:%S"),
+            "pid": os.getpid(),
+            "type": event_type,
+            "from": sender,
+            "to": recipient,
+            "repo": pathlib.Path(repo).name if repo else "",
+            "repo_path": str(repo) if repo else "",
+            "task": task_slug,
+            "model": model,
+            "status": status,
+            "headline": headline[:300],
+            "payload": payload or {},
+        }
+        line = json.dumps(record, ensure_ascii=False) + "\n"
+        with open(EVENTS_FILE, "a", encoding="utf-8") as f:
+            f.write(line)
+    except Exception:
+        pass

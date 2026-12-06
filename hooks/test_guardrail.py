@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 
 GUARDRAIL = str(Path(__file__).resolve().with_name("guardrail.py"))
+os.environ["SQUAD_TELEMETRY_DISABLED"] = "1"  # tests must never pollute the live dashboard
 
 
 def run_hook(payload: dict, env_extra: dict | None = None) -> dict:

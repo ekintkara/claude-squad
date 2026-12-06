@@ -19,6 +19,10 @@ Cross-platform Inverted-Pyramid launcher & Git auto-syncer for claude-squad (Win
    - `claude-squad --with-azure`       : Include `azure` MCP server in session
    - `claude-squad --all-mcps`         : Disable strict MCP filtering
    - `claude-squad --no-auto-update`   : Skip startup git update check
+
+4. Squad Mission Control (live web dashboard, 127.0.0.1 only, 0 LLM tokens):
+   - `claude-squad --ui`               : Start the dashboard in the background, open the browser, then launch claude as usual
+   - `claude-squad --ui-only`          : Run the dashboard server in the foreground (no claude session)
 """
 
 from __future__ import annotations
@@ -253,6 +257,36 @@ def build_lean_mcp_config(include_azure: bool) -> pathlib.Path | None:
     return out_path
 
 
+def ui_server_cmd(open_browser: bool) -> list[str]:
+    cmd = [get_python_bin(), str(ORCH_ROOT / "server" / "ui_server.py")]
+    if not open_browser:
+        cmd.append("--no-open")
+    return cmd
+
+
+def start_ui_background() -> None:
+    """Start Mission Control detached from this process; the server itself opens the browser
+    (or just re-opens it when an instance is already running)."""
+    kwargs: dict = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        )
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        subprocess.Popen(ui_server_cmd(open_browser=True), **kwargs)
+        port = os.environ.get("SQUAD_UI_PORT", "8765")
+        print(f"[claude-squad] Mission Control: http://127.0.0.1:{port}/")
+    except Exception as exc:
+        print(f"[claude-squad] Could not start Mission Control: {exc}")
+
+
 def main() -> int:
     raw_args = sys.argv[1:]
 
@@ -262,6 +296,12 @@ def main() -> int:
 
     if "--doctor" in raw_args:
         return subprocess.call([get_python_bin(), str(ORCH_ROOT / "install.py"), "--doctor"])
+
+    if "--ui-only" in raw_args:
+        try:
+            return subprocess.call(ui_server_cmd(open_browser=True))
+        except KeyboardInterrupt:
+            return 0
 
     if "--push" in raw_args:
         idx = raw_args.index("--push")
@@ -278,6 +318,7 @@ def main() -> int:
     force_opus = False
     use_opusplan = False
     skip_auto_update = False
+    start_ui = False
     forwarded: list[str] = []
 
     for arg in raw_args:
@@ -291,11 +332,16 @@ def main() -> int:
             use_opusplan = True
         elif arg == "--no-auto-update":
             skip_auto_update = True
+        elif arg == "--ui":
+            start_ui = True
         else:
             forwarded.append(arg)
 
     if not skip_auto_update:
         auto_update_orchestrator(force=False)
+
+    if start_ui:
+        start_ui_background()
 
     if force_opus:
         persona = "architect-lead"

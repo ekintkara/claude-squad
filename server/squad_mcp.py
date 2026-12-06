@@ -42,6 +42,47 @@ def _resolve_bin(name: str, extra_candidates: list[str]) -> str:
 ORCH_ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ORCH_ROOT / "hooks"))
 import guardrail  # type: ignore  # noqa: E402
+import telemetry  # type: ignore  # noqa: E402  (server/ is already on sys.path as this file's dir)
+
+
+def _lead_name() -> str:
+    return os.environ.get("SQUAD_ACTIVE_PERSONA", "").strip() or "squad-dispatcher"
+
+
+def _assignment_snippet(cmd: list[str]) -> tuple[str, str]:
+    """Returns (short headline, full prompt) of what the lead told the worker."""
+    for item in reversed(cmd):
+        if "<assignment>" in item:
+            body = item.split("<assignment>", 1)[1].split("</assignment>", 1)[0].strip()
+            return body[:280].replace("\n", " "), item[:6000]
+    last = cmd[-1] if cmd else ""
+    return last[:280].replace("\n", " "), last[:6000]
+
+
+def _emit_result(persona: str, repo: pathlib.Path, slug: str, model: str, parsed: dict[str, Any], failover: bool = False) -> None:
+    status_val = str(parsed.get("status") or parsed.get("verdict") or "done")
+    summary = parsed.get("summary")
+    if not summary and parsed.get("verdict"):
+        summary = (
+            f"verdict={parsed.get('verdict')} tests {parsed.get('tests_passed')}/{parsed.get('tests_total')} "
+            f"failed={parsed.get('tests_failed')}"
+        )
+    telemetry.emit_event(
+        "result",
+        sender=persona,
+        recipient=_lead_name(),
+        repo=str(repo),
+        task_slug=slug,
+        model=model,
+        status="ok" if status_val in ("completed", "pass", "done") else ("blocked" if status_val in ("blocked",) else "fail"),
+        headline=str(summary or status_val)[:300],
+        payload={
+            "changed_files": parsed.get("changed_files"),
+            "failures": parsed.get("failures"),
+            "risks": parsed.get("risks_or_blockers"),
+            "failover": failover,
+        },
+    )
 
 OPENCODE_BIN = _resolve_bin(
     "opencode",
@@ -463,6 +504,30 @@ def run_worker_subprocess(
     timeout_sec: int = 900,
     extra_env: dict[str, str] | None = None,
 ) -> TupleResult:
+    head, full = _assignment_snippet(cmd)
+    model = cmd[cmd.index("--model") + 1] if "--model" in cmd and cmd.index("--model") + 1 < len(cmd) else ""
+    telemetry.emit_event(
+        "worker_start", sender="squad-mcp", recipient=persona, repo=str(cwd), task_slug=task_slug,
+        model=model, status="working", headline=head, payload={"prompt": full},
+    )
+    res = _run_worker_subprocess_impl(cmd, cwd, persona, task_slug, timeout_sec, extra_env)
+    telemetry.emit_event(
+        "worker_end", sender=persona, recipient="squad-mcp", repo=str(cwd), task_slug=task_slug, model=model,
+        status="ok" if res.get("returncode") == 0 else "fail",
+        headline=f"exit={res.get('returncode')} in {res.get('duration_sec')}s",
+        payload={"stdout_tail": (res.get("stdout") or "")[-1500:], "stderr_tail": (res.get("stderr") or "")[-600:]},
+    )
+    return res
+
+
+def _run_worker_subprocess_impl(
+    cmd: list[str],
+    cwd: pathlib.Path,
+    persona: str,
+    task_slug: str = "",
+    timeout_sec: int = 900,
+    extra_env: dict[str, str] | None = None,
+) -> TupleResult:
     env = os.environ.copy()
     env["PWD"] = str(cwd)
     env["SQUAD_ACTIVE_PERSONA"] = persona
@@ -515,6 +580,39 @@ def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
 
 
 def run_opencode_with_gemini_failover(
+    opencode_cmd: list[str],
+    gemini_fallback_cmd: list[str],
+    cwd: pathlib.Path,
+    persona: str,
+    task_slug: str,
+    opencode_extra_env: dict[str, str],
+    fallback_model: str = "gemini-4-carbon-high",
+    timeout_sec: int = 900,
+) -> TupleResult:
+    head, full = _assignment_snippet(opencode_cmd)
+    model = opencode_cmd[opencode_cmd.index("--model") + 1] if "--model" in opencode_cmd else "glm"
+    telemetry.emit_event(
+        "worker_start", sender="squad-mcp", recipient=persona, repo=str(cwd), task_slug=task_slug,
+        model=model, status="working", headline=head, payload={"prompt": full},
+    )
+    res = _run_opencode_with_gemini_failover_impl(
+        opencode_cmd, gemini_fallback_cmd, cwd, persona, task_slug, opencode_extra_env, fallback_model, timeout_sec
+    )
+    if res.get("failover_used"):
+        telemetry.emit_event(
+            "failover", sender=persona, recipient=persona, repo=str(cwd), task_slug=task_slug,
+            model=fallback_model, status="warn", headline=str(res.get("failover_reason", "GLM rate-limit -> Gemini 4")),
+        )
+    telemetry.emit_event(
+        "worker_end", sender=persona, recipient="squad-mcp", repo=str(cwd), task_slug=task_slug,
+        model=res.get("actual_model", model), status="ok" if res.get("returncode") == 0 else "fail",
+        headline=f"exit={res.get('returncode')} in {res.get('duration_sec')}s",
+        payload={"stdout_tail": (res.get("stdout") or "")[-1500:], "stderr_tail": (res.get("stderr") or "")[-600:]},
+    )
+    return res
+
+
+def _run_opencode_with_gemini_failover_impl(
     opencode_cmd: list[str],
     gemini_fallback_cmd: list[str],
     cwd: pathlib.Path,
@@ -807,6 +905,7 @@ def _run_single_slice(
             "scope_violations_reverted": violations,
             "output": parsed,
         }
+        _emit_result(persona, base_repo, slug, effective_model, parsed if isinstance(parsed, dict) else {}, failover_used)
         (base_repo / ".ai" / "specs" / slug / f"02-slice-{slice_id}.json").write_text(
             json.dumps(out_record, indent=2), encoding="utf-8"
         )
@@ -1048,6 +1147,11 @@ def tool_init_task_contract(args: dict[str, Any]) -> dict[str, Any]:
         state_file.write_text(json.dumps(state_payload, indent=2), encoding="utf-8")
 
     (ai_dir / "specs" / "ACTIVE_TASK").write_text(slug, encoding="utf-8")
+    telemetry.emit_event(
+        "contract", sender=_lead_name(), recipient="squad-mcp", repo=str(repo_root), task_slug=slug,
+        status="ok", headline=f"Contract locked: {slug}",
+        payload={"plan": args["plan_markdown"][:3500], "allowed_paths": args["allowed_paths"], "forbidden_paths": args.get("forbidden_paths") or []},
+    )
 
     return {
         "status": "initialized",
@@ -1165,6 +1269,7 @@ def tool_delegate_implementer(args: dict[str, Any]) -> dict[str, Any]:
         parsed["status"] = "blocked"
 
     (task_dir / "02-impl-summary.json").write_text(json.dumps(parsed, indent=2), encoding="utf-8")
+    _emit_result("core-implementer", repo_root, slug, effective_model, parsed, bool(res.get("failover_used")))
     state["history"].append(
         {
             "step": "core-implementer",
@@ -1235,6 +1340,7 @@ def tool_delegate_ui_specialist(args: dict[str, Any]) -> dict[str, Any]:
         parsed["status"] = "blocked"
 
     (task_dir / "02-ui-summary.json").write_text(json.dumps(parsed, indent=2), encoding="utf-8")
+    _emit_result("ui-specialist", repo_root, slug, gemini_model, parsed)
     state["history"].append(
         {"step": "ui-specialist", "model": gemini_model, "duration_sec": res["duration_sec"], "rc": res["returncode"]}
     )
@@ -1334,6 +1440,7 @@ def tool_delegate_qa(args: dict[str, Any]) -> dict[str, Any]:
         parsed["verdict"] = "blocked"
 
     (task_dir / "03-qa-report.json").write_text(json.dumps(parsed, indent=2), encoding="utf-8")
+    _emit_result("qa-engineer", repo_root, slug, effective_qa_model, parsed, bool(res.get("failover_used")))
 
     if parsed.get("verdict") == "fail":
         state["fix_attempts"] = state.get("fix_attempts", 0) + 1
@@ -1622,6 +1729,12 @@ def handle_rpc(msg: dict[str, Any]) -> dict[str, Any] | None:
                 "error": {"code": -32601, "message": f"Unknown tool: {name}"},
             }
         try:
+            telemetry.emit_event(
+                "dispatch", sender=_lead_name(), recipient="squad-mcp",
+                repo=str(arguments.get("workspace_dir", "")), task_slug=str(arguments.get("task_slug", "")),
+                status="working", headline=f"{name}",
+                payload={k: v for k, v in arguments.items() if k not in ("plan_markdown",)},
+            )
             data = handler(arguments)
             return {
                 "jsonrpc": "2.0",

@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""
+Squad Mission Control: zero-dependency, local-only (127.0.0.1) live dashboard server.
+
+  GET /                -> ui/index.html
+  GET /api/history?n=  -> last N telemetry events (JSON)
+  GET /events          -> Server-Sent Events stream tailing events.jsonl in real time
+
+Runs on Windows, macOS, Linux with the Python standard library only. Costs 0 LLM tokens.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import socket
+import sys
+import threading
+import time
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+ORCH_ROOT = pathlib.Path(__file__).resolve().parent.parent
+UI_FILE = ORCH_ROOT / "ui" / "index.html"
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import telemetry  # noqa: E402
+
+DEFAULT_PORT = 8765
+
+
+def read_history(limit: int) -> list[dict]:
+    events: list[dict] = []
+    for f in (telemetry.TELEMETRY_DIR / "events.prev.jsonl", telemetry.EVENTS_FILE):
+        if not f.is_file():
+            continue
+        try:
+            with open(f, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if line:
+                        try:
+                            events.append(json.loads(line))
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+    return events[-limit:]
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "SquadMissionControl/1.0"
+
+    def log_message(self, fmt: str, *args) -> None:  # silence request logging
+        pass
+
+    def _send(self, code: int, body: bytes, ctype: str) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        if parsed.path in ("/", "/index.html"):
+            if UI_FILE.is_file():
+                self._send(200, UI_FILE.read_bytes(), "text/html; charset=utf-8")
+            else:
+                self._send(404, b"ui/index.html not found", "text/plain")
+            return
+
+        if parsed.path == "/api/history":
+            q = parse_qs(parsed.query)
+            try:
+                n = max(1, min(int(q.get("n", ["400"])[0]), 3000))
+            except ValueError:
+                n = 400
+            self._send(200, json.dumps(read_history(n)).encode("utf-8"), "application/json")
+            return
+
+        if parsed.path == "/events":
+            self._stream_events()
+            return
+
+        self._send(404, b"not found", "text/plain")
+
+    def _stream_events(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "keep-alive")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+
+        events_file = telemetry.EVENTS_FILE
+        pos = events_file.stat().st_size if events_file.is_file() else 0
+        last_beat = time.time()
+        try:
+            self.wfile.write(b": connected\n\n")
+            self.wfile.flush()
+            while True:
+                if events_file.is_file():
+                    size = events_file.stat().st_size
+                    if size < pos:  # rotated
+                        pos = 0
+                    if size > pos:
+                        with open(events_file, "r", encoding="utf-8", errors="replace") as fh:
+                            fh.seek(pos)
+                            chunk = fh.read()
+                            pos = fh.tell()
+                        for line in chunk.splitlines():
+                            line = line.strip()
+                            if line:
+                                self.wfile.write(f"data: {line}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                        last_beat = time.time()
+                if time.time() - last_beat > 15:
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+                    last_beat = time.time()
+                time.sleep(0.25)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            return
+
+
+def port_in_use(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.3)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Squad Mission Control live dashboard")
+    ap.add_argument("--port", type=int, default=int(os.environ.get("SQUAD_UI_PORT", DEFAULT_PORT)))
+    ap.add_argument("--no-open", action="store_true", help="Do not open the browser automatically")
+    args = ap.parse_args()
+
+    url = f"http://127.0.0.1:{args.port}/"
+    if port_in_use(args.port):
+        print(f"[squad-ui] Already running at {url}")
+        if not args.no_open:
+            webbrowser.open(url)
+        return 0
+
+    try:
+        httpd = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    except OSError as exc:
+        print(f"[squad-ui] Cannot bind port {args.port}: {exc}")
+        return 1
+    httpd.daemon_threads = True
+    print(f"[squad-ui] Squad Mission Control live at {url}  (Ctrl+C to stop)")
+    if not args.no_open:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

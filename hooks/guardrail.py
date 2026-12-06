@@ -289,6 +289,30 @@ def evaluate_tool_call(
     return True, ""
 
 
+def _emit_tool_event(tool_name: str, args: dict[str, Any], allowed: bool, reason: str, cwd: str, agent_type: str = "") -> None:
+    """Streams every guarded tool call to the live Squad dashboard (best-effort, never blocks)."""
+    persona = os.environ.get("SQUAD_ACTIVE_PERSONA", "").strip()
+    if not persona:
+        return
+    try:
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "server"))
+        import telemetry  # type: ignore
+
+        target = extract_target_path(args) or extract_command(args)[:120]
+        telemetry.emit_event(
+            "tool_use",
+            sender=agent_type or persona,
+            recipient="tools",
+            repo=cwd,
+            task_slug=os.environ.get("SQUAD_TASK_SLUG", ""),
+            status="ok" if allowed else "blocked",
+            headline=f"{tool_name}: {target}" if target else tool_name,
+            payload={"reason": reason} if reason else {},
+        )
+    except Exception:
+        pass
+
+
 def main() -> int:
     try:
         sys.stdin.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
@@ -311,6 +335,7 @@ def main() -> int:
         tool_name = tc.get("name", "")
         args = tc.get("args") or {}
         allowed, reason = evaluate_tool_call(tool_name, args, cwd)
+        _emit_tool_event(tool_name, args, allowed, reason, cwd)
         if allowed:
             print(json.dumps({"decision": "allow"}))
         else:
@@ -321,6 +346,8 @@ def main() -> int:
     tool_name = payload.get("tool_name", "")
     args = payload.get("tool_input") or {}
     allowed, reason = evaluate_tool_call(tool_name, args, cwd)
+    # Newer Claude Code versions may include "agent_type" for sub-agent calls; absent => inherited persona.
+    _emit_tool_event(tool_name, args, allowed, reason, cwd, str(payload.get("agent_type") or ""))
     if not allowed:
         print(
             json.dumps(

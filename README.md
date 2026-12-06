@@ -43,6 +43,23 @@ claude-squad --opusplan # Opsiyonel: Plan modunda Opus, yürütmede Sonnet
 
 ---
 
+## Mission Control — Canlı Web Arayüzü
+
+Hangi ajan ne diyor, kim kime ne görev veriyor, hangi araç çağrısı guardrail'e takıldı: hepsini canlı izle.
+
+```bash
+claude-squad --ui        # dashboard'u arka planda açar, tarayıcıyı başlatır, sonra claude'u normal başlatır
+claude-squad --ui-only   # yalnızca dashboard sunucusu (önde çalışır, Ctrl+C ile durur)
+```
+
+* Adres: `http://127.0.0.1:8765/` (yalnızca localhost; port için `SQUAD_UI_PORT`).
+* Canlı topoloji (kullanıcı, Claude ajanları, `squad-mcp`, Gemini/GLM işçileri), sohbet tarzı konuşma akışı (tıklayınca `prompt` / `plan` / `stdout_tail`), `tool_use` gizleme, repo/task filtresi, failover ve guardrail-blok uyarıları.
+* Veri: `~/.claude/squad-telemetry/events.jsonl` (NDJSON, 5 MB'de `events.prev.jsonl`'e döner; dizin için `SQUAD_TELEMETRY_DIR`). Kapatmak için `SQUAD_TELEMETRY_DISABLED=1`.
+* Maliyet: **0 token**. Olaylar yerel dosyaya yazılır; sunucu yalnızca Python stdlib kullanır.
+* Bilinen sınırlar: Claude içinde başlatılan alt ajanların araç olayları miras alınan `SQUAD_ACTIVE_PERSONA` yüzünden `squad-dispatcher` adıyla görünür; OpenCode/Gemini işçilerinin kendi araç çağrıları yalnızca `worker_start` / `worker_end` / `result` olarak izlenir.
+
+---
+
 ## Persona, MCP, Skill ve Guardrail Matrisi
 
 | Persona | Motor & Model | Açık MCP'ler | Açık Skill'ler | Fiziksel `guardrail.py` Kilidi |
