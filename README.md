@@ -18,7 +18,7 @@ Yeni bir **Windows**, **macOS** veya **Linux** bilgisayarda herhangi bir AI ajan
 https://github.com/ekintkara/claude-squad.git reposunu kullanıcı ana dizinimdeki `.ai-orchestrator` klasörüne (`~/.ai-orchestrator`, Windows ise `$HOME\.ai-orchestrator`) klonla. Hemen ardından içindeki `INSTALL_FOR_AI.md` dosyasını oku ve işletim sistemimi (Windows / macOS / Linux) tespit ederek oradaki tüm kurulum adımlarını (eksikse Python, Node, claude, opencode ve agy CLI kurulumları; Hindsight daemon ayarı, Context7, SequentialThinking ve Playwright MCP bağlantıları; `install.py` kurulumunun çalıştırılması dahil) sırasıyla uygula. Kurulum sonunda `install.py --doctor` çalıştırarak Claude Max, Z.ai GLM 5.4, Gemini Pro ve Hindsight oturum/login durumlarını canlı kontrol et; bana doktor çıktısını göster ve `[LOGIN REQUIRED]` görünen abonelikler varsa hangisi için hangi komutu çalıştırmam gerektiğini tek tek listele.
 ```
 
-*(Mevcut bir bilgisayarda güncellemeleri çekmek için: `git -C ~/.ai-orchestrator pull && python3 ~/.ai-orchestrator/install.py` — Windows PowerShell'de: `git -C "$HOME\.ai-orchestrator" pull; python "$HOME\.ai-orchestrator\install.py"`)*
+*(Diğer tüm bilgisayarların güncellemeleri `claude-squad` açılışında **otomatik olarak** çeker. Elle anında çekmek için `claude-squad --update`, bir bilgisayarda yaptığın değişikliği diğerlerine göndermek için `claude-squad --push "açıklama"` çalıştırman yeterlidir.)*
 
 ---
 

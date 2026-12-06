@@ -449,8 +449,12 @@ def run_doctor() -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Install or verify Multi-Model Squad Orchestrator.")
     parser.add_argument("--doctor", action="store_true", help="Run health checks only without modifying files")
+    parser.add_argument("--quick", action="store_true", help="Fast file/plugin sync only (<0.2s, skips slow network doctor checks; used by auto-updater)")
     args = parser.parse_args()
 
+    if args.quick:
+        install_all()
+        return 0
     if not args.doctor:
         install_all()
     return run_doctor()
