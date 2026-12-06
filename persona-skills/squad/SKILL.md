@@ -5,10 +5,13 @@ description: 3-Tier Triage + Parallel Multi-Model Orchestration (/squad). Handle
 
 # `/squad` — 3-Tier Triage & Parallel Execution Protocol
 
-Classify every request into **Tier 0**, **Tier 1**, or **Tier 2** before acting so neither wall-clock time nor **Opus 5.5** quota is wasted:
+## Step 1 — Route non-code work to a specialist (before the tiers)
+Work that is not code implementation and needs more than ~3 tool calls goes to a specialist subagent with a self-contained brief: `@researcher` (investigate/analyze, tickets, logs, web), `@debugger` (root cause of failures), `@browser-tester` (links/pages/UI in a real browser), `@doc-writer` (docs, plans, ADRs), `@devops-engineer` (pipelines, Docker, IaC, az/gh/docker diagnostics). Independent jobs run in parallel. Code work continues below; if no specialist fits, say so and handle it as Tier 0.
+
+Then classify every remaining request into **Tier 0**, **Tier 1**, or **Tier 2** so neither wall-clock time nor **Opus 5.5** quota is wasted:
 
 ## Tier 0 — Instant Direct Execution (0% Opus, 0 Subagents)
-- **When:** Question, typo, text/config change, or single-file clear edit **<= 45 lines**.
+- **When:** One-shot question answerable from 1-3 lookups, typo, text/config change, or single-file clear edit **<= 45 lines**.
 - **How:** Answer or edit directly right now (`guardrail.py` allows `squad-dispatcher` edits <= 45 lines). Run a quick quiet check if code changed. Done in seconds.
 
 ## Tier 1 — Parallel Squad Without Opus (0% Opus, Parallel GLM 5.4 + Gemini 4)

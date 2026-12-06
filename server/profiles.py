@@ -35,7 +35,8 @@ import pathlib
 from typing import Any
 
 HOME = pathlib.Path.home()
-PERSONAS = ("squad-dispatcher", "architect-lead", "oracle-architect", "adversarial-reviewer")
+PERSONAS = ("squad-dispatcher", "architect-lead", "oracle-architect", "adversarial-reviewer",
+            "researcher", "debugger", "browser-tester", "doc-writer", "devops-engineer")
 
 
 def config_path() -> pathlib.Path:

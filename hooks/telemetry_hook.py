@@ -3,7 +3,7 @@
 Squad Mission Control telemetry hook (observe-only, never blocks, 0 LLM tokens).
 
 Registered by install.py for: UserPromptSubmit, PreToolUse (tools the guardrail does not already
-report), PostToolUse, PostToolUseFailure, Stop, SubagentStop, SessionStart. Emits events to the live dashboard:
+report), PostToolUse, PostToolUseFailure, Stop, SubagentStart, SubagentStop, SessionStart. Emits events to the live dashboard:
 
   chat       user -> persona (prompt)  /  persona -> user (final assistant message)
   tool_use   unguarded tools (Grep, Glob, Task, MCP...) so the operations view is complete
@@ -203,6 +203,10 @@ def main() -> int:
                 telemetry.emit_event("chat", persona, "user", repo=cwd, task_slug=slug, status="ok",
                                      headline=text.strip()[:300], payload={"text": text[:MAX_TEXT]})
             _emit_usage(telemetry, payload, persona, cwd, slug)
+        elif event == "SubagentStart":
+            sub = str(payload.get("agent_type") or "subagent")
+            telemetry.emit_event("delegate", persona, sub, repo=cwd, task_slug=slug, status="working",
+                                 headline=f"delegated to {sub}", payload={"agent_id": payload.get("agent_id", "")})
         elif event == "SubagentStop":
             text = str(payload.get("last_assistant_message") or "")
             sub = str(payload.get("agent_type") or "subagent")

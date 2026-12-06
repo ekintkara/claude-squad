@@ -276,7 +276,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
 .note{color:var(--faint);font-size:11.5px}
 
 /* ---------- responsive ---------- */
-@media (max-width:1180px){.shell{grid-template-columns:minmax(0,1fr) minmax(360px,420px)} aside{grid-column:1/-1;border-right:0;border-bottom:1px solid var(--line);flex-direction:row;flex-wrap:wrap;overflow:visible} aside>section{flex:1 1 320px} #sessions{max-height:none;flex-direction:row;flex-wrap:wrap} .sess{min-width:200px} #roster{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr))}}
+@media (max-width:1180px){.shell{grid-template-columns:minmax(0,1fr) minmax(360px,420px)} aside{grid-column:1/-1;border-right:0;border-bottom:1px solid var(--line);flex-direction:row;flex-wrap:wrap;overflow:auto;max-height:42vh} aside>section{flex:1 1 320px} #sessions{max-height:none;flex-direction:row;flex-wrap:wrap} .sess{min-width:200px} #roster{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr))}}
 @media (max-width:820px){body{overflow:auto;display:block} .shell{display:flex;flex-direction:column} .stage{height:420px} .convo{height:75vh;border-left:0;border-top:1px solid var(--line)} .kpis{margin-left:0}}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
 </style>
@@ -335,13 +335,14 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
   <section class="stage" data-i18n-aria="topo_sec" aria-label="Agent topology">
     <div id="topo">
       <div id="alerts" role="alert" aria-live="assertive"></div>
-      <svg id="svg" viewBox="0 0 920 560" preserveAspectRatio="xMidYMid meet" role="img" data-i18n-aria="topo_aria" aria-label="Live topology of agents, hub and workers"></svg>
+      <svg id="svg" viewBox="0 0 1110 560" preserveAspectRatio="xMidYMid meet" role="img" data-i18n-aria="topo_aria" aria-label="Live topology of agents, hub and workers"></svg>
     </div>
     <div class="legend">
       <span><i style="background:var(--claude)"></i>Claude</span>
       <span><i style="background:var(--gemini)"></i>Gemini</span>
       <span><i style="background:var(--glm)"></i>GLM</span>
       <span><i style="background:var(--hub)"></i><span data-i18n="legend_hub">squad-mcp hub</span></span>
+      <span><i style="background:#a3d977"></i><span data-i18n="legend_spec">Specialists</span></span>
       <span><i style="background:#d9c46a"></i><span data-i18n="legend_ext">external session (skill)</span></span>
     </div>
   </section>
@@ -390,7 +391,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       tab_all: "All", tab_chat: "Chat", tab_agents: "Agents", tab_ops: "Operations", none_here: "Nothing in this view yet.",
       empty1: "Waiting for events.", empty2: "Start a session with", empty3: "and the conversation appears here.",
       c_connecting: "connecting…", c_reconnecting: "reconnecting…", c_live: "live", c_down: "disconnected — retrying",
-      shown: "{0} shown", z_claude: "Claude agents", z_hub: "Hub", z_workers: "Workers",
+      shown: "{0} shown", z_claude: "Claude agents", z_hub: "Hub", z_workers: "Workers", z_spec: "Specialists",
       operator: "operator", you: "You", all_sessions: "All sessions", combined: "combined view", events_n: "{0} events",
       active: "active", idle: "idle", up: "up {0}", ago: "{0} ago", no_sessions: "No claude-squad session registered yet.",
       u_s: "s", u_m: "m", u_h: "h", tools_n: "{0} tools",
@@ -400,7 +401,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       ty_failover: "failover", ty_result: "result", ty_tool_use: "tool use", ty_chat: "chat",
       d_prompt: "prompt", d_plan: "plan", d_stdout_tail: "stdout tail", d_stderr_tail: "stderr tail", d_payload: "payload", d_meta: "meta", d_output: "output",
       al_blocked: "Guardrail blocked: ", al_failover: "Failover: ", lang_next: "TR", al_compact: "Context compacted: ", ty_compact: "compact",
-      legend_ext: "external session (skill)", ext_sub: "skill session", ty_ext_start: "external start", ty_ext_end: "external end", d_text: "text",
+      legend_spec: "Specialists", legend_ext: "external session (skill)", ext_sub: "skill session", ty_delegate: "delegated", ty_ext_start: "external start", ty_ext_end: "external end", d_text: "text",
       prov_aria: "Worker providers", prov_back: "available again, workers use it first", prov_ok: "ok", prov_down: "down", prov_quota: "quota", prov_auth: "auth", prov_rate_limit: "rate limit", prov_fallback: "fallback → Claude",
       tab_tokens: "Tokens", k_units: "units", units_hint: "Relative cost units (input 1 · cache write 1.25 · cache read 0.1 · output 5)",
       tok_total: "Total units", tok_cache: "Cache hit", tok_out: "Output tokens", tok_compacts: "Compactions", tok_in: "input", tok_cr: "cache read", tok_cw: "cache write",
@@ -421,7 +422,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       tab_all: "Tümü", tab_chat: "Sohbet", tab_agents: "Ajanlar", tab_ops: "İşlemler", none_here: "Bu görünümde henüz bir şey yok.",
       empty1: "Olay bekleniyor.", empty2: "Bir oturum başlat:", empty3: "— konuşma burada görünecek.",
       c_connecting: "bağlanıyor…", c_reconnecting: "yeniden bağlanıyor…", c_live: "canlı", c_down: "bağlantı koptu — yeniden deneniyor",
-      shown: "{0} gösteriliyor", z_claude: "Claude ajanları", z_hub: "Merkez", z_workers: "İşçiler",
+      shown: "{0} gösteriliyor", z_claude: "Claude ajanları", z_hub: "Merkez", z_workers: "İşçiler", z_spec: "Uzmanlar",
       operator: "operatör", you: "Sen", all_sessions: "Tüm oturumlar", combined: "birleşik görünüm", events_n: "{0} olay",
       active: "aktif", idle: "boşta", up: "{0} açık", ago: "{0} önce", no_sessions: "Henüz kayıtlı claude-squad oturumu yok.",
       u_s: "sn", u_m: "dk", u_h: "sa", tools_n: "{0} araç",
@@ -431,7 +432,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       ty_failover: "yedeğe geçiş", ty_result: "sonuç", ty_tool_use: "araç kullanımı", ty_chat: "sohbet",
       d_prompt: "görev metni (prompt)", d_plan: "plan", d_stdout_tail: "çıktı sonu", d_stderr_tail: "hata çıktısı", d_payload: "yük", d_meta: "meta", d_output: "çıktı",
       al_blocked: "Guardrail engelledi: ", al_failover: "Yedeğe geçildi: ", lang_next: "EN", al_compact: "Bağlam sıkıştırıldı: ", ty_compact: "sıkıştırma",
-      legend_ext: "harici oturum (skill)", ext_sub: "skill oturumu", ty_ext_start: "harici oturum başladı", ty_ext_end: "harici oturum bitti", d_text: "metin",
+      legend_spec: "Uzmanlar", legend_ext: "harici oturum (skill)", ext_sub: "skill oturumu", ty_delegate: "görev verdi", ty_ext_start: "harici oturum başladı", ty_ext_end: "harici oturum bitti", d_text: "metin",
       prov_aria: "İşçi sağlayıcıları", prov_back: "tekrar kullanılabilir, işçiler önce bunu kullanır", prov_ok: "tamam", prov_down: "devre dışı", prov_quota: "kota", prov_auth: "yetki", prov_rate_limit: "hız sınırı", prov_fallback: "yedek → Claude",
       tab_tokens: "Token", k_units: "birim", units_hint: "Göreli maliyet birimi (girdi 1 · cache yazma 1,25 · cache okuma 0,1 · çıktı 5)",
       tok_total: "Toplam birim", tok_cache: "Cache isabeti", tok_out: "Çıktı token'ı", tok_compacts: "Sıkıştırma", tok_in: "girdi", tok_cr: "cache okuma", tok_cw: "cache yazma",
@@ -451,7 +452,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
 
   var MAX_DOM = 1500;
   var REDUCED = window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
-  var C = {claude: "#e2a977", gemini: "#8cb4f6", glm: "#62d0c1", mcp: "#b9a2f4", user: "#9aa3b8", tools: "#9aa3b8", ext: "#d9c46a"};
+  var C = {claude: "#e2a977", gemini: "#8cb4f6", glm: "#62d0c1", mcp: "#b9a2f4", user: "#9aa3b8", tools: "#9aa3b8", ext: "#d9c46a", spec: "#a3d977"};
 
   /* ---------- topology ---------- */
   var NW = 168, NH = 48;
@@ -467,6 +468,11 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     "ui-specialist":        {x: 780, y: 360, label: "ui-specialist",        kind: "gemini", sub: "Gemini",     icon: "i-code"},
     "qa-engineer":          {x: 780, y: 476, label: "qa-engineer",          kind: "glm",    sub: "GLM",        icon: "i-shield"},
     "external-claude":      {x: 500, y: 130, w: 140, label: "external-claude",      kind: "ext",    sub: "skill session", icon: "i-term"},
+    "researcher":           {x: 1020, y: 90,  w: 150, label: "researcher",           kind: "spec",   sub: "investigate",   icon: "i-brain"},
+    "debugger":             {x: 1020, y: 190, w: 150, label: "debugger",             kind: "spec",   sub: "root cause",    icon: "i-shield"},
+    "browser-tester":       {x: 1020, y: 290, w: 150, label: "browser-tester",       kind: "spec",   sub: "real browser",  icon: "i-globe"},
+    "doc-writer":           {x: 1020, y: 390, w: 150, label: "doc-writer",           kind: "spec",   sub: "docs & plans",  icon: "i-chat"},
+    "devops-engineer":      {x: 1020, y: 490, w: 150, label: "devops-engineer",      kind: "spec",   sub: "infra & CI",    icon: "i-term"},
     "tools":                {x: 500, y: 470, w: 104, label: "tools",                kind: "tools",  sub: "fs · shell", icon: "i-wrench"}
   };
   var EDGES = [
@@ -477,13 +483,20 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     ["squad-mcp","repo-cartographer"],["squad-mcp","core-implementer"],
     ["squad-mcp","ui-specialist"],["squad-mcp","qa-engineer"],
     ["squad-mcp","tools"],
-    ["squad-dispatcher","external-claude",null,"dash"]
+    ["squad-dispatcher","external-claude",null,"dash"],
+    ["squad-dispatcher","researcher","M270,180 L270,10 L925,10 L925,90 L945,90","dash"],      // one "bus" above the columns: no card is crossed
+    ["squad-dispatcher","debugger","M270,180 L270,10 L925,10 L925,190 L945,190","dash"],
+    ["squad-dispatcher","browser-tester","M270,180 L270,10 L925,10 L925,290 L945,290","dash"],
+    ["squad-dispatcher","doc-writer","M270,180 L270,10 L925,10 L925,390 L945,390","dash"],
+    ["squad-dispatcher","devops-engineer","M270,180 L270,10 L925,10 L925,490 L945,490","dash"]
   ];
+  var SPECIALISTS = {"researcher":1,"debugger":1,"browser-tester":1,"doc-writer":1,"devops-engineer":1};
+  var SUBS = {"researcher":1,"debugger":1,"browser-tester":1,"doc-writer":1,"devops-engineer":1,"oracle-architect":1,"adversarial-reviewer":1}; // status driven by delegate/stop, not by every tool call
   var WORKERS = {"repo-cartographer":1,"core-implementer":1,"ui-specialist":1,"qa-engineer":1};
   var LEADS = {"squad-dispatcher":1,"architect-lead":1};
-  var DIM_UNTIL_SEEN = {"architect-lead":1,"oracle-architect":1,"adversarial-reviewer":1,"external-claude":1};
+  var DIM_UNTIL_SEEN = {"architect-lead":1,"oracle-architect":1,"adversarial-reviewer":1,"external-claude":1,"researcher":1,"debugger":1,"browser-tester":1,"doc-writer":1,"devops-engineer":1};
   var EXT = "external-claude";
-  var ROSTER_ORDER = ["squad-dispatcher","architect-lead","oracle-architect","adversarial-reviewer","repo-cartographer","core-implementer","ui-specialist","qa-engineer","external-claude"];
+  var ROSTER_ORDER = ["squad-dispatcher","architect-lead","oracle-architect","adversarial-reviewer","repo-cartographer","core-implementer","ui-specialist","qa-engineer","researcher","debugger","browser-tester","doc-writer","devops-engineer","external-claude"];
 
   var svg = document.getElementById("svg");
   var edgeEls = {}, nodeEls = {}, adj = {}, i18nSvg = [];
@@ -505,11 +518,12 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
   zone(150, 20, 240, 520, "z_claude");
   zone(410, 20, 180, 520, "z_hub");
   zone(660, 20, 250, 520, "z_workers");
+  zone(930, 20, 180, 520, "z_spec");
 
   var gEdges = mk("g", {}, svg), gNodes = mk("g", {}, svg), gFx = mk("g", {}, svg), gPkts = mk("g", {}, svg);
   EDGES.forEach(function (e) {
     var a = NODES[e[0]], b = NODES[e[1]];
-    var d = "M" + a.x + "," + a.y + (e[2] ? " Q" + e[2][0] + "," + e[2][1] + " " : " L") + b.x + "," + b.y;
+    var d = typeof e[2] === "string" ? e[2] : "M" + a.x + "," + a.y + (e[2] ? " Q" + e[2][0] + "," + e[2][1] + " " : " L") + b.x + "," + b.y;
     var isDash = e[1] === "tools" || e[3] === "dash";
     var line = mk("path", {d: d, "class": "edge" + (isDash ? " dash" : "")}, gEdges);
     line._from = e[0]; line._dash = isDash;
@@ -888,20 +902,23 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
         a = A(ev.from); a.fo = true; a.model = ev.model || a.model; a.now = ev.headline; a.ts = ts;
         if (a.status !== "working") { a.status = "working"; a.since = ts; } break;
       case "result": a = A(ev.from); a.ts = ts; break;
+      case "delegate": a = A(ev.to); a.status = "working"; a.since = ts; a.ts = ts; a.now = ev.headline; a.tools = 0; a.fo = false; break;
       case "ext_start": a = A(ev.from); a.status = "working"; a.since = ts; a.ts = ts; a.now = ev.headline; a.tools = 0; break;
       case "ext_end": a = A(ev.from); a.status = "done"; a.ts = ts; a.now = ""; break;
       case "tool_use":
         a = A(ev.from); a.tools++; a.now = ev.headline; a.ts = ts;
-        if (!WORKERS[ev.from] && a.status !== "working") { if (a.status !== "thinking") a.since = ts; a.status = "working"; }
+        if (SUBS[ev.from]) { if (a.status !== "working") { a.status = "working"; a.since = ts; } }   // a subagent that runs tools is working until it stops
+        else if (!WORKERS[ev.from] && a.status !== "working") { if (a.status !== "thinking") a.since = ts; a.status = "working"; }
         break;
       case "tool_done":
         a = A(ev.from); a.ts = ts;
-        if (!WORKERS[ev.from] && ev.from !== EXT && a.status === "working") a.status = a.turn ? "thinking" : "done";
+        if (!WORKERS[ev.from] && !SUBS[ev.from] && ev.from !== EXT && a.status === "working") a.status = a.turn ? "thinking" : "done";
         break;
     }
   }
-  function eff(s, now) {
+  function eff(s, now, name) {
     var st = s.status;
+    if (st === "working" && SUBS[name] && now - s.ts > 600) return "idle";   // subagent whose SubagentStop never arrived (interrupted)
     if (st === "done" && now - s.ts > 6) return "idle";
     if (st === "failed" && now - s.ts > 40) return "idle";
     if (st === "thinking" && now - s.ts > 600) return "idle";   // Esc-interrupted turns never fire Stop: do not stay "thinking" for long
@@ -914,7 +931,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     Object.keys(states).forEach(function (key) {
       if (selSession && !(key === norm(selSession) || key.indexOf(norm(selSession) + "/") === 0)) return;
       var s = states[key][name]; if (!s) return;
-      var e = eff(s, now);
+      var e = eff(s, now, name);
       if (!best || PRIO[e] > PRIO[best.status] || (PRIO[e] === PRIO[best.status] && s.ts > best.ts)) {
         best = {status: e, since: s.since, ts: s.ts, now: s.now, model: s.model, tools: s.tools, fo: s.fo && e === "working"};
       }
@@ -1103,6 +1120,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       if (NODES[from]) animatePacket("squad-mcp", from, "#f2b45c", "warn");
       return;
     }
+    if (ev.type === "delegate") { animatePacket(from, to, hue(from)); return; }
     if (ev.type === "ext_start") { animatePacket("squad-dispatcher", EXT, hue(EXT)); return; }
     if (ev.type === "ext_end") { animatePacket(EXT, "squad-dispatcher", hue(EXT)); return; }
     if (ev.type === "compact") { alertBanner("info", t("al_compact") + (ev.headline || "")); return; }

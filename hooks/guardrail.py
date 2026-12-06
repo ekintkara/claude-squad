@@ -16,6 +16,9 @@ import re
 import sys
 from typing import Any, Optional, Tuple
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import persona_rules  # noqa: E402
+
 WRITE_TOOLS = {
     "edit", "write", "multiedit", "notebookedit",
     "edit_file", "write_file",
@@ -51,6 +54,12 @@ SKIP_TEST_REGEX = re.compile(
     r"#\[ignore\b)"
 )
 
+# Claude subagents the dispatcher can delegate to (agent_type in the hook payload selects their rules)
+SQUAD_SUBAGENT_PERSONAS = {
+    "architect-lead", "oracle-architect", "adversarial-reviewer",
+    "researcher", "debugger", "browser-tester", "doc-writer", "devops-engineer",
+}
+
 BACKEND_EXTENSIONS_BLOCKED_FOR_UI = {
     ".cs", ".csproj", ".sln", ".fs", ".go", ".rs", ".java", ".kt", ".tf", ".tfvars", ".sql"
 }
@@ -65,9 +74,15 @@ def find_repo_root(start_dir: str) -> pathlib.Path:
 
 
 def glob_matches(rel_path: str, patterns: list[str]) -> bool:
-    norm = rel_path.replace("\\", "/").lstrip("./")
+    def _n(x: str) -> str:  # drop a literal leading "./" and "/" only: lstrip("./") also ate the dot of ".ai/" and ".github/"
+        x = x.replace("\\", "/")
+        while x.startswith("./"):
+            x = x[2:]
+        return x.lstrip("/")
+
+    norm = _n(rel_path)
     for pat in patterns:
-        p = pat.replace("\\", "/").lstrip("./")
+        p = _n(pat)
         if fnmatch.fnmatch(norm, p):
             return True
         if p.endswith("/**") and (norm == p[:-3] or norm.startswith(p[:-2])):
@@ -196,10 +211,21 @@ def evaluate_tool_call(
         for custom_rx in tech_map.get("forbidden_bash_patterns", []):
             if re.search(custom_rx, cmd):
                 return False, f"GUARDRAIL BLOCKED: Command violates project TECH_MAP forbidden pattern ({custom_rx})."
-        if active_persona in ("repo-cartographer", "adversarial-reviewer"):
+        if active_persona == "repo-cartographer":
             mutating_rx = r"\b(rm|mv|cp|chmod|chown|npm\s+install|pnpm\s+add|yarn\s+add|pip\s+install|dotnet\s+add|git\s+(commit|checkout|merge|rebase|clean|stash))\b"
             if re.search(mutating_rx, cmd):
                 return False, f"GUARDRAIL BLOCKED: Persona '{active_persona}' is read-only and cannot run mutating command: {cmd}"
+        if active_persona in persona_rules.READ_ONLY_SHELL:
+            def _as_rule_path(p: str) -> str:
+                ap = (pathlib.Path(cwd) / p).resolve() if not os.path.isabs(p) else pathlib.Path(p).resolve()
+                try:
+                    return ap.relative_to(repo_root).as_posix()
+                except ValueError:
+                    return ap.as_posix()
+
+            why = persona_rules.bash_violation(active_persona, cmd, _as_rule_path)
+            if why:
+                return False, f"GUARDRAIL BLOCKED: Persona '{active_persona}': {why}."
 
     # 3. File write/edit guardrails
     if t_lower in WRITE_TOOLS and rel_path:
@@ -231,6 +257,11 @@ def evaluate_tool_call(
         elif active_persona == "adversarial-reviewer":
             if not glob_matches(rel_path, [".ai/specs/**"]):
                 return False, f"GUARDRAIL BLOCKED: 'adversarial-reviewer' is strictly read-only (attempted '{rel_path}')."
+
+        elif active_persona in persona_rules.RESTRICTED:  # researcher, debugger, browser-tester, doc-writer, devops-engineer
+            ok, why = persona_rules.write_allowed(active_persona, rel_path)
+            if not ok:
+                return False, f"GUARDRAIL BLOCKED: {why} (attempted '{rel_path}')."
 
         elif active_persona == "repo-cartographer":
             extra_ctx = os.environ.get("SQUAD_CONTEXT_DIR", "").strip().strip("/")
@@ -339,6 +370,12 @@ def main() -> int:
     cwd = payload.get("cwd") or os.getcwd()
     if _is_external_session(payload):  # nested non-squad Claude session: no persona rules, no squad telemetry
         os.environ.pop("SQUAD_ACTIVE_PERSONA", None)
+    else:
+        # In-process subagents (oracle, reviewer, researcher, ...) share the lead's process and environment, so the hook
+        # payload's agent_type is the only way to apply THEIR rules instead of the lead's.
+        sub = str(payload.get("agent_type") or "").strip().lower()
+        if sub in SQUAD_SUBAGENT_PERSONAS and os.environ.get("SQUAD_ACTIVE_PERSONA"):
+            os.environ["SQUAD_ACTIVE_PERSONA"] = sub
 
     # Detect Antigravity PreToolUse vs Claude Code PreToolUse
     if "toolCall" in payload and isinstance(payload["toolCall"], dict):
