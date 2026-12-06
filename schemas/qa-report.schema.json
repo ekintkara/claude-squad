@@ -3,18 +3,12 @@
   "type": "object",
   "required": ["verdict", "tests_total", "tests_passed", "tests_failed", "commands_executed", "failures", "regression_test_added"],
   "properties": {
-    "verdict": {
-      "type": "string",
-      "enum": ["pass", "fail", "blocked"]
-    },
+    "verdict": { "type": "string", "enum": ["pass", "fail", "blocked"] },
     "tests_total": { "type": "integer" },
     "tests_passed": { "type": "integer" },
     "tests_failed": { "type": "integer" },
     "regression_test_added": { "type": "boolean" },
-    "commands_executed": {
-      "type": "array",
-      "items": { "type": "string" }
-    },
+    "commands_executed": { "type": "array", "items": { "type": "string" } },
     "failures": {
       "type": "array",
       "items": {
@@ -22,7 +16,7 @@
         "required": ["test_name", "root_cause", "suspected_file"],
         "properties": {
           "test_name": { "type": "string" },
-          "root_cause": { "type": "string" },
+          "root_cause": { "type": "string", "maxLength": 200 },
           "suspected_file": { "type": "string" }
         }
       }

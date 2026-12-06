@@ -3,17 +3,11 @@
   "type": "object",
   "required": ["status", "persona", "model", "changed_files", "summary", "verification_commands_run", "risks_or_blockers"],
   "properties": {
-    "status": {
-      "type": "string",
-      "enum": ["completed", "blocked", "failed"]
-    },
+    "status": { "type": "string", "enum": ["completed", "blocked", "failed"] },
     "persona": { "type": "string" },
     "model": { "type": "string" },
-    "changed_files": {
-      "type": "array",
-      "items": { "type": "string" }
-    },
-    "summary": { "type": "string" },
+    "changed_files": { "type": "array", "items": { "type": "string" } },
+    "summary": { "type": "string", "maxLength": 240, "description": "Telegraphic 1-2 sentence summary (<=240 chars, zero filler)." },
     "verification_commands_run": {
       "type": "array",
       "items": {
@@ -22,13 +16,10 @@
         "properties": {
           "command": { "type": "string" },
           "exit_code": { "type": "integer" },
-          "outcome": { "type": "string" }
+          "outcome": { "type": "string", "maxLength": 100 }
         }
       }
     },
-    "risks_or_blockers": {
-      "type": "array",
-      "items": { "type": "string" }
-    }
+    "risks_or_blockers": { "type": "array", "items": { "type": "string", "maxLength": 160 } }
   }
 }

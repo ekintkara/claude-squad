@@ -110,7 +110,7 @@ def install_all() -> None:
     print(f"==> Installing Squad Orchestrator ({'Windows' if IS_WINDOWS else 'POSIX'}) from: {REPO_ROOT}")
 
     # 1. Permissions on POSIX scripts
-    for rel in ("bin/claude-squad", "bin/ai-init", "hooks/guardrail.py", "hooks/test_guardrail.py", "server/squad_mcp.py"):
+    for rel in ("bin/claude-squad", "bin/launch_squad.py", "bin/ai-init", "hooks/guardrail.py", "hooks/test_guardrail.py", "server/squad_mcp.py"):
         ensure_executable(REPO_ROOT / rel)
 
     # 2. Install CLI launchers into ~/.local/bin (Unix + Windows .cmd/.ps1)

@@ -1,22 +1,10 @@
 #!/usr/bin/env pwsh
-$env:SQUAD_ACTIVE_PERSONA = "architect-lead"
-
-$claudeCmd = Get-Command claude -ErrorAction SilentlyContinue
-if ($claudeCmd) {
-    & $claudeCmd.Source --agent architect-lead --model opus @args
+$orchRoot = "$HOME\.ai-orchestrator"
+$py = Get-Command python -ErrorAction SilentlyContinue
+if (-not $py) { $py = Get-Command python3 -ErrorAction SilentlyContinue }
+if ($py) {
+    & $py.Source "$orchRoot\bin\launch_squad.py" @args
     exit $LASTEXITCODE
 }
-
-$candidates = @(
-    "$HOME\.local\bin\claude.exe",
-    "$env:APPDATA\npm\claude.cmd"
-)
-foreach ($c in $candidates) {
-    if (Test-Path $c) {
-        & $c --agent architect-lead --model opus @args
-        exit $LASTEXITCODE
-    }
-}
-
-Write-Error "Error: 'claude' CLI not found on PATH. Install Claude Code first."
-exit 1
+& py -3 "$orchRoot\bin\launch_squad.py" @args
+exit $LASTEXITCODE

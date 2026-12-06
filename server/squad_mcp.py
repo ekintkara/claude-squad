@@ -68,40 +68,100 @@ AGY_BIN = _resolve_bin(
 SCHEMAS_DIR = ORCH_ROOT / "schemas"
 TEMPLATES_DIR = ORCH_ROOT / "templates"
 
-# Persona x Complexity -> Exact Gemini 4 Tier (Hydrogen / Neon / Carbon) & Effort (medium / high / xhigh)
+# Persona x Complexity -> Exact Gemini 4 Tier (Hydrogen / Neon / Carbon) & Effort (low / medium / high / xhigh)
 GEMINI_MODEL_MATRIX: dict[str, dict[str, str]] = {
-    # Fast 1M+ context scanning uses Hydrogen; deep architectural/domain mapping uses Neon
+    # Fast 1M+ context scanning uses Hydrogen-Low/High; deep architectural/domain mapping uses Neon
     "repo-cartographer": {
-        "fast": "gemini-4-hydrogen-medium",
+        "fast": "gemini-4-hydrogen-low",
         "standard": "gemini-4-hydrogen-high",
         "deep": "gemini-4-neon-high",
     },
     # Domain context enrichment (/context-enrich) needs code comprehension + synthesis
     "context-enricher": {
-        "fast": "gemini-4-hydrogen-high",
+        "fast": "gemini-4-hydrogen-medium",
         "standard": "gemini-4-neon-high",
         "deep": "gemini-4-carbon-medium",
     },
     # Frontend/UI craft benefits directly from Carbon's layout/design/state precision
     "ui-specialist": {
-        "fast": "gemini-4-neon-medium",
+        "fast": "gemini-4-neon-low",
         "standard": "gemini-4-carbon-medium",
         "deep": "gemini-4-carbon-high",
     },
     # Contract-locked implementation (01-plan.md already designed by Opus 5.5):
-    # Neon-High is fast & accurate for standard slices; Carbon-High reserved for hard algorithms/refactoring
+    # Hydrogen-Medium throttles thinking tokens on trivial DTO/config slices; Neon-High for standard; Carbon-High for deep
     "core-implementer": {
-        "fast": "gemini-4-hydrogen-high",
+        "fast": "gemini-4-hydrogen-medium",
         "standard": "gemini-4-neon-high",
         "deep": "gemini-4-carbon-high",
     },
-    # QA test authoring & verification: Neon-High standard, Neon-XHigh on deep/retry triage, Hydrogen-Medium for pure test runs
+    # QA test authoring & verification: Hydrogen-Low for pure test runs, Neon-High standard, Neon-XHigh on deep/retry triage
     "qa-engineer": {
-        "fast": "gemini-4-hydrogen-medium",
+        "fast": "gemini-4-hydrogen-low",
         "standard": "gemini-4-neon-high",
         "deep": "gemini-4-neon-xhigh",
     },
 }
+
+
+DIFF_NOISE_EXCLUDES = [
+    ":(exclude)*package-lock.json",
+    ":(exclude)*pnpm-lock.yaml",
+    ":(exclude)*yarn.lock",
+    ":(exclude)*.lock",
+    ":(exclude)*.min.js",
+    ":(exclude)*.min.css",
+    ":(exclude)*.map",
+    ":(exclude)*.designer.cs",
+    ":(exclude)*.g.cs",
+    ":(exclude)*__snapshots__*",
+    ":(exclude)*.snap",
+]
+
+TOKEN_DISCIPLINE_RULES = (
+    "[TOKEN & SPEED DISCIPLINE — MANDATORY]\n"
+    "- Context, Negative Constraints, and 01-plan.md are ALREADY embedded above. DO NOT call Read on `.ai/` files!\n"
+    "- For files >250 lines, locate symbols with Grep/search first and Read ONLY the target line range (±50 lines).\n"
+    "- Run QUIET build/test flags ONLY (`dotnet build/test --nologo -v q`, `pytest -q --tb=short --no-header`, `python3 -m unittest -q`, `npm test -- --silent`, `vitest run --reporter=dot`).\n"
+    "- Output TELEGRAPHIC JSON only: `summary` <= 200 chars, zero filler prose, record only command + exit_code + <=80-char outcome."
+)
+
+
+def _read_capped(path: pathlib.Path, max_chars: int) -> str:
+    if not path.is_file():
+        return ""
+    txt = path.read_text(encoding="utf-8", errors="ignore").strip()
+    if len(txt) <= max_chars:
+        return txt
+    return txt[:max_chars] + "\n...[truncated]..."
+
+
+def _build_cached_worker_prompt(
+    repo_root: pathlib.Path,
+    plan_path: pathlib.Path,
+    scope_allowed: list[str],
+    scope_forbidden: list[str],
+    assignment: str,
+    inline_schema_json: str | None = None,
+) -> str:
+    """Orders prompt from most-static (repo context) -> task-static (01-plan) -> slice-dynamic for maximum Prompt Cache hits."""
+    ctx_txt = _read_capped(repo_root / ".ai" / "context" / "PROJECT_CONTEXT.md", 3200)
+    neg_txt = _read_capped(repo_root / ".ai" / "context" / "NEGATIVE_CONSTRAINTS.md", 2400)
+    plan_txt = _read_capped(plan_path, 4200)
+
+    parts = [
+        f"<project_context>\n{ctx_txt}\n</project_context>",
+        f"<negative_constraints>\n{neg_txt}\n</negative_constraints>",
+        TOKEN_DISCIPLINE_RULES,
+        f"<task_contract>\n{plan_txt}\n</task_contract>",
+        f"<slice_scope>\nallowed_paths: {json.dumps(scope_allowed)}\nforbidden_paths: {json.dumps(scope_forbidden)}\n</slice_scope>",
+        f"<assignment>\n{assignment}\n</assignment>",
+    ]
+    if inline_schema_json:
+        parts.append(f"Return ONLY valid JSON matching:\n```json\n{inline_schema_json}\n```")
+    else:
+        parts.append("Return ONLY a single valid JSON object matching the enforced output schema (no duplicate blocks, no prose).")
+    return "\n\n".join(parts)
 
 
 def resolve_gemini_model(
@@ -651,13 +711,16 @@ def _run_single_slice(
     schema_path = str(SCHEMAS_DIR / schema_file)
     schema_text = (SCHEMAS_DIR / schema_file).read_text(encoding="utf-8")
 
-    prompt = (
-        f"PARALLEL SLICE `{slice_id}` OF TASK `{slug}`\n"
-        f"1. Read `.ai/context/PROJECT_CONTEXT.md`, `.ai/context/NEGATIVE_CONSTRAINTS.md`, "
-        f"`.ai/specs/{slice_slug}/01-plan.md`, and `.ai/specs/{slice_slug}/01-scope.json`.\n"
-        f"2. YOUR EXCLUSIVE ALLOWED PATHS: {allowed_paths}. Do NOT touch any file outside this slice (sibling agents are editing other slices concurrently!).\n"
-        f"3. Assignment:\n{instruction}\n"
-        f"4. Output ONLY valid JSON matching:\n```json\n{schema_text}\n```"
+    slice_assignment = (
+        f"PARALLEL SLICE `{slice_id}` OF TASK `{slug}`.\n"
+        f"Sibling agents are editing other files concurrently — stay strictly inside `allowed_paths`.\n"
+        f"{instruction}"
+    )
+    prompt_opencode = _build_cached_worker_prompt(
+        work_dir, slice_dir / "01-plan.md", allowed_paths, forbidden_paths, slice_assignment, inline_schema_json=schema_text
+    )
+    prompt_gemini = _build_cached_worker_prompt(
+        work_dir, slice_dir / "01-plan.md", allowed_paths, forbidden_paths, slice_assignment, inline_schema_json=None
     )
 
     before = git_changed_paths(work_dir)
@@ -672,7 +735,7 @@ def _run_single_slice(
         "--dangerously-skip-permissions",
         "--output-format", "json",
         "--json-schema", schema_path,
-        "-p", prompt,
+        "-p", prompt_gemini,
     ]
 
     try:
@@ -685,6 +748,7 @@ def _run_single_slice(
                 {
                     "mcp": {
                         "Playwright": {"enabled": bool(slice_spec.get("run_e2e", False))},
+                        "sequentialthinking": {"enabled": complexity != "fast"},
                         "sonarqube": {"enabled": False},
                         "azure": {"enabled": False},
                         "postman": {"enabled": False},
@@ -701,7 +765,7 @@ def _run_single_slice(
                 "--auto",
                 "--archived",
                 "--title", f"squad:{slug}:{slice_id}",
-                prompt,
+                prompt_opencode,
             ]
             res = run_opencode_with_gemini_failover(
                 opencode_cmd=opencode_cmd,
@@ -1024,15 +1088,25 @@ def tool_delegate_implementer(args: dict[str, Any]) -> dict[str, Any]:
 
     glm_model = args.get("glm_model") or "zai-coding-plan/glm-5.4"
     instruction = args["instruction"]
+    complexity = args.get("complexity") or "standard"
+    scope_data = guardrail.load_json_safe(task_dir / "01-scope.json")
     schema_text = (SCHEMAS_DIR / "impl-result.schema.json").read_text(encoding="utf-8")
 
-    prompt = (
-        f"ACTIVE TASK: `{slug}`\n"
-        f"1. Read `.ai/context/PROJECT_CONTEXT.md`, `.ai/context/NEGATIVE_CONSTRAINTS.md`, "
-        f"`.ai/specs/{slug}/01-plan.md`, and `.ai/specs/{slug}/01-scope.json`.\n"
-        f"2. Execute this specific assignment strictly within `allowed_paths`:\n{instruction}\n"
-        f"3. Run build/compile verification.\n"
-        f"4. Respond at the end with ONLY a valid JSON object conforming to this schema:\n```json\n{schema_text}\n```"
+    prompt_opencode = _build_cached_worker_prompt(
+        repo_root,
+        task_dir / "01-plan.md",
+        scope_data.get("allowed_paths") or [],
+        scope_data.get("forbidden_paths") or [],
+        f"ACTIVE TASK `{slug}`:\n{instruction}\nRun quiet build/compile verification before finishing.",
+        inline_schema_json=schema_text,
+    )
+    prompt_gemini = _build_cached_worker_prompt(
+        repo_root,
+        task_dir / "01-plan.md",
+        scope_data.get("allowed_paths") or [],
+        scope_data.get("forbidden_paths") or [],
+        f"ACTIVE TASK `{slug}`:\n{instruction}\nRun quiet build/compile verification before finishing.",
+        inline_schema_json=None,
     )
 
     before = git_changed_paths(repo_root)
@@ -1044,12 +1118,13 @@ def tool_delegate_implementer(args: dict[str, Any]) -> dict[str, Any]:
         "--auto",
         "--archived",
         "--title", f"squad:{slug}:impl",
-        prompt,
+        prompt_opencode,
     ]
     # Process-level MCP isolation: do not even boot Playwright/SonarQube/Azure/Postman for core-implementer!
     opencode_mcp_override = json.dumps({
         "mcp": {
             "Playwright": {"enabled": False},
+            "sequentialthinking": {"enabled": complexity != "fast"},
             "sonarqube": {"enabled": False},
             "azure": {"enabled": False},
             "postman": {"enabled": False},
@@ -1057,7 +1132,6 @@ def tool_delegate_implementer(args: dict[str, Any]) -> dict[str, Any]:
             "hindsight": {"enabled": False},
         }
     })
-    complexity = args.get("complexity") or "standard"
     gemini_fallback_model = resolve_gemini_model(
         "core-implementer",
         complexity,
@@ -1072,7 +1146,7 @@ def tool_delegate_implementer(args: dict[str, Any]) -> dict[str, Any]:
         "--dangerously-skip-permissions",
         "--output-format", "json",
         "--json-schema", schema_path,
-        "-p", prompt,
+        "-p", prompt_gemini,
     ]
     res = run_opencode_with_gemini_failover(
         opencode_cmd=cmd,
@@ -1131,14 +1205,16 @@ def tool_delegate_ui_specialist(args: dict[str, Any]) -> dict[str, Any]:
         retry_attempt=state.get("fix_attempts", 0),
     )
     instruction = args["instruction"]
+    scope_data = guardrail.load_json_safe(task_dir / "01-scope.json")
     schema_path = str(SCHEMAS_DIR / "impl-result.schema.json")
 
-    prompt = (
-        f"ACTIVE TASK: `{slug}`\n"
-        f"Read `.ai/context/PROJECT_CONTEXT.md`, `.ai/context/NEGATIVE_CONSTRAINTS.md`, "
-        f"`.ai/specs/{slug}/01-plan.md`, and `.ai/specs/{slug}/01-scope.json`.\n"
-        f"Assignment:\n{instruction}\n"
-        f"Stay strictly inside frontend `allowed_paths`, run frontend build/typecheck, and return JSON matching the schema."
+    prompt = _build_cached_worker_prompt(
+        repo_root,
+        task_dir / "01-plan.md",
+        scope_data.get("allowed_paths") or [],
+        scope_data.get("forbidden_paths") or [],
+        f"ACTIVE UI TASK `{slug}`:\n{instruction}\nStay inside frontend `allowed_paths` and run quiet frontend typecheck/build.",
+        inline_schema_json=None,
     )
 
     before = git_changed_paths(repo_root)
@@ -1188,14 +1264,17 @@ def tool_delegate_qa(args: dict[str, Any]) -> dict[str, Any]:
     instruction = args.get("instruction") or "Write/verify regression tests for 01-plan.md and execute test suite."
     schema_text = (SCHEMAS_DIR / "qa-report.schema.json").read_text(encoding="utf-8")
 
-    prompt = (
-        f"ACTIVE TASK: `{slug}`\n"
-        f"1. Read `.ai/context/PROJECT_CONTEXT.md`, `.ai/context/NEGATIVE_CONSTRAINTS.md`, and `.ai/specs/{slug}/01-plan.md`.\n"
-        f"2. DO NOT edit production source code (`src/**`). You may only write/update tests under test paths.\n"
-        f"3. {instruction}\n"
-        f"{('Canonical test command to run: `' + test_command + '`') if test_command else ''}\n"
-        f"{'E2E browser verification requested: use Playwright MCP or playwright-cli skill.' if run_e2e else ''}\n"
-        f"4. Save and output ONLY valid JSON matching:\n```json\n{schema_text}\n```"
+    qa_assignment = (
+        f"ACTIVE QA TASK `{slug}` (DO NOT edit production `src/**`; tests only!):\n"
+        f"{instruction}\n"
+        f"{('Canonical quiet test command: `' + test_command + '`') if test_command else ''}\n"
+        f"{'E2E browser verification requested: use Playwright MCP or playwright-cli skill.' if run_e2e else ''}"
+    )
+    prompt_opencode = _build_cached_worker_prompt(
+        repo_root, task_dir / "01-plan.md", ["tests/**", "test/**", "*Tests/**"], ["src/**"], qa_assignment, inline_schema_json=schema_text
+    )
+    prompt_gemini = _build_cached_worker_prompt(
+        repo_root, task_dir / "01-plan.md", ["tests/**", "test/**", "*Tests/**"], ["src/**"], qa_assignment, inline_schema_json=None
     )
 
     before = git_changed_paths(repo_root)
@@ -1207,11 +1286,12 @@ def tool_delegate_qa(args: dict[str, Any]) -> dict[str, Any]:
         "--auto",
         "--archived",
         "--title", f"squad:{slug}:qa",
-        prompt,
+        prompt_opencode,
     ]
     opencode_qa_mcp_override = json.dumps({
         "mcp": {
             "Playwright": {"enabled": bool(run_e2e)},
+            "sequentialthinking": {"enabled": False},
             "sonarqube": {"enabled": False},
             "azure": {"enabled": False},
             "postman": {"enabled": False},
@@ -1235,7 +1315,7 @@ def tool_delegate_qa(args: dict[str, Any]) -> dict[str, Any]:
         "--dangerously-skip-permissions",
         "--output-format", "json",
         "--json-schema", qa_schema_path,
-        "-p", prompt,
+        "-p", prompt_gemini,
     ]
     res = run_opencode_with_gemini_failover(
         opencode_cmd=cmd,
@@ -1289,20 +1369,28 @@ def tool_collect_review_bundle(args: dict[str, Any]) -> dict[str, Any]:
     task_dir = repo_root / ".ai" / "specs" / slug
 
     status_out = subprocess.run(
-        ["git", "status", "--short"], cwd=str(repo_root), text=True, capture_output=True
+        ["git", "status", "--short"], cwd=str(repo_root), text=True, encoding="utf-8", errors="replace", capture_output=True
     ).stdout
     diff_stat = subprocess.run(
-        ["git", "diff", "--stat"], cwd=str(repo_root), text=True, capture_output=True
+        ["git", "diff", "--stat"], cwd=str(repo_root), text=True, encoding="utf-8", errors="replace", capture_output=True
     ).stdout
-    diff_full = subprocess.run(
-        ["git", "diff"], cwd=str(repo_root), text=True, capture_output=True
+    # Exclude noisy lockfiles, sourcemaps, snapshots, and generated designer files; use -U2 to save ~25% diff tokens!
+    diff_filtered = subprocess.run(
+        ["git", "diff", "-U2", "--", ".", *DIFF_NOISE_EXCLUDES],
+        cwd=str(repo_root),
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        capture_output=True,
     ).stdout
 
+    max_diff_chars = int(args.get("max_diff_chars", 12000))
+    truncated = len(diff_filtered) > max_diff_chars
     return {
         "task_slug": slug,
         "git_status": status_out,
         "git_diff_stat": diff_stat,
-        "git_diff_excerpt": diff_full[:25000],
+        "git_diff_filtered": diff_filtered[:max_diff_chars] + ("\n...[diff capped; inspect individual files with Read line-range if needed]..." if truncated else ""),
         "scope": guardrail.load_json_safe(task_dir / "01-scope.json"),
         "impl_summary": guardrail.load_json_safe(task_dir / "02-impl-summary.json"),
         "ui_summary": guardrail.load_json_safe(task_dir / "02-ui-summary.json"),
