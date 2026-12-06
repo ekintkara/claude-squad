@@ -437,7 +437,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       tok_total: "Total units", tok_cache: "Cache hit", tok_out: "Output tokens", tok_compacts: "Compactions", tok_in: "input", tok_cr: "cache read", tok_cw: "cache write",
       tok_provider: "By provider", tok_model: "By model", tok_agent: "By agent", tok_task: "By task", tok_context: "Context vs compaction line",
       tok_est: "{0} worker run(s) are estimates (provider reported no tokens)", tok_none: "No usage data yet — it appears after a turn finishes.",
-      dr_about: "About", dr_perms: "Can write", dr_now: "Doing now", dr_stats: "Stats", dr_activity: "Activity", dr_close: "Close",
+      mod_tip: "units by model · input {0} · cache read {1} · output {2}", dr_about: "About", dr_perms: "Can write", dr_now: "Doing now", dr_stats: "Stats", dr_activity: "Activity", dr_close: "Close",
       dr_tools: "Tools", dr_failed: "Failed/blocked", dr_msgs: "Messages", dr_deleg: "Delegations", dr_units: "Units", dr_out: "Output", dr_all: "All", dr_empty: "No activity recorded for this agent yet.",
       thinking: "thinking", ctx_short: "ctx", tok_ctx_line: "{0} / compact at {1}", tok_window: "window {0}", tok_compacts_n: "{0} compaction(s)", tok_no_line: "threshold unknown",
       typing: "{0} is working…", more: "Show more", less: "Show less"
@@ -470,7 +470,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       tok_total: "Toplam birim", tok_cache: "Cache isabeti", tok_out: "Çıktı token'ı", tok_compacts: "Sıkıştırma", tok_in: "girdi", tok_cr: "cache okuma", tok_cw: "cache yazma",
       tok_provider: "Sağlayıcıya göre", tok_model: "Modele göre", tok_agent: "Ajana göre", tok_task: "Göreve göre", tok_context: "Bağlam / sıkıştırma çizgisi",
       tok_est: "{0} işçi çalışması tahmini (sağlayıcı token bildirmedi)", tok_none: "Henüz kullanım verisi yok — bir tur bitince görünür.",
-      dr_about: "Hakkında", dr_perms: "Yazabildiği", dr_now: "Şu an yaptığı", dr_stats: "İstatistik", dr_activity: "Etkinlik", dr_close: "Kapat",
+      mod_tip: "modele göre birim · girdi {0} · cache okuma {1} · çıktı {2}", dr_about: "Hakkında", dr_perms: "Yazabildiği", dr_now: "Şu an yaptığı", dr_stats: "İstatistik", dr_activity: "Etkinlik", dr_close: "Kapat",
       dr_tools: "Araçlar", dr_failed: "Hata/engel", dr_msgs: "Mesajlar", dr_deleg: "Görev verme", dr_units: "Birim", dr_out: "Çıktı", dr_all: "Tümü", dr_empty: "Bu ajan için henüz kayıtlı etkinlik yok.",
       thinking: "düşünme", ctx_short: "bağlam", tok_ctx_line: "{0} / {1}'da sıkıştırılır", tok_window: "pencere {0}", tok_compacts_n: "{0} sıkıştırma", tok_no_line: "eşik bilinmiyor",
       typing: "{0} çalışıyor…", more: "Devamını göster", less: "Daha az göster"
@@ -1114,7 +1114,13 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
   }
   function renderModels() {
     var box = $("models"); box.textContent = "";
-    Object.keys(models).sort().forEach(function (m) { box.appendChild(el("span", "badge " + modelClass(m), m + " ×" + models[m])); });
+    // real usage per model (cost units from the token ledger), not a count of events that happen to carry a model name
+    var bm = (usageScoped && usageScoped.by_model) || {};
+    Object.keys(bm).sort(function (a, b) { return bm[b].units - bm[a].units; }).forEach(function (m) {
+      var u = bm[m], chip = el("span", "badge " + modelClass(m), m + " · " + fmtTok(u.units));
+      chip.title = t("mod_tip", fmtTok(u.in + u.cw)).replace("{1}", fmtTok(u.cr)).replace("{2}", fmtTok(u.out));
+      box.appendChild(chip);
+    });
   }
   var modelTimer = null;
   function scheduleModels() { if (!modelTimer) modelTimer = setTimeout(function () { modelTimer = null; renderModels(); }, 300); }
@@ -1137,7 +1143,6 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     lastSeen.push(ev); if (lastSeen.length > 3000) lastSeen.shift();
     counts.ev++;
     addOpt(fRepo, ev.repo, repos); addOpt(fTask, ev.task, tasks);
-    if (ev.model) { models[ev.model] = (models[ev.model] || 0) + 1; scheduleModels(); }
     if (ev.type === "failover") counts.fo++;
     if (ev.status === "blocked") counts.bl++;
 
@@ -1223,7 +1228,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
   }
   $("b-clear").addEventListener("click", function () {
     dom.forEach(function (d) { if (d.el.parentNode) d.el.parentNode.removeChild(d.el); });
-    dom = []; toolRows = {}; doneMap = {}; counts = {ev: 0, fo: 0, bl: 0}; models = {}; renderModels(); updateStats();
+    dom = []; toolRows = {}; doneMap = {}; counts = {ev: 0, fo: 0, bl: 0}; updateStats();
     $("shown").textContent = t("shown", 0); updateTabCounts();
   });
 
@@ -1244,6 +1249,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       usageScoped = rep;
       if (!scope) usageAll = rep;
       setKpi("s-units", fmtTok(rep.total.units));
+      renderModels();
       if (tab === "tokens") renderTokens();
       if (scope) return fetch("/api/usage", {cache: "no-store"}).then(function (r) { return r.json(); }).then(function (a) { usageAll = a; });
     }).then(function () { renderSessions(); }).catch(function () { if (tab === "tokens") renderTokens(); });
@@ -1521,6 +1527,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     renderSessions(); applyFilters(); updateView();
     if (tab === "tokens") renderTokens();
     if (selAgent) renderDrawer();
+    renderModels();
   }
   $("b-lang").addEventListener("click", function () {
     lang = lang === "en" ? "tr" : "en";
