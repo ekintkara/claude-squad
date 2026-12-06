@@ -278,6 +278,29 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
 .node:focus-visible{outline:none} .node:focus-visible .card{stroke:var(--work);stroke-width:2.2}
 .node.sel .card{stroke:var(--work);stroke-width:2.4}
 .rrow{cursor:pointer} .rrow:hover{border-color:var(--line2)} .rrow.sel{border-color:var(--work)}
+/* feedback + metrics */
+.fbrow{display:flex;gap:6px;margin-top:6px}
+.fb{display:inline-flex;align-items:center;gap:4px;background:none;border:1px solid var(--line);border-radius:99px;padding:2px 9px;color:var(--faint);cursor:pointer;font-size:11.5px}
+.fb:hover{color:var(--txt);border-color:var(--line2)}
+.fb[aria-pressed=true].up{color:var(--ok);border-color:rgba(95,211,154,.5);background:rgba(95,211,154,.1)}
+.fb[aria-pressed=true].down{color:var(--fail);border-color:rgba(242,112,127,.5);background:rgba(242,112,127,.1)}
+.metrics{flex:1;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:14px}
+.mhead{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.mhead select{background:var(--s2);border:1px solid var(--line);border-radius:var(--r2);padding:4px 8px}
+.finding{border:1px solid var(--line);border-left:3px solid var(--faint);border-radius:var(--r2);background:var(--s2);padding:8px 11px}
+.finding.high{border-left-color:var(--fail)} .finding.medium{border-left-color:var(--warn)} .finding.low,.finding.info{border-left-color:var(--work)}
+.finding b{display:block;font-size:12.5px}
+.finding p{margin:3px 0 0;color:var(--mute);font-size:12px}
+.finding p i{font-style:normal;color:var(--faint);text-transform:uppercase;font-size:10px;letter-spacing:.07em;margin-right:5px}
+.mtable{width:100%;border-collapse:collapse;font-size:11.5px}
+.mtable th{color:var(--faint);font-weight:600;text-align:right;padding:3px 6px;font-size:10px;letter-spacing:.06em;text-transform:uppercase}
+.mtable th:first-child,.mtable td:first-child{text-align:left}
+.mtable td{text-align:right;padding:4px 6px;border-top:1px solid var(--line);font-family:var(--mono);color:var(--mute)}
+.mtable td:first-child{color:var(--txt);font-family:var(--sans);max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mtable td.bad{color:var(--fail)}
+.daybars{display:flex;gap:4px;align-items:flex-end;height:54px}
+.daybars div{flex:1;min-width:6px;background:var(--work);border-radius:3px 3px 0 0;opacity:.8;position:relative}
+.daybars div:hover{opacity:1}
 /* tokens */
 .tokens{flex:1;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:14px}
 .tcards{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
@@ -331,6 +354,8 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
     <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+    <symbol id="i-up" viewBox="0 0 24 24"><path d="M7 11v9H4v-9zM7 11l4-8c1.5 0 2.5 1 2.5 2.5L13 9h5.5a2 2 0 0 1 2 2.4l-1.4 7A2 2 0 0 1 17.2 20H7"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="M7 13V4H4v9zM7 13l4 8c1.5 0 2.5-1 2.5-2.5L13 15h5.5a2 2 0 0 0 2-2.4l-1.4-7A2 2 0 0 0 17.2 4H7"/></symbol>
     <symbol id="i-spin" viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 9 9"/></symbol>
   </defs>
 </svg>
@@ -392,6 +417,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       <button class="tab" role="tab" data-tab="agents" aria-selected="false"><span data-i18n="tab_agents">Agents</span><small id="n-agents">0</small></button>
       <button class="tab" role="tab" data-tab="ops" aria-selected="false"><span data-i18n="tab_ops">Operations</span><small id="n-ops">0</small></button>
       <button class="tab" role="tab" data-tab="tokens" aria-selected="false"><span data-i18n="tab_tokens">Tokens</span></button>
+      <button class="tab" role="tab" data-tab="metrics" aria-selected="false"><span data-i18n="tab_metrics">Metrics</span></button>
     </div>
     <div class="tools" id="toolsbar">
       <select id="f-repo" data-i18n-aria="repo_aria" aria-label="Filter by repo"><option value="" data-i18n="all_repos">All repos</option></select>
@@ -401,6 +427,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       <button class="btn" id="b-clear" data-i18n-title="clear_title" title="Clear the view (data on disk is kept)"><svg class="i"><use href="#i-trash"/></svg><span data-i18n="clear">Clear</span></button>
     </div>
     <div id="tokens" class="tokens" style="display:none"></div>
+    <div id="metrics" class="metrics" style="display:none"></div>
     <aside id="drawer" class="drawer" hidden aria-label="Agent details"></aside>
     <div id="feed" aria-live="off">
       <div class="empty" id="empty"><svg class="i"><use href="#i-chat"/></svg><div><span data-i18n="empty1">Waiting for events.</span><br><span data-i18n="empty2">Start a session with</span> <code>claude-squad</code> <span data-i18n="empty3">and the conversation appears here.</span></div></div>
@@ -445,6 +472,11 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       tok_total: "Total units", tok_cache: "Cache hit", tok_out: "Output tokens", tok_compacts: "Compactions", tok_in: "input", tok_cr: "cache read", tok_cw: "cache write",
       tok_provider: "By provider", tok_model: "By model", tok_agent: "By agent", tok_task: "By task", tok_context: "Context vs compaction line",
       tok_est: "{0} worker run(s) are estimates (provider reported no tokens)", tok_none: "No usage data yet — it appears after a turn finishes.",
+      tab_metrics: "Metrics", fb_up: "Good answer", fb_down: "Needs work", mt_range: "Time range", mt_d1: "Last 24 h", mt_d7: "Last 7 days", mt_d30: "Last 30 days", mt_d90: "Last 90 days",
+      mt_note: "from the content-free metrics ledger", mt_none: "Not enough data yet — metrics appear after the first finished turns.", mt_turns: "Turns", mt_turns_sub: "{0} ok · {1} interrupted",
+      mt_avg: "Avg turn time", mt_upt: "Units / turn", mt_fb: "Feedback", mt_findings: "Findings", mt_nofind: "No inefficiencies detected (or not enough data).", mt_evidence: "evidence", mt_suggest: "suggestion",
+      mt_perday: "Units per day", mt_agents: "Agents", mt_agent: "Agent", mt_runs: "Runs", mt_ok: "OK", mt_dur: "Avg time", mt_tools: "Tools", mt_tool: "Tool", mt_calls: "Calls", mt_fail: "Fail",
+      mt_quality: "Quality & efficiency", mt_toolfail: "Tool failures", mt_tests: "Tests passing", mt_rereads: "Re-reads/turn", mt_tpt: "Tools/turn", mt_expensive: "Most expensive turns", mt_repo: "Repo",
       convs: "Conversations", conv_latest: "Latest chat (auto)", conv_all: "All conversations", conv_untitled: "New chat", conv_legacy: "Earlier activity", conv_following: "follows the newest chat",
       mod_tip: "units by model · input {0} · cache read {1} · output {2}", dr_about: "About", dr_perms: "Can write", dr_now: "Doing now", dr_stats: "Stats", dr_activity: "Activity", dr_close: "Close",
       dr_tools: "Tools", dr_failed: "Failed/blocked", dr_msgs: "Messages", dr_deleg: "Delegations", dr_units: "Units", dr_out: "Output", dr_all: "All", dr_empty: "No activity recorded for this agent yet.",
@@ -479,6 +511,11 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       tok_total: "Toplam birim", tok_cache: "Cache isabeti", tok_out: "Çıktı token'ı", tok_compacts: "Sıkıştırma", tok_in: "girdi", tok_cr: "cache okuma", tok_cw: "cache yazma",
       tok_provider: "Sağlayıcıya göre", tok_model: "Modele göre", tok_agent: "Ajana göre", tok_task: "Göreve göre", tok_context: "Bağlam / sıkıştırma çizgisi",
       tok_est: "{0} işçi çalışması tahmini (sağlayıcı token bildirmedi)", tok_none: "Henüz kullanım verisi yok — bir tur bitince görünür.",
+      tab_metrics: "Metrikler", fb_up: "İyi cevap", fb_down: "Geliştirilmeli", mt_range: "Zaman aralığı", mt_d1: "Son 24 saat", mt_d7: "Son 7 gün", mt_d30: "Son 30 gün", mt_d90: "Son 90 gün",
+      mt_note: "içeriksiz metrik defterinden", mt_none: "Henüz yeterli veri yok — ilk biten turlardan sonra metrikler görünür.", mt_turns: "Tur", mt_turns_sub: "{0} tamam · {1} yarıda",
+      mt_avg: "Ort. tur süresi", mt_upt: "Birim / tur", mt_fb: "Geri bildirim", mt_findings: "Bulgular", mt_nofind: "Verimsizlik bulunmadı (veya veri yetersiz).", mt_evidence: "kanıt", mt_suggest: "öneri",
+      mt_perday: "Günlük birim", mt_agents: "Ajanlar", mt_agent: "Ajan", mt_runs: "Çalışma", mt_ok: "Başarı", mt_dur: "Ort. süre", mt_tools: "Araçlar", mt_tool: "Araç", mt_calls: "Çağrı", mt_fail: "Hata",
+      mt_quality: "Kalite ve verimlilik", mt_toolfail: "Araç hataları", mt_tests: "Geçen testler", mt_rereads: "Tekrar okuma/tur", mt_tpt: "Araç/tur", mt_expensive: "En pahalı turlar", mt_repo: "Repo",
       convs: "Konuşmalar", conv_latest: "En yeni sohbet (otomatik)", conv_all: "Tüm konuşmalar", conv_untitled: "Yeni sohbet", conv_legacy: "Önceki etkinlik", conv_following: "en yeni sohbeti izler",
       mod_tip: "modele göre birim · girdi {0} · cache okuma {1} · çıktı {2}", dr_about: "Hakkında", dr_perms: "Yazabildiği", dr_now: "Şu an yaptığı", dr_stats: "İstatistik", dr_activity: "Etkinlik", dr_close: "Kapat",
       dr_tools: "Araçlar", dr_failed: "Hata/engel", dr_msgs: "Mesajlar", dr_deleg: "Görev verme", dr_units: "Birim", dr_out: "Çıktı", dr_all: "Tümü", dr_empty: "Bu ajan için henüz kayıtlı etkinlik yok.",
@@ -816,8 +853,8 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       d.el.style.display = ok ? "" : "none";
       if (ok) shown++;
     });
-    $("shown").textContent = tab === "tokens" ? "" : t("shown", shown);
-    elNone.style.display = (dom.length && !shown && tab !== "tokens") ? "" : "none";
+    $("shown").textContent = (tab === "tokens" || tab === "metrics") ? "" : t("shown", shown);
+    elNone.style.display = (dom.length && !shown && tab !== "tokens" && tab !== "metrics") ? "" : "none";
     updateTabCounts();
     scheduleView();
   }
@@ -836,12 +873,14 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     b.addEventListener("click", function () {
       tab = b.getAttribute("data-tab");
       Array.prototype.forEach.call(document.querySelectorAll(".tab"), function (x) { x.setAttribute("aria-selected", String(x === b)); });
-      var tk = tab === "tokens";
+      var tk = tab === "tokens", mt = tab === "metrics", panel = tk || mt;
       $("tokens").style.display = tk ? "" : "none";
-      feed.style.display = tk ? "none" : "";
-      $("toolsbar").style.display = tk ? "none" : "";
+      $("metrics").style.display = mt ? "" : "none";
+      feed.style.display = panel ? "none" : "";
+      $("toolsbar").style.display = panel ? "none" : "";
       if (tk) { renderTokens(); fetchUsage(); }
-      applyFilters(); if (!tk) feed.scrollTop = feed.scrollHeight;
+      if (mt) { renderMetrics(); fetchMetrics(); }
+      applyFilters(); if (!panel) feed.scrollTop = feed.scrollHeight;
     });
   });
 
@@ -928,8 +967,27 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       });
       cb.appendChild(more);
     }
+    var turnId = ev.payload && ev.payload.turn;
+    if (!me && turnId && ev.to === "user") cb.appendChild(feedbackRow(turnId));
     if (me) { wrap.appendChild(cb); wrap.appendChild(av); } else { wrap.appendChild(av); wrap.appendChild(cb); }
     return wrap;
+  }
+
+  var feedbackMap = {};
+  function feedbackRow(turnId) {
+    var row = el("div", "fbrow");
+    [["up", 1, "i-up", "fb_up"], ["down", -1, "i-down", "fb_down"]].forEach(function (d) {
+      var b = el("button", "fb " + d[0]); b.type = "button"; b.appendChild(icon(d[2])); b.title = t(d[3]); b.setAttribute("aria-label", t(d[3]));
+      b.setAttribute("aria-pressed", String(feedbackMap[turnId] === d[1]));
+      b.addEventListener("click", function (e) {
+        e.stopPropagation();
+        feedbackMap[turnId] = d[1];
+        Array.prototype.forEach.call(row.children, function (x, i) { x.setAttribute("aria-pressed", String(i === (d[1] > 0 ? 0 : 1))); });
+        fetch("/api/feedback", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({turn: turnId, rating: d[1]})}).catch(function () {});
+      });
+      row.appendChild(b);
+    });
+    return row;
   }
 
   function renderTool(ev, standalone) {
@@ -1209,8 +1267,8 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     shownTimer = setTimeout(function () {
       shownTimer = null; var n = 0;
       dom.forEach(function (d) { if (d.el.style.display !== "none") n++; });
-      $("shown").textContent = tab === "tokens" ? "" : t("shown", n);
-      elNone.style.display = (dom.length && !n && tab !== "tokens") ? "" : "none";
+      $("shown").textContent = (tab === "tokens" || tab === "metrics") ? "" : t("shown", n);
+      elNone.style.display = (dom.length && !n && tab !== "tokens" && tab !== "metrics") ? "" : "none";
       updateTabCounts();
     }, 200);
   }
@@ -1515,6 +1573,91 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     if (keepScroll) body.scrollTop = st0;
   }
 
+  /* ---------- metrics ---------- */
+  var metricsData = null, metricsDays = 7, metricsTimer = null;
+  function fetchMetrics() {
+    var repo = "";
+    if (selSession) sessions.forEach(function (se) { if (se.repo_path === selSession) repo = se.repo || ""; });
+    fetch("/api/metrics?days=" + metricsDays + (repo ? "&repo=" + encodeURIComponent(repo) : ""), {cache: "no-store"})
+      .then(function (r) { if (!r.ok) throw new Error("metrics"); return r.json(); })
+      .then(function (m) { metricsData = m; if (tab === "metrics") renderMetrics(); })
+      .catch(function () { if (tab === "metrics") renderMetrics(); });
+  }
+  setInterval(function () { if (tab === "metrics") fetchMetrics(); }, 15000);
+  fetch("/api/feedback", {cache: "no-store"}).then(function (r) { return r.json(); }).then(function (m) { Object.keys(m).forEach(function (k) { feedbackMap[k] = m[k]; }); }).catch(function () {});
+
+  function mcard(label, value, sub) { return tcard(label, value, sub); }
+  function mtable(heads, rows) {
+    var tb = el("table", "mtable"), th = el("tr");
+    heads.forEach(function (h) { th.appendChild(el("th", "", h)); }); tb.appendChild(th);
+    rows.forEach(function (r) {
+      var tr = el("tr");
+      r.forEach(function (c) { var td = el("td", c && c.bad ? "bad" : "", c && c.v !== undefined ? c.v : String(c)); tr.appendChild(td); });
+      tb.appendChild(tr);
+    });
+    return tb;
+  }
+  function renderMetrics() {
+    var box = $("metrics"), m = metricsData;
+    box.textContent = "";
+    var head = el("div", "mhead");
+    var sel = el("select"); sel.setAttribute("aria-label", t("mt_range"));
+    [[1, "mt_d1"], [7, "mt_d7"], [30, "mt_d30"], [90, "mt_d90"]].forEach(function (d) { var o = el("option", "", t(d[1])); o.value = d[0]; if (d[0] === metricsDays) o.selected = true; sel.appendChild(o); });
+    sel.addEventListener("change", function () { metricsDays = parseInt(sel.value, 10); fetchMetrics(); });
+    head.appendChild(sel); head.appendChild(el("span", "note", t("mt_note")));
+    box.appendChild(head);
+    if (!m || !m.overview.turns) { box.appendChild(el("div", "empty", t("mt_none"))); return; }
+    var ov = m.overview, q = m.quality, ef = m.efficiency;
+    var cards = el("div", "tcards");
+    cards.appendChild(mcard(t("mt_turns"), String(ov.turns), t("mt_turns_sub", ov.turns_ok).replace("{1}", ov.turns_interrupted)));
+    cards.appendChild(mcard(t("mt_avg"), fmtDur(ov.avg_duration_s), "p90 " + fmtDur(ov.p90_duration_s)));
+    cards.appendChild(mcard(t("mt_upt"), fmtTok(ov.units_per_turn), t("tok_cache") + " " + Math.round(ov.cache_hit * 100) + "%"));
+    var rated = ov.feedback_up + ov.feedback_down;
+    cards.appendChild(mcard(t("mt_fb"), rated ? Math.round(ov.feedback_up / rated * 100) + "%" : "-", "+" + ov.feedback_up + " / -" + ov.feedback_down));
+    box.appendChild(cards);
+
+    var fs = tsection(t("mt_findings") + " (" + m.findings.length + ")");
+    if (!m.findings.length) fs.appendChild(el("div", "hint", t("mt_nofind")));
+    m.findings.forEach(function (f) {
+      var d = el("div", "finding " + f.severity); d.appendChild(el("b", "", f.title));
+      var p1 = el("p"); p1.appendChild(el("i", "", t("mt_evidence"))); p1.appendChild(document.createTextNode(f.evidence)); d.appendChild(p1);
+      var p2 = el("p"); p2.appendChild(el("i", "", t("mt_suggest"))); p2.appendChild(document.createTextNode(f.suggestion)); d.appendChild(p2);
+      fs.appendChild(d);
+    });
+    box.appendChild(fs);
+
+    var days = Object.keys(m.days);
+    if (days.length > 1) {
+      var ds = tsection(t("mt_perday")), bars = el("div", "daybars"), mx = Math.max.apply(null, days.map(function (d) { return m.days[d].units; })) || 1;
+      days.forEach(function (d) { var b = el("div"); b.style.height = Math.max(4, m.days[d].units / mx * 100) + "%"; b.title = d + " · " + fmtTok(m.days[d].units) + " · " + m.days[d].turns + " " + t("mt_turns").toLowerCase(); bars.appendChild(b); });
+      ds.appendChild(bars); box.appendChild(ds);
+    }
+    if (m.agents.length) {
+      var as = tsection(t("mt_agents"));
+      as.appendChild(mtable([t("mt_agent"), t("mt_runs"), t("mt_ok"), t("mt_dur"), t("k_bl"), t("tok_total")], m.agents.slice(0, 12).map(function (a) {
+        return [a.agent, a.runs, {v: a.success_pct + "%", bad: a.success_pct < 70 && a.runs >= 3}, fmtDur(a.avg_duration_s), {v: a.blocked, bad: a.blocked > 0}, fmtTok(a.units)];
+      })));
+      box.appendChild(as);
+    }
+    if (m.tools.length) {
+      var ts = tsection(t("mt_tools"));
+      ts.appendChild(mtable([t("mt_tool"), t("mt_calls"), t("mt_fail"), t("k_bl"), "ms"], m.tools.slice(0, 10).map(function (x) {
+        return [x.tool, x.calls, {v: x.fail_pct + "%", bad: x.fail_pct > 20 && x.calls >= 10}, x.blocked, x.avg_ms];
+      })));
+      box.appendChild(ts);
+    }
+    var qs = tsection(t("mt_quality")), g = el("div", "dstats");
+    function stat(label, val) { var c = el("div", "dstat"); c.appendChild(el("b", "", String(val))); c.appendChild(el("span", "", label)); g.appendChild(c); }
+    stat(t("mt_toolfail"), q.tool_fail_pct + "%"); stat(t("k_fo"), q.failovers + "/" + q.worker_runs); stat(t("mt_tests"), q.test_runs ? q.test_pass_pct + "%" : "-");
+    stat(t("mt_rereads"), ef.avg_rereads_per_turn); stat(t("mt_tpt"), ef.avg_tools_per_turn); stat(t("tok_compacts"), q.compactions);
+    qs.appendChild(g); box.appendChild(qs);
+    if (m.expensive_turns.length) {
+      var es = tsection(t("mt_expensive"));
+      es.appendChild(mtable(["#", t("mt_repo"), t("tok_total"), t("mt_dur"), t("mt_tools")], m.expensive_turns.map(function (e) { return ["#" + e.id, e.repo, fmtTok(e.units), fmtDur(e.duration_s || 0), e.tools]; })));
+      box.appendChild(es);
+    }
+  }
+
   /* ---------- worker providers ---------- */
   var PROV_NAME = {glm: "GLM", gemini: "Gemini", claude: "Claude"}, provDown = {};
   function renderProviders(st) {
@@ -1610,6 +1753,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     });
     renderSessions(); applyFilters(); updateView();
     if (tab === "tokens") renderTokens();
+    if (tab === "metrics") renderMetrics();
     if (selAgent) renderDrawer();
     renderModels(); renderConvs();
   }

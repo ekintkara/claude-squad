@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""
+Metrics report for claude-squad: reads the content-free ledger (server/metrics.py) and turns it into numbers and
+concrete improvement findings. Stdlib only, 0 LLM tokens.
+
+  python3 server/report.py [--days 7] [--repo NAME] [--json]        (also: claude-squad --report)
+
+Every finding carries its evidence and a suggestion; thresholds need a minimum sample so a quiet week produces no noise.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sqlite3
+import sys
+import time
+from typing import Any
+
+sys.path.insert(0, __import__("os").path.dirname(__import__("os").path.abspath(__file__)))
+import metrics  # noqa: E402
+import usage as usage_mod  # noqa: E402
+
+INLINE_HEAVY_TOOLS = 8
+LONG_TURN_S = 600
+
+
+def _q(con: sqlite3.Connection, sql: str, args: tuple = ()) -> list[sqlite3.Row]:
+    return list(con.execute(sql, args))
+
+
+def _pct(a: float, b: float) -> float:
+    return round(100.0 * a / b, 1) if b else 0.0
+
+
+def _percentile(vals: list[float], p: float) -> float:
+    if not vals:
+        return 0.0
+    vals = sorted(vals)
+    return round(vals[min(len(vals) - 1, int(p * len(vals)))], 1)
+
+
+def compute(days: int = 7, repo: str = "") -> dict[str, Any]:
+    try:  # first use: import whatever the detail logs still hold (idempotent, older-than-live events only)
+        import telemetry  # type: ignore
+
+        metrics.backfill(telemetry.TELEMETRY_DIR)
+    except Exception:
+        pass
+    since = time.time() - days * 86400
+    con = metrics.connect()
+    try:
+        rflt, rargs = (" AND repo=?", (repo,)) if repo else ("", ())
+        turns = _q(con, f"SELECT * FROM turns WHERE start_ts>=?{rflt}", (since, *rargs))
+        runs = _q(con, f"SELECT * FROM runs WHERE start_ts>=?{rflt}", (since, *rargs))
+        usage_rows = _q(con, f"SELECT * FROM usage WHERE ts>=?{rflt}", (since, *rargs))
+        inc = _q(con, f"SELECT * FROM incidents WHERE ts>=?{rflt}", (since, *rargs))
+        outc = _q(con, f"SELECT * FROM outcomes WHERE ts>=?{rflt}", (since, *rargs))
+        tools = _q(con, "SELECT tool, SUM(calls) calls, SUM(fails) fails, SUM(blocked) blocked, SUM(total_ms) ms FROM tool_daily "
+                        f"WHERE day>=?{rflt} GROUP BY tool ORDER BY calls DESC LIMIT 15", (time.strftime("%Y-%m-%d", time.localtime(since)), *rargs))
+        tool_agent = _q(con, "SELECT agent, SUM(calls) calls, SUM(fails) fails, SUM(blocked) blocked FROM tool_daily "
+                             f"WHERE day>=?{rflt} GROUP BY agent", (time.strftime("%Y-%m-%d", time.localtime(since)), *rargs))
+        fb = _q(con, "SELECT f.rating, f.turn_id FROM feedback f JOIN turns t ON t.id=f.turn_id WHERE t.start_ts>=?", (since,))
+    finally:
+        con.close()
+
+    now = time.time()
+    done = [t for t in turns if t["end_ts"] is not None and t["status"] == "ok"]
+    interrupted = [t for t in turns if t["status"] == "interrupted" or (t["end_ts"] is None and now - t["start_ts"] > 1800)]
+    durs = [t["duration_s"] for t in done if t["duration_s"] is not None]
+    tin = sum(t["tok_in"] + t["tok_cw"] + t["tok_cr"] for t in turns)
+    cache_hit = round(sum(t["tok_cr"] for t in turns) / tin, 3) if tin else 0.0
+    total_units = round(sum(t["units"] for t in turns), 1)
+
+    overview = {
+        "days": days, "turns": len(turns), "turns_ok": len(done), "turns_interrupted": len(interrupted),
+        "avg_duration_s": round(sum(durs) / len(durs), 1) if durs else 0, "p50_duration_s": _percentile(durs, 0.5), "p90_duration_s": _percentile(durs, 0.9),
+        "units": total_units, "units_per_turn": round(total_units / len(turns), 1) if turns else 0, "cache_hit": cache_hit,
+        "tok_out": sum(t["tok_out"] for t in turns), "delegations_per_turn": round(sum(t["delegations"] for t in turns) / len(turns), 2) if turns else 0,
+        "feedback_up": sum(1 for r in fb if r["rating"] > 0), "feedback_down": sum(1 for r in fb if r["rating"] < 0),
+    }
+
+    # per agent (runs) + the lead's own work
+    agents: dict[str, dict[str, Any]] = {}
+    for r in runs:
+        a = agents.setdefault(f"{r['agent']}", {"agent": r["agent"], "kind": r["kind"], "runs": 0, "ok": 0, "fail": 0, "interrupted": 0, "dur": [], "units": 0.0, "tools": 0, "tool_fail": 0, "blocked": 0, "failover": 0})
+        a["runs"] += 1
+        a[r["status"] if r["status"] in ("ok", "fail", "interrupted") else "interrupted"] += 1
+        if r["duration_s"]:
+            a["dur"].append(r["duration_s"])
+        a["units"] += r["units"] or 0
+        a["tools"] += r["tools"]; a["tool_fail"] += r["tool_fail"]; a["blocked"] += r["blocked"]; a["failover"] += r["failover"]
+    agent_rows = []
+    for a in agents.values():
+        d = a.pop("dur")
+        a["avg_duration_s"] = round(sum(d) / len(d), 1) if d else 0
+        a["units"] = round(a["units"], 1)
+        a["success_pct"] = _pct(a["ok"], a["runs"])
+        a["tool_fail_pct"] = _pct(a["tool_fail"], a["tools"])
+        agent_rows.append(a)
+    agent_rows.sort(key=lambda a: -a["units"])
+    lead = {
+        "turns": len(turns), "tools_inline": sum(t["tools_inline"] for t in turns),
+        "turns_with_delegation": sum(1 for t in turns if t["delegations"]),
+        "turns_inline_heavy": [t for t in turns if t["tools_inline"] >= INLINE_HEAVY_TOOLS and t["delegations"] == 0],
+    }
+    lead["inline_heavy_count"] = len(lead["turns_inline_heavy"])
+    lead["inline_heavy_units"] = round(sum(t["units"] for t in lead.pop("turns_inline_heavy")), 1)
+
+    by_model: dict[str, dict[str, float]] = {}
+    by_day: dict[str, dict[str, float]] = {}
+    est = 0
+    for u in usage_rows:
+        m = by_model.setdefault(u["model"] or "?", {"units": 0.0, "in": 0, "cw": 0, "cr": 0, "out": 0})
+        m["units"] += u["units"]; m["in"] += u["tok_in"]; m["cw"] += u["tok_cw"]; m["cr"] += u["tok_cr"]; m["out"] += u["tok_out"]
+        d = by_day.setdefault(time.strftime("%Y-%m-%d", time.localtime(u["ts"])), {"units": 0.0, "turns": 0})
+        d["units"] += u["units"]
+        if u["source"] == "estimated":
+            est += 1
+    for t in turns:
+        by_day.setdefault(time.strftime("%Y-%m-%d", time.localtime(t["start_ts"])), {"units": 0.0, "turns": 0})["turns"] += 1
+    for m in by_model.values():
+        m["units"] = round(m["units"], 1)
+
+    kinds: dict[str, int] = {}
+    for i in inc:
+        kinds[i["kind"]] = kinds.get(i["kind"], 0) + 1
+    blocked_top: dict[tuple, int] = {}
+    for i in inc:
+        if i["kind"] == "blocked":
+            k = (i["agent"], i["tool"]); blocked_top[k] = blocked_top.get(k, 0) + 1
+    compacts = [i["value"] for i in inc if i["kind"] == "compact" and i["value"]]
+    test_runs = [o for o in outc if o["kind"] == "tests"]
+    qa = [o for o in outc if o["kind"] == "qa_verdict"]
+    wres = [o for o in outc if o["kind"] == "worker_result"]
+    worker_runs = [r for r in runs if r["kind"] == "worker"]
+
+    quality = {
+        "tool_calls": sum(t["calls"] for t in tools), "tool_fail_pct": _pct(sum(t["fails"] for t in tools), sum(t["calls"] for t in tools)),
+        "blocked": kinds.get("blocked", 0), "blocked_top": [{"agent": a, "tool": b, "n": n} for (a, b), n in sorted(blocked_top.items(), key=lambda kv: -kv[1])[:5]],
+        "failovers": kinds.get("failover", 0), "worker_runs": len(worker_runs),
+        "provider_down_events": kinds.get("provider_down", 0), "provider_down_seconds": round(sum(i["value"] for i in inc if i["kind"] == "provider_down")),
+        "compactions": len(compacts), "avg_ctx_before_compact": round(sum(compacts) / len(compacts)) if compacts else 0,
+        "test_runs": len(test_runs), "test_pass_pct": _pct(sum(1 for o in test_runs if o["ok"]), len(test_runs)),
+        "qa_verdicts": len(qa), "qa_pass_pct": _pct(sum(1 for o in qa if o["ok"]), len(qa)),
+        "worker_results": len(wres), "worker_result_ok_pct": _pct(sum(1 for o in wres if o["ok"]), len(wres)),
+    }
+    efficiency = {
+        "avg_rereads_per_turn": round(sum(t["rereads"] for t in turns) / len(turns), 2) if turns else 0,
+        "turns_with_repeat_fail": sum(1 for t in turns if t["repeat_fail"]),
+        "long_turns": sum(1 for t in done if (t["duration_s"] or 0) > LONG_TURN_S),
+        "avg_tools_per_turn": round(sum(t["tools"] for t in turns) / len(turns), 1) if turns else 0,
+    }
+    expensive = [{"id": t["id"], "repo": t["repo"], "duration_s": t["duration_s"], "units": round(t["units"], 1), "tools": t["tools"],
+                  "delegations": t["delegations"]} for t in sorted(turns, key=lambda t: -t["units"])[:5]]
+
+    rep = {
+        "overview": overview, "agents": agent_rows, "lead": lead, "models": by_model, "days": dict(sorted(by_day.items())),
+        "tools": [{"tool": t["tool"], "calls": t["calls"], "fail_pct": _pct(t["fails"], t["calls"]), "blocked": t["blocked"],
+                   "avg_ms": round(t["ms"] / t["calls"]) if t["calls"] else 0} for t in tools],
+        "tool_agents": [{"agent": t["agent"], "calls": t["calls"], "fail_pct": _pct(t["fails"], t["calls"]), "blocked": t["blocked"]} for t in tool_agent],
+        "quality": quality, "efficiency": efficiency, "expensive_turns": expensive,
+        "estimated_usage_events": est, "usage_events": len(usage_rows),
+    }
+    rep["findings"] = findings(rep, turns, fb)
+    return rep
+
+
+def findings(rep: dict[str, Any], turns: list[sqlite3.Row], fb: list[sqlite3.Row]) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    ov, ld, q, ef = rep["overview"], rep["lead"], rep["quality"], rep["efficiency"]
+    n = ov["turns"]
+
+    def add(sev: str, fid: str, title: str, evidence: str, suggestion: str) -> None:
+        out.append({"severity": sev, "id": fid, "title": title, "evidence": evidence, "suggestion": suggestion})
+
+    if ld["inline_heavy_count"] >= 2 and n >= 5:
+        add("high", "inline-heavy", "The dispatcher does multi-step work itself",
+            f"{ld['inline_heavy_count']} of {n} turns had >= {INLINE_HEAVY_TOOLS} dispatcher tool calls and no delegation ({ld['inline_heavy_units']:.0f} units).",
+            "Route investigation/diagnosis/browser/doc/infra work to the specialists so the lead's context stays small; tighten the routing table in squad-dispatcher.md.")
+    if n >= 5 and ov["units"] > 50000 and ov["cache_hit"] < 0.6:
+        add("high", "low-cache", "Low prompt-cache hit rate", f"cache hit {ov['cache_hit']*100:.0f}% over {n} turns.",
+            "Keep the system prompt / tool list stable inside a session, avoid changing settings mid-session, check for MCP/plugin churn (see --lean).")
+    if n >= 5 and ef["avg_rereads_per_turn"] >= 2:
+        add("medium", "rereads", "Files are re-read within a turn", f"{ef['avg_rereads_per_turn']} repeated Read calls per turn on average.",
+            "Have agents read line ranges once and keep notes (BOARD.md / .ai/notes); check whether compaction or sub-agent hand-offs force re-reads.")
+    if n >= 5 and ef["turns_with_repeat_fail"] / n >= 0.1:
+        add("medium", "repeat-fail", "Same tool fails repeatedly in a turn", f"{ef['turns_with_repeat_fail']} of {n} turns repeated a failing tool call.",
+            "Add the failing command patterns to the agent prompts or guardrail messages so agents stop retrying the same call.")
+    for a in rep["agents"]:
+        if a["tools"] >= 10 and a["tool_fail_pct"] > 20:
+            add("medium", f"toolfail-{a['agent']}", f"{a['agent']} has a high tool failure rate", f"{a['tool_fail_pct']}% of {a['tools']} tool calls failed.",
+                "Inspect its failing tools (Operations tab) and fix prompt, permissions or environment.")
+    if q["blocked"] >= 5 and q["tool_calls"] and q["blocked"] / q["tool_calls"] > 0.05:
+        top = ", ".join(f"{b['agent']}/{b['tool']} x{b['n']}" for b in q["blocked_top"][:3])
+        add("high", "blocked", "Guardrail blocks are frequent", f"{q['blocked']} blocks ({_pct(q['blocked'], q['tool_calls'])}% of tool calls). Top: {top}.",
+            "Either the agent prompt asks for something the guardrail forbids (fix the prompt) or the rule is too strict (fix the rule); blocked retries waste tokens.")
+    if q["worker_runs"] >= 3 and q["failovers"] / q["worker_runs"] > 0.3:
+        add("high", "failover-rate", "Workers fall back to another provider often",
+            f"{q['failovers']} failovers across {q['worker_runs']} worker runs; providers were down {q['provider_down_events']}x ({q['provider_down_seconds']//60} min of cooldown).",
+            "Check GLM/Gemini quotas and auth; fallback to Claude spends Claude quota.")
+    if n >= 4 and ov["turns_interrupted"] / n >= 0.25:
+        add("medium", "interrupted", "Many turns end without a reply", f"{ov['turns_interrupted']} of {n} turns were interrupted or never finished.",
+            "Long or stuck turns: look for tool loops or runs without SubagentStop; consider smaller tasks.")
+    if ov["p90_duration_s"] > LONG_TURN_S and len(rep["expensive_turns"]) >= 3:
+        add("medium", "long-turns", "Turns are long", f"p90 turn duration {ov['p90_duration_s']/60:.1f} min (avg {ov['avg_duration_s']/60:.1f} min).",
+            "Delegate in parallel, split tasks, or check which phase dominates (Operations tab).")
+    if q["compactions"] >= 1 and n >= 5 and q["compactions"] / n >= 0.05:
+        add("medium", "compaction", "Frequent context compaction", f"{q['compactions']} compactions in {n} turns (avg context before: {q['avg_ctx_before_compact']//1000}k).",
+            "Compaction costs a full summarisation and loses detail: raise SQUAD_CTX_WINDOW or move bulky work to sub-agents.")
+    if n >= 8 and ov["units"] > 0:
+        top3 = sum(e["units"] for e in rep["expensive_turns"][:3])
+        if top3 / ov["units"] > 0.5:
+            add("medium", "concentration", "A few turns dominate cost", f"top 3 turns = {top3/ov['units']*100:.0f}% of units (ids {', '.join(str(e['id']) for e in rep['expensive_turns'][:3])}).",
+                "Inspect those turns first: they are where optimisation pays.")
+    opus = sum(v["units"] for m, v in rep["models"].items() if "opus" in m.lower())
+    claude = sum(v["units"] for m, v in rep["models"].items() if any(k in m.lower() for k in ("opus", "sonnet", "haiku")))
+    if claude > 50000 and opus / claude > 0.4:
+        add("medium", "opus-share", "Opus carries a large share of Claude usage", f"{opus/claude*100:.0f}% of Claude units are Opus.",
+            "Check that Tier 2 / oracle / reviewer are only used where needed, and that their briefs are compact.")
+    rated = ov["feedback_up"] + ov["feedback_down"]
+    if rated >= 3 and ov["feedback_down"] / rated >= 0.3:
+        bad = [str(r["turn_id"]) for r in fb if r["rating"] < 0][:5]
+        add("high", "feedback", "Negative feedback on recent turns", f"{ov['feedback_down']} thumbs-down of {rated} ratings (turn ids {', '.join(bad)}).",
+            "Open those turns (Metrics tab) and look at routing, tool failures and rework.")
+    if q["test_runs"] >= 5 and q["test_pass_pct"] < 70:
+        add("medium", "tests", "Test runs fail often", f"{q['test_pass_pct']}% of {q['test_runs']} detected test runs passed.",
+            "Agents may be iterating blindly: encourage the debugger first, or tighten the QA gate.")
+    if rep["usage_events"] and rep["estimated_usage_events"] / rep["usage_events"] > 0.5:
+        add("low", "estimates", "Most worker token numbers are estimates", f"{rep['estimated_usage_events']} of {rep['usage_events']} usage records are estimated.",
+            "The provider CLI did not report tokens; treat worker cost as indicative.")
+    if not out and n >= 5:
+        out.append({"severity": "info", "id": "none", "title": "No inefficiencies detected", "evidence": f"{n} turns analysed.", "suggestion": "Keep collecting data."})
+    order = {"high": 0, "medium": 1, "low": 2, "info": 3}
+    out.sort(key=lambda f: order.get(f["severity"], 9))
+    return out
+
+
+def render(rep: dict[str, Any]) -> str:
+    ov, q, ef = rep["overview"], rep["quality"], rep["efficiency"]
+    f = usage_mod.fmt_tokens
+    L = [f"Squad report - last {ov['days']} day(s)", ""]
+    L.append(f"Turns: {ov['turns']} (ok {ov['turns_ok']}, interrupted {ov['turns_interrupted']}) | avg {ov['avg_duration_s']:.0f}s, p50 {ov['p50_duration_s']:.0f}s, p90 {ov['p90_duration_s']:.0f}s")
+    L.append(f"Cost: {f(ov['units'])} units ({f(ov['units_per_turn'])}/turn) | cache hit {ov['cache_hit']*100:.0f}% | out {f(ov['tok_out'])} tokens | {ov['delegations_per_turn']} delegations/turn")
+    L.append(f"Feedback: +{ov['feedback_up']} / -{ov['feedback_down']}")
+    L.append(f"Efficiency: {ef['avg_tools_per_turn']} tools/turn, {ef['avg_rereads_per_turn']} re-reads/turn, {ef['turns_with_repeat_fail']} turns with repeated failures, {ef['long_turns']} long turns")
+    L.append(f"Quality: tool fail {q['tool_fail_pct']}% of {q['tool_calls']}, blocked {q['blocked']}, failovers {q['failovers']}/{q['worker_runs']} worker runs, "
+             f"tests pass {q['test_pass_pct']}% of {q['test_runs']}, compactions {q['compactions']}")
+    if rep["models"]:
+        L += ["", "Models (units):"] + [f"  {m:<30} {f(v['units']):>8}  in {f(v['in']+v['cw']):>7}  cache-read {f(v['cr']):>7}  out {f(v['out']):>7}" for m, v in sorted(rep["models"].items(), key=lambda kv: -kv[1]["units"])]
+    if rep["agents"]:
+        L += ["", "Agents:"] + [f"  {a['agent']:<22} {a['kind']:<8} runs {a['runs']:>3}  ok {a['success_pct']:>5}%  avg {a['avg_duration_s']:>6.0f}s  units {f(a['units']):>7}  tool-fail {a['tool_fail_pct']:>5}%  blocked {a['blocked']}" for a in rep["agents"]]
+    if rep["expensive_turns"]:
+        L += ["", "Most expensive turns:"] + [f"  #{e['id']} {e['repo']:<16} {f(e['units']):>8} units  {e['duration_s'] or 0:>6.0f}s  {e['tools']} tools  {e['delegations']} delegations" for e in rep["expensive_turns"]]
+    L += ["", "Findings:"]
+    if not rep["findings"]:
+        L.append("  (not enough data yet)")
+    for x in rep["findings"]:
+        L += [f"  [{x['severity'].upper()}] {x['title']}", f"      evidence:   {x['evidence']}", f"      suggestion: {x['suggestion']}"]
+    return "\n".join(L)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="claude-squad metrics report")
+    ap.add_argument("--days", type=int, default=7)
+    ap.add_argument("--repo", default="")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--backfill", action="store_true", help="import the existing detail logs into an empty ledger first")
+    a = ap.parse_args()
+    if a.backfill:
+        import telemetry  # type: ignore
+
+        print(f"backfilled {metrics.backfill(telemetry.TELEMETRY_DIR)} events")
+    rep = compute(a.days, a.repo)
+    print(json.dumps(rep, indent=2, default=str) if a.json else render(rep))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

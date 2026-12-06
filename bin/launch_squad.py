@@ -36,6 +36,11 @@ Cross-platform Inverted-Pyramid launcher & Git auto-syncer for claude-squad (Win
      folders only (e.g. SonarQube only for the reviewer, Azure only for the oracle, only inside one project group).
      Inline subagent MCP never enters the lead's context. `--no-profile` / SQUAD_NO_PROFILE=1 disables;
      `python3 server/profiles.py [dir]` shows what a folder would get.
+   - `claude-squad --report [--days N] [--repo NAME] [--json]` : metrics report (turns, cost, per-agent success/time, quality,
+                                         efficiency) + concrete improvement findings, from the content-free metrics ledger
+   - `claude-squad --logs [status|prune [--metrics-days N]]` : log sizes + policy / apply retention now
+     Logging policy: detail log (SQLite-free JSONL) masks secrets, rotates daily, keeps SQUAD_LOG_RETENTION_DAYS (7);
+     SQUAD_LOG_CONTENT=0 stores no prompts/replies/outputs; metrics.db keeps only numbers.
    - `claude-squad --providers [reset [glm|gemini]]` : worker provider health (quota/auth cooldowns) + reset
    - Worker fallback chain: GLM -> Gemini -> Claude (Sonnet; SQUAD_FALLBACK_MODEL) when a provider is out of quota /
      unauthenticated / rate-limited; the failed provider is skipped until its cooldown ends.
@@ -481,6 +486,14 @@ def main() -> int:
 
     if "--doctor" in raw_args:
         return subprocess.call([get_python_bin(), str(ORCH_ROOT / "install.py"), "--doctor"])
+
+    if "--report" in raw_args:
+        extra = [a for a in raw_args if a != "--report"]
+        return subprocess.call([get_python_bin(), str(ORCH_ROOT / "server" / "report.py"), *extra])
+
+    if "--logs" in raw_args:
+        extra = raw_args[raw_args.index("--logs") + 1:]
+        return subprocess.call([get_python_bin(), str(ORCH_ROOT / "server" / "logs.py"), *extra])
 
     if "--providers" in raw_args:
         extra = raw_args[raw_args.index("--providers") + 1:]

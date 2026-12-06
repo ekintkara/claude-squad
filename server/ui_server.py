@@ -4,6 +4,8 @@ Squad Mission Control: zero-dependency, local-only (127.0.0.1) live dashboard se
 
   GET /                -> ui/index.html
   GET /api/history?n=  -> last N telemetry events (JSON)
+  GET /api/metrics?days=&repo= -> report (overview, agents, quality, efficiency, findings)
+  GET/POST /api/feedback -> thumbs up/down per turn
   GET /api/providers   -> worker provider health (glm / gemini / claude) incl. cooldowns
   GET /api/usage?session=&task= -> token usage report (totals, by provider/model/agent/task, context gauges)
   GET /api/sessions    -> live claude-squad sessions (one per terminal / project)
@@ -32,13 +34,15 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import telemetry  # noqa: E402
 import usage  # noqa: E402
 import providers  # noqa: E402
+import metrics  # noqa: E402
+import report  # noqa: E402
 
 DEFAULT_PORT = 8765
 
 
 def read_history(limit: int) -> list[dict]:
     events: list[dict] = []
-    for f in (telemetry.TELEMETRY_DIR / "events.prev.jsonl", telemetry.EVENTS_FILE):
+    for f in telemetry.log_files():
         if not f.is_file():
             continue
         try:
@@ -138,6 +142,19 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, json.dumps(read_sessions()).encode("utf-8"), "application/json")
             return
 
+        if parsed.path == "/api/metrics":
+            q = parse_qs(parsed.query)
+            try:
+                days = max(1, min(int(q.get("days", ["7"])[0]), 365))
+            except ValueError:
+                days = 7
+            self._send(200, json.dumps(report.compute(days, q.get("repo", [""])[0]), default=str).encode("utf-8"), "application/json")
+            return
+
+        if parsed.path == "/api/feedback":
+            self._send(200, json.dumps(metrics.feedback_map()).encode("utf-8"), "application/json")
+            return
+
         if parsed.path == "/api/providers":
             self._send(200, json.dumps(providers.status()).encode("utf-8"), "application/json")
             return
@@ -157,6 +174,23 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         self._send(404, b"not found", "text/plain")
+
+    def do_POST(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        if parsed.path != "/api/feedback":
+            self._send(404, b"not found", "text/plain")
+            return
+        origin = self.headers.get("Origin") or ""
+        if origin and urlparse(origin).hostname not in ("127.0.0.1", "localhost"):  # no cross-site posts to the local dashboard
+            self._send(403, b"forbidden", "text/plain")
+            return
+        try:
+            n = min(int(self.headers.get("Content-Length") or 0), 4096)
+            body = json.loads(self.rfile.read(n) or b"{}")
+            ok = metrics.add_feedback(int(body["turn"]), int(body["rating"]), str(body.get("note") or ""))
+        except Exception:
+            ok = False
+        self._send(200 if ok else 400, json.dumps({"ok": ok}).encode("utf-8"), "application/json")
 
     def _stream_events(self) -> None:
         self.send_response(200)

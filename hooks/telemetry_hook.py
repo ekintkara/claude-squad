@@ -36,20 +36,25 @@ def _short(tool_input: dict) -> str:
     return ""
 
 
+def _clip(text: str) -> str:
+    """Head + tail: command output summaries (test totals, errors) are at the END."""
+    return text if len(text) <= 600 else text[:150] + " ... " + text[-440:]
+
+
 def _preview(resp) -> str:
     if resp is None:
         return ""
     if isinstance(resp, str):
-        return resp[:600]
+        return _clip(resp)
     if isinstance(resp, dict):
         for key in ("stdout", "content", "output", "filePath", "file_path"):
             val = resp.get(key)
             if isinstance(val, str) and val:
-                return val[:600]
+                return _clip(val)
     try:
-        return json.dumps(resp, ensure_ascii=False)[:600]
+        return _clip(json.dumps(resp, ensure_ascii=False))
     except Exception:
-        return str(resp)[:600]
+        return _clip(str(resp))
 
 
 def _emit_usage(telemetry, payload: dict, agent: str, cwd: str, slug: str, sub_agent: str = "") -> None:

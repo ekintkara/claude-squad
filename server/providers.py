@@ -138,15 +138,19 @@ def mark_down(provider: str, reason: str, seconds: int, detail: str = "", exact:
             return
         st[provider] = {"until": until, "reason": reason, "detail": detail, "since": round(time.time(), 1), "fails": fails}
         _save(st)
+    telemetry.emit_event("provider", "squad-mcp", "", status="warn", headline=f"{provider} {reason}: cooldown {int(seconds)}s",
+                         payload={"provider": provider, "reason": reason, "seconds": int(seconds), "fails": fails})
 
 
 def mark_ok(provider: str) -> None:
     """A real worker run succeeded on this provider: forget past failures (recovery is automatic and complete)."""
     with _LOCK:
         st = _load()
-        if provider in st:
-            st.pop(provider)
+        had = st.pop(provider, None)
+        if had is not None:
             _save(st)
+    if had is not None:
+        telemetry.emit_event("provider", "squad-mcp", "", status="ok", headline=f"{provider} available again", payload={"provider": provider})
 
 
 def is_down(provider: str) -> dict[str, Any] | None:
