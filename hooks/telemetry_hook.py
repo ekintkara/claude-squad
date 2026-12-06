@@ -126,6 +126,50 @@ def _is_external_session(payload: dict) -> bool:
     return bool(mine and theirs and mine != theirs)
 
 
+EXTERNAL = "external-claude"
+
+
+def _handle_external(payload: dict) -> None:
+    """A skill/script started its own Claude session (e.g. an Opus planning phase via `claude -p`) from the squad
+    session's Bash tool. It is not a squad persona, so it must not look like one: it gets its own `external-claude`
+    lane in the dashboard (start / tool calls / end, plus its tokens) instead of chat bubbles under the dispatcher."""
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "server"))
+    import telemetry  # type: ignore
+
+    event = payload.get("hook_event_name", "")
+    cwd = payload.get("cwd") or os.getcwd()
+    slug = os.environ.get("SQUAD_TASK_SLUG", "")
+    sid = str(payload.get("session_id") or "")[:8]
+    if event == "UserPromptSubmit":
+        text = str(payload.get("prompt") or "").strip()
+        first = next((ln.strip("# ").strip() for ln in text.splitlines() if ln.strip()), "external session")
+        telemetry.emit_event("ext_start", EXTERNAL, "", repo=cwd, task_slug=slug, status="working", headline=first[:140],
+                             payload={"text": text[:MAX_TEXT], "session": sid})
+    elif event == "Stop":
+        text = str(payload.get("last_assistant_message") or "").strip()
+        telemetry.emit_event("ext_end", EXTERNAL, "", repo=cwd, task_slug=slug, status="ok", headline=(text[:200] or "(finished)"),
+                             payload={"text": text[:MAX_TEXT], "session": sid})
+        _emit_usage(telemetry, payload, EXTERNAL, cwd, slug)
+    elif event == "SubagentStop":
+        _emit_usage(telemetry, payload, EXTERNAL, cwd, slug, sub_agent=str(payload.get("agent_type") or ""))
+    elif event == "PreToolUse":
+        name = str(payload.get("tool_name") or "")
+        if name:
+            short = _short(payload.get("tool_input") or {})
+            telemetry.emit_event("tool_use", EXTERNAL, "tools", repo=cwd, task_slug=slug, status="ok",
+                                 headline=f"{name}: {short}" if short else name,
+                                 payload={"tool_use_id": payload.get("tool_use_id", ""), "session": sid})
+    elif event in ("PostToolUse", "PostToolUseFailure"):
+        failed = event == "PostToolUseFailure"
+        resp = payload.get("tool_response")
+        if not failed and isinstance(resp, dict) and (resp.get("is_error") or resp.get("error")):
+            failed = True
+        out = str(payload.get("error") or "")[:600] if failed and payload.get("error") else _preview(resp)
+        telemetry.emit_event("tool_done", EXTERNAL, "tools", repo=cwd, task_slug=slug, status="fail" if failed else "ok",
+                             headline=str(payload.get("tool_name") or ""),
+                             payload={"tool_use_id": payload.get("tool_use_id", ""), "duration_ms": payload.get("duration_ms"), "output": out})
+
+
 def main() -> int:
     try:
         sys.stdin.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
@@ -137,14 +181,7 @@ def main() -> int:
     try:
         payload = json.loads(sys.stdin.read() or "{}")
         if _is_external_session(payload):
-            # A skill/script started its own Claude session from the squad session. Keep it out of the chat/tool feed
-            # (it is not a squad persona) but still count its tokens, under its own label.
-            if payload.get("hook_event_name") in ("Stop", "SubagentStop"):
-                sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "server"))
-                import telemetry  # type: ignore
-
-                _emit_usage(telemetry, payload, "external-claude", payload.get("cwd") or os.getcwd(), os.environ.get("SQUAD_TASK_SLUG", ""),
-                            sub_agent=str(payload.get("agent_type") or ""))
+            _handle_external(payload)
             return 0
         sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "server"))
         import telemetry  # type: ignore

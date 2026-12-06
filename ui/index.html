@@ -342,6 +342,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       <span><i style="background:var(--gemini)"></i>Gemini</span>
       <span><i style="background:var(--glm)"></i>GLM</span>
       <span><i style="background:var(--hub)"></i><span data-i18n="legend_hub">squad-mcp hub</span></span>
+      <span><i style="background:#d9c46a"></i><span data-i18n="legend_ext">external session (skill)</span></span>
     </div>
   </section>
 
@@ -399,6 +400,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       ty_failover: "failover", ty_result: "result", ty_tool_use: "tool use", ty_chat: "chat",
       d_prompt: "prompt", d_plan: "plan", d_stdout_tail: "stdout tail", d_stderr_tail: "stderr tail", d_payload: "payload", d_meta: "meta", d_output: "output",
       al_blocked: "Guardrail blocked: ", al_failover: "Failover: ", lang_next: "TR", al_compact: "Context compacted: ", ty_compact: "compact",
+      legend_ext: "external session (skill)", ext_sub: "skill session", ty_ext_start: "external start", ty_ext_end: "external end", d_text: "text",
       prov_aria: "Worker providers", prov_ok: "ok", prov_down: "down", prov_quota: "quota", prov_auth: "auth", prov_rate_limit: "rate limit", prov_fallback: "fallback → Claude",
       tab_tokens: "Tokens", k_units: "units", units_hint: "Relative cost units (input 1 · cache write 1.25 · cache read 0.1 · output 5)",
       tok_total: "Total units", tok_cache: "Cache hit", tok_out: "Output tokens", tok_compacts: "Compactions", tok_in: "input", tok_cr: "cache read", tok_cw: "cache write",
@@ -429,6 +431,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       ty_failover: "yedeğe geçiş", ty_result: "sonuç", ty_tool_use: "araç kullanımı", ty_chat: "sohbet",
       d_prompt: "görev metni (prompt)", d_plan: "plan", d_stdout_tail: "çıktı sonu", d_stderr_tail: "hata çıktısı", d_payload: "yük", d_meta: "meta", d_output: "çıktı",
       al_blocked: "Guardrail engelledi: ", al_failover: "Yedeğe geçildi: ", lang_next: "EN", al_compact: "Bağlam sıkıştırıldı: ", ty_compact: "sıkıştırma",
+      legend_ext: "harici oturum (skill)", ext_sub: "skill oturumu", ty_ext_start: "harici oturum başladı", ty_ext_end: "harici oturum bitti", d_text: "metin",
       prov_aria: "İşçi sağlayıcıları", prov_ok: "tamam", prov_down: "devre dışı", prov_quota: "kota", prov_auth: "yetki", prov_rate_limit: "hız sınırı", prov_fallback: "yedek → Claude",
       tab_tokens: "Token", k_units: "birim", units_hint: "Göreli maliyet birimi (girdi 1 · cache yazma 1,25 · cache okuma 0,1 · çıktı 5)",
       tok_total: "Toplam birim", tok_cache: "Cache isabeti", tok_out: "Çıktı token'ı", tok_compacts: "Sıkıştırma", tok_in: "girdi", tok_cr: "cache okuma", tok_cw: "cache yazma",
@@ -448,7 +451,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
 
   var MAX_DOM = 1500;
   var REDUCED = window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
-  var C = {claude: "#e2a977", gemini: "#8cb4f6", glm: "#62d0c1", mcp: "#b9a2f4", user: "#9aa3b8", tools: "#9aa3b8"};
+  var C = {claude: "#e2a977", gemini: "#8cb4f6", glm: "#62d0c1", mcp: "#b9a2f4", user: "#9aa3b8", tools: "#9aa3b8", ext: "#d9c46a"};
 
   /* ---------- topology ---------- */
   var NW = 168, NH = 48;
@@ -463,6 +466,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     "core-implementer":     {x: 780, y: 204, label: "core-implementer",     kind: "glm",    sub: "GLM",        icon: "i-code"},
     "ui-specialist":        {x: 780, y: 360, label: "ui-specialist",        kind: "gemini", sub: "Gemini",     icon: "i-code"},
     "qa-engineer":          {x: 780, y: 476, label: "qa-engineer",          kind: "glm",    sub: "GLM",        icon: "i-shield"},
+    "external-claude":      {x: 500, y: 130, w: 140, label: "external-claude",      kind: "ext",    sub: "skill session", icon: "i-term"},
     "tools":                {x: 500, y: 470, w: 104, label: "tools",                kind: "tools",  sub: "fs · shell", icon: "i-wrench"}
   };
   var EDGES = [
@@ -472,12 +476,14 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     ["squad-dispatcher","squad-mcp"],["architect-lead","squad-mcp"],
     ["squad-mcp","repo-cartographer"],["squad-mcp","core-implementer"],
     ["squad-mcp","ui-specialist"],["squad-mcp","qa-engineer"],
-    ["squad-mcp","tools"]
+    ["squad-mcp","tools"],
+    ["squad-dispatcher","external-claude",null,"dash"]
   ];
   var WORKERS = {"repo-cartographer":1,"core-implementer":1,"ui-specialist":1,"qa-engineer":1};
   var LEADS = {"squad-dispatcher":1,"architect-lead":1};
-  var DIM_UNTIL_SEEN = {"architect-lead":1,"oracle-architect":1,"adversarial-reviewer":1};
-  var ROSTER_ORDER = ["squad-dispatcher","architect-lead","oracle-architect","adversarial-reviewer","repo-cartographer","core-implementer","ui-specialist","qa-engineer"];
+  var DIM_UNTIL_SEEN = {"architect-lead":1,"oracle-architect":1,"adversarial-reviewer":1,"external-claude":1};
+  var EXT = "external-claude";
+  var ROSTER_ORDER = ["squad-dispatcher","architect-lead","oracle-architect","adversarial-reviewer","repo-cartographer","core-implementer","ui-specialist","qa-engineer","external-claude"];
 
   var svg = document.getElementById("svg");
   var edgeEls = {}, nodeEls = {}, adj = {}, i18nSvg = [];
@@ -504,8 +510,9 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
   EDGES.forEach(function (e) {
     var a = NODES[e[0]], b = NODES[e[1]];
     var d = "M" + a.x + "," + a.y + (e[2] ? " Q" + e[2][0] + "," + e[2][1] + " " : " L") + b.x + "," + b.y;
-    var line = mk("path", {d: d, "class": "edge" + (e[1] === "tools" ? " dash" : "")}, gEdges);
-    line._from = e[0]; line._dash = e[1] === "tools";
+    var isDash = e[1] === "tools" || e[3] === "dash";
+    var line = mk("path", {d: d, "class": "edge" + (isDash ? " dash" : "")}, gEdges);
+    line._from = e[0]; line._dash = isDash;
     edgeEls[ekey(e[0], e[1])] = line;
     (adj[e[0]] = adj[e[0]] || []).push(e[1]);
     (adj[e[1]] = adj[e[1]] || []).push(e[0]);
@@ -527,6 +534,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     var ptext = mk("text", {x: 0, y: 3}, pill, "");
     var now = mk("text", {x: 0, y: NH / 2 + 15, "class": "now"}, inner, "");
     if (id === "user") { i18nSvg.push([sub, "operator"]); i18nSvg.push([nm, "you"]); }
+    if (id === "external-claude") i18nSvg.push([sub, "ext_sub"]);
     nodeEls[id] = {g: g, sub: sub, base: n.sub, seen: !DIM_UNTIL_SEEN[id], pillRect: prect, pillText: ptext, now: now, ns: "", fo: false};
   });
 
@@ -707,7 +715,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
   });
 
   /* ---------- rendering ---------- */
-  var PRIMARY = ["prompt", "plan", "stdout_tail", "stderr_tail"];
+  var PRIMARY = ["prompt", "plan", "text", "stdout_tail", "stderr_tail"];
   function fmtVal(v) { if (typeof v === "string") return v; try { return JSON.stringify(v, null, 2); } catch (e) { return String(v); } }
 
   function buildDetail(ev) {
@@ -718,7 +726,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
         box.appendChild(el("pre", "", fmtVal(p[k])));
       }
     });
-    Object.keys(p).forEach(function (k) { if (PRIMARY.indexOf(k) < 0 && k !== "text") { rest[k] = p[k]; has = true; } });
+    Object.keys(p).forEach(function (k) { if (PRIMARY.indexOf(k) < 0) { rest[k] = p[k]; has = true; } });
     if (has) { box.appendChild(el("h4", "", t("d_payload"))); box.appendChild(el("pre", "", fmtVal(rest))); }
     box.appendChild(el("h4", "", t("d_meta")));
     box.appendChild(el("pre", "", fmtVal({id: ev.id, pid: ev.pid, repo: ev.repo_path || ev.repo, task: ev.task, model: ev.model, status: ev.status})));
@@ -880,13 +888,15 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
         a = A(ev.from); a.fo = true; a.model = ev.model || a.model; a.now = ev.headline; a.ts = ts;
         if (a.status !== "working") { a.status = "working"; a.since = ts; } break;
       case "result": a = A(ev.from); a.ts = ts; break;
+      case "ext_start": a = A(ev.from); a.status = "working"; a.since = ts; a.ts = ts; a.now = ev.headline; a.tools = 0; break;
+      case "ext_end": a = A(ev.from); a.status = "done"; a.ts = ts; a.now = ""; break;
       case "tool_use":
         a = A(ev.from); a.tools++; a.now = ev.headline; a.ts = ts;
         if (!WORKERS[ev.from] && a.status !== "working") { if (a.status !== "thinking") a.since = ts; a.status = "working"; }
         break;
       case "tool_done":
         a = A(ev.from); a.ts = ts;
-        if (!WORKERS[ev.from] && a.status === "working") a.status = a.turn ? "thinking" : "done";
+        if (!WORKERS[ev.from] && ev.from !== EXT && a.status === "working") a.status = a.turn ? "thinking" : "done";
         break;
     }
   }
@@ -1092,6 +1102,8 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       if (NODES[from]) animatePacket("squad-mcp", from, "#f2b45c", "warn");
       return;
     }
+    if (ev.type === "ext_start") { animatePacket("squad-dispatcher", EXT, hue(EXT)); return; }
+    if (ev.type === "ext_end") { animatePacket(EXT, "squad-dispatcher", hue(EXT)); return; }
     if (ev.type === "compact") { alertBanner("info", t("al_compact") + (ev.headline || "")); return; }
     if (!NODES[from]) return;
     if (!to || !NODES[to]) { pulse(from, "flash", 500); return; }
