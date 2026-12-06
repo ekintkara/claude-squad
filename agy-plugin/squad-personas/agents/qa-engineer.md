@@ -3,7 +3,7 @@ name: qa-engineer
 description: >-
   Dedicated QA & Regression Test Engineer fallback on Gemini 4 when Z.ai GLM 5.4
   is rate-limited, or for large-context test verification.
-model: pro
+model: flash
 mainAgent: true
 subagent: true
 commandExecutionPolicy: sandbox

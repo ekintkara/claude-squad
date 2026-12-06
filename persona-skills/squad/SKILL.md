@@ -20,10 +20,13 @@ To avoid sequential waiting without sacrificing quality, **lock interfaces/contr
   - `frontend-*` slices -> `persona: "ui-specialist"` (`Gemini 4`)
   - `contract-tests` slice -> `persona: "qa-engineer"` (`tests/**` — writes unit/regression tests against the locked contract **in parallel** with implementation instead of waiting!)
 
-## Step 3: Parallel Wave Execution (`dispatch_parallel_wave`)
+## Step 3: Parallel Wave Execution (`dispatch_parallel_wave`) & Gemini 4 Tier Selection
 - Call `mcp__squad-orchestrator__dispatch_parallel_wave` with all independent slices in ONE call!
-  - Set `isolate_worktrees: true` if multiple slices run compiled language builds concurrently (e.g. `.NET`, Rust, Go) that would lock `obj/` or `target/`.
-  - Leave `engine: "auto"` so slices spread simultaneously across **Z.ai GLM 5.4** and **Gemini Pro (Gemini 4)** for 2x–4x wall-clock speedup and zero single-provider rate-limit bottlenecks.
+- Set `complexity` (`"fast" | "standard" | "deep"`) on each slice so the right Gemini 4 model family (`Hydrogen`, `Neon`, `Carbon`) and effort (`medium`, `high`, `xhigh`) is selected without wasting Carbon quota or wall-clock time:
+  - **`"fast"`**: Boilerplate/DTOs, pure test suite runs, structural file scans (`Hydrogen Medium/High` or `Neon Medium`).
+  - **`"standard"` (default)**: Normal business logic, contract-locked slices, regression test authoring, standard UI components (`Hydrogen High` for Cartographer, `Neon High` for Implementer/QA/Context-Enrich, `Carbon Medium` for UI Specialist).
+  - **`"deep"`**: Complex algorithms/concurrency, intricate design-system/stateful UI, multi-failure root-cause triage (`Carbon High` for UI/Implementer, `Neon XHigh` for QA). Note: Retries after a QA failure automatically escalate `standard` -> `deep`!
+- Set `isolate_worktrees: true` if multiple slices run compiled language builds concurrently (e.g. `.NET`, Rust, Go) that would lock `obj/` or `target/`.
 
 ## Step 4: Unified Verification & Opus Gate
 - After the parallel wave lands, run ONE unified verification pass (`delegate_qa` with the full test command, or `run_e2e: true` if UI changed) + `collect_review_bundle`.

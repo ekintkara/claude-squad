@@ -22,7 +22,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Initialize local .ai/ context & negative constraints for Squad Orchestrator.")
     parser.add_argument("path", nargs="?", default=".", help="Target repository directory (default: current directory)")
     parser.add_argument("--bootstrap", action="store_true", help="Run Gemini 4 (repo-cartographer) immediately to populate PROJECT_CONTEXT.md & NEGATIVE_CONSTRAINTS.md")
-    parser.add_argument("--model", default="gemini-4-carbon-high", help="Gemini 4 model for --bootstrap (default: gemini-4-carbon-high)")
+    parser.add_argument("--complexity", choices=["fast", "standard", "deep"], default="standard", help="Effort/tier profile (default: standard -> gemini-4-hydrogen-high)")
+    parser.add_argument("--model", default="", help="Optional explicit Gemini 4 model override")
     parser.add_argument("--notes", default="", help="Optional focus notes for Repo Cartographer")
     args = parser.parse_args()
 
@@ -31,10 +32,12 @@ def main() -> int:
     print(f"[ai-init] Initialized {ai_dir} (hidden via .git/info/exclude)")
 
     if args.bootstrap:
-        print(f"[ai-init] Running Gemini 4 repo-cartographer ({args.model}) on {repo_root} ...")
+        resolved = squad_mcp.resolve_gemini_model("repo-cartographer", args.complexity, args.model)
+        print(f"[ai-init] Running Gemini 4 repo-cartographer ({resolved}) on {repo_root} ...")
         res = squad_mcp.tool_bootstrap_project_context(
             {
                 "workspace_dir": str(repo_root),
+                "complexity": args.complexity,
                 "gemini_model": args.model,
                 "focus_notes": args.notes,
             }

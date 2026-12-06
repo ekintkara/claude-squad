@@ -68,6 +68,59 @@ AGY_BIN = _resolve_bin(
 SCHEMAS_DIR = ORCH_ROOT / "schemas"
 TEMPLATES_DIR = ORCH_ROOT / "templates"
 
+# Persona x Complexity -> Exact Gemini 4 Tier (Hydrogen / Neon / Carbon) & Effort (medium / high / xhigh)
+GEMINI_MODEL_MATRIX: dict[str, dict[str, str]] = {
+    # Fast 1M+ context scanning uses Hydrogen; deep architectural/domain mapping uses Neon
+    "repo-cartographer": {
+        "fast": "gemini-4-hydrogen-medium",
+        "standard": "gemini-4-hydrogen-high",
+        "deep": "gemini-4-neon-high",
+    },
+    # Domain context enrichment (/context-enrich) needs code comprehension + synthesis
+    "context-enricher": {
+        "fast": "gemini-4-hydrogen-high",
+        "standard": "gemini-4-neon-high",
+        "deep": "gemini-4-carbon-medium",
+    },
+    # Frontend/UI craft benefits directly from Carbon's layout/design/state precision
+    "ui-specialist": {
+        "fast": "gemini-4-neon-medium",
+        "standard": "gemini-4-carbon-medium",
+        "deep": "gemini-4-carbon-high",
+    },
+    # Contract-locked implementation (01-plan.md already designed by Opus 5.5):
+    # Neon-High is fast & accurate for standard slices; Carbon-High reserved for hard algorithms/refactoring
+    "core-implementer": {
+        "fast": "gemini-4-hydrogen-high",
+        "standard": "gemini-4-neon-high",
+        "deep": "gemini-4-carbon-high",
+    },
+    # QA test authoring & verification: Neon-High standard, Neon-XHigh on deep/retry triage, Hydrogen-Medium for pure test runs
+    "qa-engineer": {
+        "fast": "gemini-4-hydrogen-medium",
+        "standard": "gemini-4-neon-high",
+        "deep": "gemini-4-neon-xhigh",
+    },
+}
+
+
+def resolve_gemini_model(
+    persona: str,
+    complexity: str = "standard",
+    explicit_model: str | None = None,
+    retry_attempt: int = 0,
+) -> str:
+    if explicit_model and explicit_model.strip():
+        return explicit_model.strip()
+    comp = (complexity or "standard").strip().lower()
+    if comp not in ("fast", "standard", "deep"):
+        comp = "standard"
+    # Automatically escalate effort from standard -> deep when retrying after a failed test cycle!
+    if retry_attempt >= 1 and comp == "standard":
+        comp = "deep"
+    persona_map = GEMINI_MODEL_MATRIX.get(persona, GEMINI_MODEL_MATRIX["core-implementer"])
+    return persona_map[comp]
+
 
 def ensure_git_exclude(repo_root: pathlib.Path) -> None:
     """Keep .ai/ strictly local via .git/info/exclude without polluting tracked .gitignore."""
@@ -608,7 +661,8 @@ def _run_single_slice(
     )
 
     before = git_changed_paths(work_dir)
-    gemini_model = slice_spec.get("gemini_model") or "gemini-4-carbon-high"
+    complexity = slice_spec.get("complexity") or "standard"
+    gemini_model = resolve_gemini_model(persona, complexity, slice_spec.get("gemini_model"))
     glm_model = slice_spec.get("glm_model") or "zai-coding-plan/glm-5.4"
 
     gemini_cmd = [
@@ -795,7 +849,8 @@ def tool_enrich_context_directory(args: dict[str, Any]) -> dict[str, Any]:
         str(p.relative_to(repo_root)) for p in abs_target.rglob("*") if p.is_file()
     )
     topics: list[dict[str, Any]] = args["topics"]
-    gemini_model = args.get("gemini_model") or "gemini-4-carbon-high"
+    complexity = args.get("complexity") or "standard"
+    gemini_model = resolve_gemini_model("context-enricher", complexity, args.get("gemini_model"))
     hindsight_notes = args.get("hindsight_notes") or ""
 
     def _generate_topic(topic: dict[str, Any]) -> dict[str, Any]:
@@ -860,7 +915,8 @@ def tool_enrich_context_directory(args: dict[str, Any]) -> dict[str, Any]:
 def tool_bootstrap_project_context(args: dict[str, Any]) -> dict[str, Any]:
     repo_root = find_repo_root_real(args["workspace_dir"])
     ai_dir = ensure_ai_dirs(repo_root)
-    gemini_model = args.get("gemini_model") or "gemini-4-carbon-high"
+    complexity = args.get("complexity") or "standard"
+    gemini_model = resolve_gemini_model("repo-cartographer", complexity, args.get("gemini_model"))
     focus_notes = args.get("focus_notes") or ""
 
     before = git_changed_paths(repo_root)
@@ -1001,7 +1057,13 @@ def tool_delegate_implementer(args: dict[str, Any]) -> dict[str, Any]:
             "hindsight": {"enabled": False},
         }
     })
-    gemini_fallback_model = args.get("fallback_gemini_model") or "gemini-4-carbon-high"
+    complexity = args.get("complexity") or "standard"
+    gemini_fallback_model = resolve_gemini_model(
+        "core-implementer",
+        complexity,
+        args.get("fallback_gemini_model"),
+        retry_attempt=state.get("fix_attempts", 0),
+    )
     schema_path = str(SCHEMAS_DIR / "impl-result.schema.json")
     gemini_fallback_cmd = [
         AGY_BIN,
@@ -1060,7 +1122,14 @@ def tool_delegate_ui_specialist(args: dict[str, Any]) -> dict[str, Any]:
     if not (task_dir / "01-plan.md").is_file():
         return {"status": "error", "error": f"Missing .ai/specs/{slug}/01-plan.md. Call init_task_contract first."}
 
-    gemini_model = args.get("gemini_model") or "gemini-4-carbon-high"
+    state = _load_task_state(task_dir)
+    complexity = args.get("complexity") or "standard"
+    gemini_model = resolve_gemini_model(
+        "ui-specialist",
+        complexity,
+        args.get("gemini_model"),
+        retry_attempt=state.get("fix_attempts", 0),
+    )
     instruction = args["instruction"]
     schema_path = str(SCHEMAS_DIR / "impl-result.schema.json")
 
@@ -1090,7 +1159,6 @@ def tool_delegate_ui_specialist(args: dict[str, Any]) -> dict[str, Any]:
         parsed["status"] = "blocked"
 
     (task_dir / "02-ui-summary.json").write_text(json.dumps(parsed, indent=2), encoding="utf-8")
-    state = _load_task_state(task_dir)
     state["history"].append(
         {"step": "ui-specialist", "model": gemini_model, "duration_sec": res["duration_sec"], "rc": res["returncode"]}
     )
@@ -1151,7 +1219,14 @@ def tool_delegate_qa(args: dict[str, Any]) -> dict[str, Any]:
             "hindsight": {"enabled": False},
         }
     })
-    gemini_fallback_model = args.get("fallback_gemini_model") or "gemini-4-carbon-high"
+    state = _load_task_state(task_dir)
+    complexity = args.get("complexity") or "standard"
+    gemini_fallback_model = resolve_gemini_model(
+        "qa-engineer",
+        complexity,
+        args.get("fallback_gemini_model"),
+        retry_attempt=state.get("fix_attempts", 0),
+    )
     qa_schema_path = str(SCHEMAS_DIR / "qa-report.schema.json")
     gemini_qa_fallback_cmd = [
         AGY_BIN,
@@ -1180,7 +1255,6 @@ def tool_delegate_qa(args: dict[str, Any]) -> dict[str, Any]:
 
     (task_dir / "03-qa-report.json").write_text(json.dumps(parsed, indent=2), encoding="utf-8")
 
-    state = _load_task_state(task_dir)
     if parsed.get("verdict") == "fail":
         state["fix_attempts"] = state.get("fix_attempts", 0) + 1
     state["history"].append(
@@ -1277,7 +1351,13 @@ TOOLS_SPEC = [
                             "forbidden_paths": {"type": "array", "items": {"type": "string"}},
                             "instruction": {"type": "string"},
                             "engine": {"type": "string", "enum": ["auto", "glm", "gemini"], "default": "auto"},
-                            "gemini_model": {"type": "string", "default": "gemini-4-carbon-high"},
+                            "complexity": {
+                                "type": "string",
+                                "enum": ["fast", "standard", "deep"],
+                                "default": "standard",
+                                "description": "Selects optimal Gemini 4 tier & effort (Hydrogen / Neon / Carbon + medium/high/xhigh) for this slice.",
+                            },
+                            "gemini_model": {"type": "string", "description": "Optional explicit override; omit to use persona x complexity matrix."},
                             "run_e2e": {"type": "boolean", "default": False},
                         },
                     },
@@ -1295,7 +1375,8 @@ TOOLS_SPEC = [
                 "workspace_dir": {"type": "string"},
                 "target_dir": {"type": "string", "description": "Relative or absolute path to the user's context folder inside the repo (e.g. 'context' or 'docs/architecture')."},
                 "hindsight_notes": {"type": "string", "description": "Key historical decisions retrieved by Opus 5.5 from Hindsight memory to embed into domain docs."},
-                "gemini_model": {"type": "string", "default": "gemini-4-carbon-high"},
+                "complexity": {"type": "string", "enum": ["fast", "standard", "deep"], "default": "standard"},
+                "gemini_model": {"type": "string", "description": "Optional override (defaults to gemini-4-neon-high for standard, gemini-4-carbon-medium for deep)."},
                 "topics": {
                     "type": "array",
                     "items": {
@@ -1320,7 +1401,8 @@ TOOLS_SPEC = [
             "properties": {
                 "workspace_dir": {"type": "string", "description": "Absolute path to the project repository."},
                 "focus_notes": {"type": "string", "description": "Optional areas or rules to emphasize."},
-                "gemini_model": {"type": "string", "default": "gemini-4-carbon-high"},
+                "complexity": {"type": "string", "enum": ["fast", "standard", "deep"], "default": "standard"},
+                "gemini_model": {"type": "string", "description": "Optional override (defaults to gemini-4-hydrogen-high for fast 1M+ scanning)."},
             },
         },
     },
@@ -1350,6 +1432,7 @@ TOOLS_SPEC = [
                 "workspace_dir": {"type": "string"},
                 "task_slug": {"type": "string"},
                 "instruction": {"type": "string", "description": "Focused slice instruction referencing 01-plan.md."},
+                "complexity": {"type": "string", "enum": ["fast", "standard", "deep"], "default": "standard"},
                 "glm_model": {"type": "string", "default": "zai-coding-plan/glm-5.4"},
             },
         },
@@ -1364,7 +1447,8 @@ TOOLS_SPEC = [
                 "workspace_dir": {"type": "string"},
                 "task_slug": {"type": "string"},
                 "instruction": {"type": "string"},
-                "gemini_model": {"type": "string", "default": "gemini-4-carbon-high"},
+                "complexity": {"type": "string", "enum": ["fast", "standard", "deep"], "default": "standard"},
+                "gemini_model": {"type": "string", "description": "Optional override (defaults to gemini-4-carbon-medium for standard UI, gemini-4-carbon-high for deep)."},
             },
         },
     },
@@ -1380,6 +1464,7 @@ TOOLS_SPEC = [
                 "instruction": {"type": "string"},
                 "test_command": {"type": "string", "description": "Exact test runner command (e.g. 'dotnet test', 'pytest', 'npm test')."},
                 "run_e2e": {"type": "boolean", "default": False},
+                "complexity": {"type": "string", "enum": ["fast", "standard", "deep"], "default": "standard"},
                 "glm_model": {"type": "string", "default": "zai-coding-plan/glm-5.4"},
             },
         },

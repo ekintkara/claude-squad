@@ -41,8 +41,22 @@ claude-squad
 | Persona | Motor & Model | Açık MCP'ler | Açık Skill'ler | Fiziksel `guardrail.py` Kilidi |
 | :--- | :--- | :--- | :--- | :--- |
 | **`architect-lead`** | Claude Code (`Opus 5.5`) | `squad-orchestrator`, `hindsight`, `sequentialthinking`, `augmentcode`, `azure` | `squad`, `squad-orchestration`, `context-enrich`, `hindsight-coding-agent` | `src/` ve `tests/` içine doğrudan kod yazamaz; işi kontratla alt personolara dağıtır |
-| **`repo-cartographer`** | `agy` (`Gemini 4`) | İzole (`inheritMcp: false`) | `context-cartographer` | Yalnızca `.ai/context/**` veya hedef context klasörüne yazar; `src/` koduna dokunamaz |
-| **`core-implementer`** | OpenCode (`GLM 5.4` $\rightarrow$ *Gemini 4 failover*) | `context7`, `sequentialthinking` | `surgical-implementation`, `caveman` | Yalnızca `01-scope.json` `allowed_paths` içine yazabilir; test `skip` eklemesi blokludur |
-| **`ui-specialist`** | `agy` (`Gemini 4`) | İzole (`inheritMcp: false`) | `ui-craft` | Yalnızca frontend dosyalarında çalışır; `.cs`, `.sql`, `.tf` gibi backend dosyaları blokludur |
-| **`qa-engineer`** | OpenCode (`GLM 5.4` $\rightarrow$ *Gemini 4 failover*) | `context7` + *(E2E'de)* `Playwright` | `tdd-qa-gate`, `playwright-cli` | Uygulama kodunu (`src/**`) **kesinlikle değiştiremez**; sadece test yazar ve raporlar |
+| **`repo-cartographer`** | `agy` (`gemini-4-hydrogen-high`) | İzole (`inheritMcp: false`) | `context-cartographer` | Yalnızca `.ai/context/**` veya hedef context klasörüne yazar; `src/` koduna dokunamaz |
+| **`core-implementer`** | OpenCode (`GLM 5.4` $\rightarrow$ *`gemini-4-neon-high` / `carbon-high`*) | `context7`, `sequentialthinking` | `surgical-implementation`, `caveman` | Yalnızca `01-scope.json` `allowed_paths` içine yazabilir; test `skip` eklemesi blokludur |
+| **`ui-specialist`** | `agy` (`gemini-4-carbon-medium` / `carbon-high`) | İzole (`inheritMcp: false`) | `ui-craft` | Yalnızca frontend dosyalarında çalışır; `.cs`, `.sql`, `.tf` gibi backend dosyaları blokludur |
+| **`qa-engineer`** | OpenCode (`GLM 5.4` $\rightarrow$ *`gemini-4-neon-high` / `neon-xhigh`*) | `context7` + *(E2E'de)* `Playwright` | `tdd-qa-gate`, `playwright-cli` | Uygulama kodunu (`src/**`) **kesinlikle değiştiremez**; sadece test yazar ve raporlar |
 | **`adversarial-reviewer`** | Claude Code (`Opus 5.5`) | `sonarqube`, `augmentcode`, `hindsight` | `diff-security-audit` | %100 salt-okunur denetçi |
+
+---
+
+## Gemini 4 Model Ailesi (`Hydrogen` / `Neon` / `Carbon`) ve Efor Matrisi
+
+Gemini 4'ün 3 model ailesi ve efor seviyeleri (`medium`, `high`, `xhigh`) tek tip sabitlenmez; her personanın iş karakterine ve `Opus 5.5`'in belirlediği dilim zorluğuna (`fast` / `standard` / `deep`) göre otomatik seçilir *(ayrıca bir test turu başarısız olursa bir sonraki denemede efor otomatik olarak `standard` $\rightarrow$ `deep` seviyesine yükseltilir)*:
+
+| Persona / Görev | `fast` (Hızlı / Rutin) | `standard` (Varsayılan Optimum) | `deep` (Zor / Kritik / Retry) | Seçim Mantığı |
+| :--- | :--- | :--- | :--- | :--- |
+| **`repo-cartographer`** *(Yapısal Repo Tarama)* | `gemini-4-hydrogen-medium` | **`gemini-4-hydrogen-high`** | `gemini-4-neon-high` | Yüzlerce dosyayı 1M+ context ile okurken hız darboğazını önler, Carbon kotasını yakmaz |
+| **`/context-enrich`** *(Domain Dökümanı Üretimi)* | `gemini-4-hydrogen-high` | **`gemini-4-neon-high`** | `gemini-4-carbon-medium` | İş kurallarını koddan çıkarırken hız ve sentez dengesini korur |
+| **`ui-specialist`** *(Frontend / React / CSS)* | `gemini-4-neon-medium` | **`gemini-4-carbon-medium`** | `gemini-4-carbon-high` | Görsel düzen, CSS ve state kalitesinde Carbon en yüksek başarıyı verir |
+| **`core-implementer`** *(Paralel Gemini Dilimi / GLM Failover)* | `gemini-4-hydrogen-high` | **`gemini-4-neon-high`** | `gemini-4-carbon-high` | Kontrat zaten Opus 5.5 tarafından kilitlendiği için standart dilimlerde Neon-High çok hızlıdır; ağır algoritmalarda Carbon-High devreye girer |
+| **`qa-engineer`** *(Test Yazımı & Hata Triage)* | `gemini-4-hydrogen-medium` *(sadece koşum)* | **`gemini-4-neon-high`** | `gemini-4-neon-xhigh` | Regresyon testi yazımında Neon-High hızlıdır; karmaşık hata kök neden analizinde `neon-xhigh` derin muhakeme açar |

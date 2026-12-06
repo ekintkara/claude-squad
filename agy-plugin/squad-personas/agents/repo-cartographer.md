@@ -4,7 +4,7 @@ description: >-
   Large-context (1M+ token) codebase mapper powered by Gemini 4. Scans repository
   architecture, build/test pipelines, and rules to author or refresh .ai/context/
   documents without modifying source code.
-model: pro
+model: flash
 mainAgent: true
 subagent: true
 commandExecutionPolicy: sandbox
