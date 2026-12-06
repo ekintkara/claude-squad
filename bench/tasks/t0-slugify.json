@@ -1,0 +1,9 @@
+{
+  "id": "t0-slugify",
+  "tier": 0,
+  "fixture": "strutil",
+  "prompt": "Add a slugify(s) function to strutil.py so every test in tests/test_strutil.py passes. Do not edit the tests.",
+  "allowed_paths": ["strutil.py"],
+  "check": ["python3", "-m", "unittest", "discover", "-q"],
+  "needs_workers": false
+}

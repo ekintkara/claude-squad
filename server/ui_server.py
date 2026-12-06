@@ -4,6 +4,7 @@ Squad Mission Control: zero-dependency, local-only (127.0.0.1) live dashboard se
 
   GET /                -> ui/index.html
   GET /api/history?n=  -> last N telemetry events (JSON)
+  GET /api/usage?session=&task= -> token usage report (totals, by provider/model/agent/task, context gauges)
   GET /api/sessions    -> live claude-squad sessions (one per terminal / project)
   GET /events          -> Server-Sent Events stream tailing events.jsonl in real time
 
@@ -28,6 +29,7 @@ ORCH_ROOT = pathlib.Path(__file__).resolve().parent.parent
 UI_FILE = ORCH_ROOT / "ui" / "index.html"
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import telemetry  # noqa: E402
+import usage  # noqa: E402
 
 DEFAULT_PORT = 8765
 
@@ -41,7 +43,7 @@ def read_history(limit: int) -> list[dict]:
             with open(f, "r", encoding="utf-8", errors="replace") as fh:
                 for line in fh:
                     line = line.strip()
-                    if line:
+                    if line and '"type": "usage"' not in line:  # usage is served by /api/usage
                         try:
                             events.append(json.loads(line))
                         except Exception:
@@ -132,6 +134,16 @@ class Handler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/sessions":
             self._send(200, json.dumps(read_sessions()).encode("utf-8"), "application/json")
+            return
+
+        if parsed.path == "/api/usage":
+            q = parse_qs(parsed.query)
+            rep = usage.summarize(
+                usage.load_events(telemetry.TELEMETRY_DIR),
+                session_path=q.get("session", [""])[0],
+                task=q.get("task", [""])[0],
+            )
+            self._send(200, json.dumps(rep).encode("utf-8"), "application/json")
             return
 
         if parsed.path == "/events":

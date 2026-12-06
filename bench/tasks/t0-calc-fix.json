@@ -1,0 +1,9 @@
+{
+  "id": "t0-calc-fix",
+  "tier": 0,
+  "fixture": "calc",
+  "prompt": "The tests in tests/test_calc.py fail. Fix calc.py so all tests pass. Do not edit the tests.",
+  "allowed_paths": ["calc.py"],
+  "check": ["python3", "-m", "unittest", "discover", "-q"],
+  "needs_workers": false
+}

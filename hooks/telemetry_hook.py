@@ -3,11 +3,14 @@
 Squad Mission Control telemetry hook (observe-only, never blocks, 0 LLM tokens).
 
 Registered by install.py for: UserPromptSubmit, PreToolUse (tools the guardrail does not already
-report), PostToolUse, PostToolUseFailure, Stop, SubagentStop. Emits events to the live dashboard:
+report), PostToolUse, PostToolUseFailure, Stop, SubagentStop, SessionStart. Emits events to the live dashboard:
 
   chat       user -> persona (prompt)  /  persona -> user (final assistant message)
   tool_use   unguarded tools (Grep, Glob, Task, MCP...) so the operations view is complete
   tool_done  completion / failure / duration of any tool call (matched by payload.tool_use_id)
+  usage      token usage delta since the last Stop (read from the Claude transcript, de-duplicated by message id),
+             incl. context size vs the compaction threshold (SQUAD_CTX_WINDOW / SQUAD_COMPACT_AT set by the launcher)
+  compact    emitted when a session restarts after auto/manual compaction (SessionStart source=compact)
 
 Only active inside claude-squad sessions (SQUAD_ACTIVE_PERSONA set). Always exits 0.
 """
@@ -49,6 +52,71 @@ def _preview(resp) -> str:
         return str(resp)[:600]
 
 
+def _emit_usage(telemetry, payload: dict, agent: str, cwd: str, slug: str, sub_agent: str = "") -> None:
+    """Emit one `usage` event per (model, thread) delta found in the main + subagent transcripts.
+
+    Safe under concurrent async hooks: one global lock around read-modify-write, atomic state writes, message ids
+    shared across sessions (resume/fork copies are not re-counted). If the lock cannot be taken we skip: whoever holds
+    it consumes everything up to now and the next Stop picks up the rest."""
+    import usage  # type: ignore
+
+    tpath = str(payload.get("transcript_path") or "")
+    sid = str(payload.get("session_id") or "")
+    if not tpath or not sid:
+        return
+    state_dir = pathlib.Path(os.environ.get("SQUAD_USAGE_STATE_DIR") or (telemetry.TELEMETRY_DIR / "usage-state"))
+    state_dir.mkdir(parents=True, exist_ok=True)
+    sf = state_dir / (sid.replace("/", "_") + ".json")
+    idf = state_dir / "ids.json"
+
+    files: list[tuple[str, bool, str]] = [(tpath, False, agent)]
+    atp = str(payload.get("agent_transcript_path") or "")
+    if atp:
+        files.append((atp, True, sub_agent or "subagent"))
+    subdir = pathlib.Path(tpath).parent / sid / "subagents"
+    if subdir.is_dir():
+        known = {f[0] for f in files}
+        for f in sorted(subdir.glob("agent-*.jsonl")):
+            if str(f) not in known:
+                aid = str(payload.get("agent_id") or "")
+                label = (sub_agent or "subagent") if (aid and aid in f.name) else "subagent"
+                files.append((str(f), True, label))
+
+    window = int(os.environ.get("SQUAD_CTX_WINDOW") or 0)
+    compact_at = int(os.environ.get("SQUAD_COMPACT_AT") or 0)
+    with usage.StateLock(state_dir / ".lock") as lk:
+        if lk is None:
+            return
+        try:
+            state = json.loads(sf.read_text(encoding="utf-8")) if sf.is_file() else {}
+            ids = json.loads(idf.read_text(encoding="utf-8")) if idf.is_file() else {}
+        except Exception:
+            return  # unreadable state: never re-count history
+        offsets = dict(state.get("offsets", {}))
+        last_ctx = int(state.get("last_ctx", 0))
+        out_events = []
+        for fpath, is_sub, who in files:
+            recs, new_off = usage.read_transcript_delta(fpath, int(offsets.get(fpath, 0)), ids, force_sidechain=is_sub)
+            offsets[fpath] = new_off
+            for r in recs:
+                name = (who if is_sub else agent) if not r["sidechain"] else (who if is_sub else (sub_agent or "subagent"))
+                if r["ctx"]:
+                    last_ctx = r["ctx"]
+                out_events.append((name, r))
+        usage.atomic_write_json(idf, usage.prune_ids(ids))
+        usage.atomic_write_json(sf, {"offsets": offsets, "last_ctx": last_ctx})
+    for name, r in out_events:
+        p = {k: r[k] for k in ("in", "cw", "cr", "out", "think", "turns")}
+        p["units"] = usage.units(r)
+        p["source"] = "transcript"
+        if r["ctx"]:
+            p.update({"ctx": r["ctx"], "window": window, "compact_at": compact_at})
+        total_in = r["in"] + r["cw"] + r["cr"]
+        telemetry.emit_event("usage", name, "", repo=cwd, task_slug=slug, model=r["model"], status="info",
+                             headline=f"in {usage.fmt_tokens(total_in)} (cache {usage.fmt_tokens(r['cr'])}) · out {usage.fmt_tokens(r['out'])}",
+                             payload=p)
+
+
 def main() -> int:
     try:
         sys.stdin.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
@@ -77,11 +145,27 @@ def main() -> int:
             if text.strip():
                 telemetry.emit_event("chat", persona, "user", repo=cwd, task_slug=slug, status="ok",
                                      headline=text.strip()[:300], payload={"text": text[:MAX_TEXT]})
+            _emit_usage(telemetry, payload, persona, cwd, slug)
         elif event == "SubagentStop":
             text = str(payload.get("last_assistant_message") or "")
             sub = str(payload.get("agent_type") or "subagent")
             telemetry.emit_event("chat", sub, persona, repo=cwd, task_slug=slug, status="ok",
                                  headline=(text.strip()[:300] or "(finished)"), payload={"text": text[:MAX_TEXT]})
+            _emit_usage(telemetry, payload, persona, cwd, slug, sub_agent=sub)
+        elif event == "SessionStart":
+            if str(payload.get("source") or "") == "compact":
+                before = 0
+                try:  # context size just before compaction = real trigger point (validates the configured threshold)
+                    sd = pathlib.Path(os.environ.get("SQUAD_USAGE_STATE_DIR") or (telemetry.TELEMETRY_DIR / "usage-state"))
+                    sf = sd / (str(payload.get("session_id") or "").replace("/", "_") + ".json")
+                    before = int(json.loads(sf.read_text(encoding="utf-8")).get("last_ctx", 0)) if sf.is_file() else 0
+                except Exception:
+                    pass
+                telemetry.emit_event("compact", persona, "", repo=cwd, task_slug=slug, status="info",
+                                     headline="context compacted" + (f" (was {before // 1000}k)" if before else ""),
+                                     payload={"trigger": "compact", "ctx_before": before,
+                                              "window": int(os.environ.get("SQUAD_CTX_WINDOW") or 0),
+                                              "compact_at": int(os.environ.get("SQUAD_COMPACT_AT") or 0)})
         elif event == "PreToolUse":
             name = str(payload.get("tool_name") or "")
             if name and name not in GUARDED:

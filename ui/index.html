@@ -239,6 +239,36 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
 .ops-only .tl{margin-left:0}
 .ops-only .tl-wrap .detail{margin-left:0}
 
+/* tokens */
+.tokens{flex:1;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:14px}
+.tcards{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
+.tcard{background:var(--s2);border:1px solid var(--line);border-radius:var(--r);padding:9px 12px}
+.tcard b{display:block;font:650 18px var(--mono);color:var(--txt)}
+.tcard span{color:var(--mute);font-size:11.5px}
+.tcard small{display:block;color:var(--faint);font-size:11px;margin-top:1px}
+.tsec h4{margin:0 0 7px;font-size:10.5px;letter-spacing:.09em;text-transform:uppercase;color:var(--faint);font-weight:600}
+.stack{display:flex;height:10px;border-radius:99px;overflow:hidden;background:var(--s3)}
+.stack i{display:block;height:100%;transition:width .5s var(--ease)}
+.slegend{display:flex;flex-wrap:wrap;gap:4px 14px;margin-top:7px;font-size:11.5px;color:var(--mute)}
+.slegend i{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:5px}
+.trow{display:grid;grid-template-columns:minmax(90px,1fr) 1.6fr;gap:2px 10px;align-items:center;padding:5px 0;font-size:12px}
+.trow .tn{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--txt)}
+.trow .tb{height:6px;border-radius:99px;background:var(--s3);overflow:hidden}
+.trow .tb i{display:block;height:100%;background:var(--work);border-radius:99px;transition:width .5s var(--ease)}
+.trow .tv{grid-column:1/-1;font:11px var(--mono);color:var(--faint);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gauge{margin:4px 0 10px}
+.gauge .gl{display:flex;justify-content:space-between;gap:8px;font-size:12px;margin-bottom:4px}
+.gauge .gl span:last-child{font-family:var(--mono);color:var(--mute)}
+.gauge .gb{position:relative;height:10px;border-radius:99px;background:var(--s3);overflow:hidden}
+.gauge .gb i{display:block;height:100%;border-radius:99px;background:var(--ok);transition:width .5s var(--ease),background .3s}
+.gauge .gb i.warn{background:var(--warn)} .gauge .gb i.hot{background:var(--fail)}
+.gauge small{color:var(--faint);font-size:11px}
+.cbar{height:4px;border-radius:99px;background:var(--s3);overflow:hidden;margin-top:3px}
+.cbar i{display:block;height:100%;background:var(--ok);transition:width .5s var(--ease)}
+.cbar i.warn{background:var(--warn)} .cbar i.hot{background:var(--fail)}
+.alert.info{background:rgba(22,32,52,.94);border-color:rgba(122,167,247,.45);color:var(--work)}
+.note{color:var(--faint);font-size:11.5px}
+
 /* ---------- responsive ---------- */
 @media (max-width:1180px){.shell{grid-template-columns:minmax(0,1fr) minmax(360px,420px)} aside{grid-column:1/-1;border-right:0;border-bottom:1px solid var(--line);flex-direction:row;flex-wrap:wrap;overflow:visible} aside>section{flex:1 1 320px} #sessions{max-height:none;flex-direction:row;flex-wrap:wrap} .sess{min-width:200px} #roster{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr))}}
 @media (max-width:820px){body{overflow:auto;display:block} .shell{display:flex;flex-direction:column} .stage{height:420px} .convo{height:75vh;border-left:0;border-top:1px solid var(--line)} .kpis{margin-left:0}}
@@ -275,6 +305,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
   <button class="btn" id="b-lang" type="button" aria-label="Language / Dil"><svg class="i"><use href="#i-globe"/></svg><span id="langlbl">EN</span></button>
   <div class="kpis" role="group" data-i18n-aria="kpis_aria" aria-label="Live counters">
     <div class="kpi"><b id="s-ev">0</b><span data-i18n="k_events">events</span></div>
+    <div class="kpi" id="k-units" data-i18n-title="units_hint" title="Relative cost units"><b id="s-units">0</b><span data-i18n="k_units">units</span></div>
     <div class="kpi k-live" id="k-act"><b id="s-act">0</b><span data-i18n="k_active">active workers</span></div>
     <div class="kpi k-fo" id="k-fo"><b id="s-fo">0</b><span data-i18n="k_fo">failovers</span></div>
     <div class="kpi k-bl" id="k-bl"><b id="s-bl">0</b><span data-i18n="k_bl">blocked</span></div>
@@ -314,14 +345,16 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       <button class="tab" role="tab" data-tab="chat" aria-selected="false"><span data-i18n="tab_chat">Chat</span><small id="n-chat">0</small></button>
       <button class="tab" role="tab" data-tab="agents" aria-selected="false"><span data-i18n="tab_agents">Agents</span><small id="n-agents">0</small></button>
       <button class="tab" role="tab" data-tab="ops" aria-selected="false"><span data-i18n="tab_ops">Operations</span><small id="n-ops">0</small></button>
+      <button class="tab" role="tab" data-tab="tokens" aria-selected="false"><span data-i18n="tab_tokens">Tokens</span></button>
     </div>
-    <div class="tools">
+    <div class="tools" id="toolsbar">
       <select id="f-repo" data-i18n-aria="repo_aria" aria-label="Filter by repo"><option value="" data-i18n="all_repos">All repos</option></select>
       <select id="f-task" data-i18n-aria="task_aria" aria-label="Filter by task"><option value="" data-i18n="all_tasks">All tasks</option></select>
       <input type="search" id="f-q" data-i18n-ph="search" placeholder="Search…" data-i18n-aria="search_aria" aria-label="Search events">
       <button class="btn" id="b-tools" aria-pressed="true" data-i18n-title="tool_title" title="Show or hide tool call rows"><svg class="i"><use href="#i-wrench"/></svg><span data-i18n="tool_calls">Tool calls</span></button>
       <button class="btn" id="b-clear" data-i18n-title="clear_title" title="Clear the view (data on disk is kept)"><svg class="i"><use href="#i-trash"/></svg><span data-i18n="clear">Clear</span></button>
     </div>
+    <div id="tokens" class="tokens" style="display:none"></div>
     <div id="feed" aria-live="off">
       <div class="empty" id="empty"><svg class="i"><use href="#i-chat"/></svg><div><span data-i18n="empty1">Waiting for events.</span><br><span data-i18n="empty2">Start a session with</span> <code>claude-squad</code> <span data-i18n="empty3">and the conversation appears here.</span></div></div>
       <div class="empty" id="none" style="display:none"><span data-i18n="none_here">Nothing in this view yet.</span></div>
@@ -358,7 +391,12 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       ty_dispatch: "dispatch", ty_contract: "contract", ty_worker_start: "worker start", ty_worker_end: "worker end",
       ty_failover: "failover", ty_result: "result", ty_tool_use: "tool use", ty_chat: "chat",
       d_prompt: "prompt", d_plan: "plan", d_stdout_tail: "stdout tail", d_stderr_tail: "stderr tail", d_payload: "payload", d_meta: "meta", d_output: "output",
-      al_blocked: "Guardrail blocked: ", al_failover: "Failover: ", lang_next: "TR",
+      al_blocked: "Guardrail blocked: ", al_failover: "Failover: ", lang_next: "TR", al_compact: "Context compacted: ", ty_compact: "compact",
+      tab_tokens: "Tokens", k_units: "units", units_hint: "Relative cost units (input 1 · cache write 1.25 · cache read 0.1 · output 5)",
+      tok_total: "Total units", tok_cache: "Cache hit", tok_out: "Output tokens", tok_compacts: "Compactions", tok_in: "input", tok_cr: "cache read", tok_cw: "cache write",
+      tok_provider: "By provider", tok_model: "By model", tok_agent: "By agent", tok_task: "By task", tok_context: "Context vs compaction line",
+      tok_est: "{0} worker run(s) are estimates (provider reported no tokens)", tok_none: "No usage data yet — it appears after a turn finishes.",
+      thinking: "thinking", ctx_short: "ctx", tok_ctx_line: "{0} / compact at {1}", tok_window: "window {0}", tok_compacts_n: "{0} compaction(s)", tok_no_line: "threshold unknown",
       typing: "{0} is working…", more: "Show more", less: "Show less"
     },
     tr: {
@@ -382,7 +420,12 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       ty_dispatch: "görev gönderimi", ty_contract: "sözleşme", ty_worker_start: "işçi başladı", ty_worker_end: "işçi bitti",
       ty_failover: "yedeğe geçiş", ty_result: "sonuç", ty_tool_use: "araç kullanımı", ty_chat: "sohbet",
       d_prompt: "görev metni (prompt)", d_plan: "plan", d_stdout_tail: "çıktı sonu", d_stderr_tail: "hata çıktısı", d_payload: "yük", d_meta: "meta", d_output: "çıktı",
-      al_blocked: "Guardrail engelledi: ", al_failover: "Yedeğe geçildi: ", lang_next: "EN",
+      al_blocked: "Guardrail engelledi: ", al_failover: "Yedeğe geçildi: ", lang_next: "EN", al_compact: "Bağlam sıkıştırıldı: ", ty_compact: "sıkıştırma",
+      tab_tokens: "Token", k_units: "birim", units_hint: "Göreli maliyet birimi (girdi 1 · cache yazma 1,25 · cache okuma 0,1 · çıktı 5)",
+      tok_total: "Toplam birim", tok_cache: "Cache isabeti", tok_out: "Çıktı token'ı", tok_compacts: "Sıkıştırma", tok_in: "girdi", tok_cr: "cache okuma", tok_cw: "cache yazma",
+      tok_provider: "Sağlayıcıya göre", tok_model: "Modele göre", tok_agent: "Ajana göre", tok_task: "Göreve göre", tok_context: "Bağlam / sıkıştırma çizgisi",
+      tok_est: "{0} işçi çalışması tahmini (sağlayıcı token bildirmedi)", tok_none: "Henüz kullanım verisi yok — bir tur bitince görünür.",
+      thinking: "düşünme", ctx_short: "bağlam", tok_ctx_line: "{0} / {1}'da sıkıştırılır", tok_window: "pencere {0}", tok_compacts_n: "{0} sıkıştırma", tok_no_line: "eşik bilinmiyor",
       typing: "{0} çalışıyor…", more: "Devamını göster", less: "Daha az göster"
     }
   };
@@ -599,12 +642,12 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     var r = norm(ev.repo_path), s = norm(sp);
     return r === s || r.indexOf(s + "/") === 0;
   }
-  function passes(ev) {
+  function passes(ev, ignoreTab) {
     if (selSession && !inSession(ev, selSession)) return false;
     if (fRepo.value && ev.repo !== fRepo.value) return false;
     if (fTask.value && ev.task !== fTask.value) return false;
-    if (tab !== "all" && cat(ev) !== tab) return false;
-    if (tab === "all" && !showTools && ev.type === "tool_use") return false;
+    if (!ignoreTab && tab !== "all" && cat(ev) !== tab) return false;
+    if ((ignoreTab || tab === "all") && !showTools && ev.type === "tool_use") return false;
     var q = fQ.value.trim().toLowerCase();
     if (q) {
       var hay = [ev.from, ev.to, ev.type, ev.headline, ev.model, ev.task].join(" ").toLowerCase();
@@ -625,8 +668,8 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       d.el.style.display = ok ? "" : "none";
       if (ok) shown++;
     });
-    $("shown").textContent = t("shown", shown);
-    elNone.style.display = (dom.length && !shown) ? "" : "none";
+    $("shown").textContent = tab === "tokens" ? "" : t("shown", shown);
+    elNone.style.display = (dom.length && !shown && tab !== "tokens") ? "" : "none";
     updateTabCounts();
     scheduleView();
   }
@@ -645,7 +688,12 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     b.addEventListener("click", function () {
       tab = b.getAttribute("data-tab");
       Array.prototype.forEach.call(document.querySelectorAll(".tab"), function (x) { x.setAttribute("aria-selected", String(x === b)); });
-      applyFilters(); feed.scrollTop = feed.scrollHeight;
+      var tk = tab === "tokens";
+      $("tokens").style.display = tk ? "" : "none";
+      feed.style.display = tk ? "none" : "";
+      $("toolsbar").style.display = tk ? "none" : "";
+      if (tk) { renderTokens(); fetchUsage(); }
+      applyFilters(); if (!tk) feed.scrollTop = feed.scrollHeight;
     });
   });
 
@@ -985,8 +1033,8 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     shownTimer = setTimeout(function () {
       shownTimer = null; var n = 0;
       dom.forEach(function (d) { if (d.el.style.display !== "none") n++; });
-      $("shown").textContent = t("shown", n);
-      elNone.style.display = (dom.length && !n) ? "" : "none";
+      $("shown").textContent = tab === "tokens" ? "" : t("shown", n);
+      elNone.style.display = (dom.length && !n && tab !== "tokens") ? "" : "none";
       updateTabCounts();
     }, 200);
   }
@@ -994,6 +1042,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
   function ingest(ev, live) {
     if (!ev || !ev.id || seenIds[ev.id]) return;
     seenIds[ev.id] = 1;
+    if (ev.type === "usage") { if (live) scheduleUsage(); return; }  // accounted for by /api/usage, not shown in the feed
     lastSeen.push(ev); if (lastSeen.length > 3000) lastSeen.shift();
     counts.ev++;
     addOpt(fRepo, ev.repo, repos); addOpt(fTask, ev.task, tasks);
@@ -1013,7 +1062,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     while (dom.length > MAX_DOM) { var old = dom.shift(); if (old.el.parentNode) old.el.parentNode.removeChild(old.el); }
     if (sticky) feed.scrollTop = feed.scrollHeight;
 
-    if (live && passes(ev)) animate(ev);
+    if (live && passes(ev, true)) animate(ev);
     scheduleView(); updateStats(); scheduleShown();
   }
 
@@ -1034,6 +1083,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       if (NODES[from]) animatePacket("squad-mcp", from, "#f2b45c", "warn");
       return;
     }
+    if (ev.type === "compact") { alertBanner("info", t("al_compact") + (ev.headline || "")); return; }
     if (!NODES[from]) return;
     if (!to || !NODES[to]) { pulse(from, "flash", 500); return; }
     var bad = ev.status === "fail" || ev.status === "blocked";
@@ -1069,23 +1119,126 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     $("shown").textContent = t("shown", 0); updateTabCounts();
   });
 
+  /* ---------- token usage ---------- */
+  var usageScoped = null, usageAll = null, usageTimer = null;
+  function fmtTok(n) {
+    n = Number(n) || 0;
+    if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + "k";
+    return String(Math.round(n));
+  }
+  var usageSeq = 0;
+  function fetchUsage() {
+    var scope = selSession, seq = ++usageSeq;
+    var q = scope ? "?session=" + encodeURIComponent(scope) : "";
+    fetch("/api/usage" + q, {cache: "no-store"}).then(function (r) { if (!r.ok) throw new Error("usage"); return r.json(); }).then(function (rep) {
+      if (seq !== usageSeq) return;                 // a newer request superseded this one
+      usageScoped = rep;
+      if (!scope) usageAll = rep;
+      setKpi("s-units", fmtTok(rep.total.units));
+      if (tab === "tokens") renderTokens();
+      if (scope) return fetch("/api/usage", {cache: "no-store"}).then(function (r) { return r.json(); }).then(function (a) { usageAll = a; });
+    }).then(function () { renderSessions(); }).catch(function () { if (tab === "tokens") renderTokens(); });
+  }
+  function scheduleUsage() { if (!usageTimer) usageTimer = setTimeout(function () { usageTimer = null; fetchUsage(); }, 600); }
+  setInterval(fetchUsage, 5000);
+
+  var PROV_COLOR = {"claude-opus": "#e2a977", "claude-sonnet": "#f2cfa9", "gemini": "#8cb4f6", "glm": "#62d0c1", "other": "#9aa3b8"};
+  function tcard(label, value, sub) {
+    var c = el("div", "tcard"); c.appendChild(el("b", "", value)); c.appendChild(el("span", "", label));
+    if (sub) c.appendChild(el("small", "", sub));
+    return c;
+  }
+  function tsection(title) { var s = el("div", "tsec"); s.appendChild(el("h4", "", title)); return s; }
+  function tableRows(sec, obj) {
+    var rows = Object.keys(obj).map(function (k) { return [k, obj[k]]; }).sort(function (a, b) { return b[1].units - a[1].units; }).slice(0, 10);
+    var max = rows.length ? rows[0][1].units || 1 : 1;
+    rows.forEach(function (r) {
+      var row = el("div", "trow"), n = el("div", "tn", r[0]); n.title = r[0]; row.appendChild(n);
+      var b = el("div", "tb"), f = el("i"); f.style.width = Math.max(2, (r[1].units / max) * 100) + "%"; b.appendChild(f); row.appendChild(b);
+      row.appendChild(el("div", "tv", fmtTok(r[1].units) + " · " + t("tok_in") + " " + fmtTok(r[1].in + r[1].cw) + " · " + t("tok_cr") + " " + fmtTok(r[1].cr) + " · " + t("tok_out") + " " + fmtTok(r[1].out)));
+      sec.appendChild(row);
+    });
+  }
+  function gaugeEl(name, c) {
+    var g = el("div", "gauge"), gl = el("div", "gl");
+    gl.appendChild(el("span", "", name));
+    gl.appendChild(el("span", "", c.compact_at ? t("tok_ctx_line", fmtTok(c.ctx)).replace("{1}", fmtTok(c.compact_at)) : fmtTok(c.ctx)));
+    g.appendChild(gl);
+    var gb = el("div", "gb"), f = el("i");
+    var pct = c.compact_at ? Math.min(100, c.ctx / c.compact_at * 100) : (c.window ? Math.min(100, c.ctx / c.window * 100) : 0);
+    f.style.width = pct + "%"; f.className = pct >= 90 ? "hot" : pct >= 70 ? "warn" : "";
+    gb.appendChild(f); g.appendChild(gb);
+    var bits = [];
+    if (c.window) bits.push(t("tok_window", fmtTok(c.window))); else bits.push(t("tok_no_line"));
+    if (c.compacts) bits.push(t("tok_compacts_n", c.compacts));
+    g.appendChild(el("small", "", bits.join(" · ")));
+    return g;
+  }
+  function renderTokens() {
+    var box = $("tokens"), rep = usageScoped;
+    box.textContent = "";
+    if (!rep || !rep.total.calls) { box.appendChild(el("div", "empty", t("tok_none"))); return; }
+    var tt = rep.total, cards = el("div", "tcards");
+    cards.appendChild(tcard(t("tok_total"), fmtTok(tt.units), t("tok_in") + " " + fmtTok(tt.in + tt.cw) + " · " + t("tok_cr") + " " + fmtTok(tt.cr)));
+    cards.appendChild(tcard(t("tok_cache"), Math.round(rep.cache_hit * 100) + "%", t("tok_cw") + " " + fmtTok(tt.cw)));
+    cards.appendChild(tcard(t("tok_out"), fmtTok(tt.out), tt.think ? t("thinking") + " " + fmtTok(tt.think) : ""));
+    cards.appendChild(tcard(t("tok_compacts"), String(rep.compacts)));
+    box.appendChild(cards);
+
+    var ctxKeys = Object.keys(rep.context).filter(function (k) { return rep.context[k].ctx; });
+    if (ctxKeys.length) {
+      var sc = tsection(t("tok_context"));
+      ctxKeys.forEach(function (k) { sc.appendChild(gaugeEl(k.split("/").filter(Boolean).pop() || k, rep.context[k])); });
+      box.appendChild(sc);
+    }
+    var sp = tsection(t("tok_provider")), tot = Object.keys(rep.by_provider).reduce(function (a, k) { return a + rep.by_provider[k].units; }, 0) || 1;
+    var st = el("div", "stack"), lg = el("div", "slegend");
+    Object.keys(rep.by_provider).sort(function (a, b) { return rep.by_provider[b].units - rep.by_provider[a].units; }).forEach(function (k) {
+      var u = rep.by_provider[k].units, i = el("i"); i.style.width = (u / tot * 100) + "%"; i.style.background = PROV_COLOR[k] || PROV_COLOR.other; i.title = k; st.appendChild(i);
+      var li = el("span"); var dot = el("i"); dot.style.background = PROV_COLOR[k] || PROV_COLOR.other; li.appendChild(dot);
+      li.appendChild(document.createTextNode(k + " " + Math.round(u / tot * 100) + "% (" + fmtTok(u) + ")")); lg.appendChild(li);
+    });
+    sp.appendChild(st); sp.appendChild(lg); box.appendChild(sp);
+    [["tok_model", "by_model"], ["tok_agent", "by_agent"], ["tok_task", "by_task"]].forEach(function (d) {
+      if (!Object.keys(rep[d[1]]).length) return;
+      var sec = tsection(t(d[0])); tableRows(sec, rep[d[1]]); box.appendChild(sec);
+    });
+    if (rep.estimated_events) box.appendChild(el("div", "note", t("tok_est", rep.estimated_events)));
+  }
+
   /* ---------- sessions ---------- */
   function fmtAge(sec) { return fmtDur(sec); }
-  function sessCard(title, l1, l2, state, pressed, onclick, tip) {
+  function sessCard(title, l1, l2, state, pressed, onclick, tip, ctxInfo) {
     var b = el("button", "sess " + state);
     b.type = "button"; b.setAttribute("aria-pressed", String(pressed)); if (tip) b.title = tip;
     var nm = el("div", "nm"); nm.appendChild(el("i", "led")); nm.appendChild(el("span", "", title)); b.appendChild(nm);
     var m1 = el("div", "meta"); m1.appendChild(el("span", "", l1[0])); m1.appendChild(el("span", "state", l1[1])); b.appendChild(m1);
     b.appendChild(el("div", "meta m2", l2));
+    if (ctxInfo && ctxInfo.ctx) {
+      var line = ctxInfo.compact_at ? ctxInfo.ctx / ctxInfo.compact_at : (ctxInfo.window ? ctxInfo.ctx / ctxInfo.window : 0);
+      b.appendChild(el("div", "meta m2", t("ctx_short") + " " + fmtTok(ctxInfo.ctx) + (ctxInfo.compact_at ? " / " + fmtTok(ctxInfo.compact_at) : "")));
+      var cb = el("div", "cbar"), ci = el("i"); ci.style.width = Math.min(100, line * 100) + "%";
+      ci.className = line >= .9 ? "hot" : line >= .7 ? "warn" : ""; cb.appendChild(ci); b.appendChild(cb);
+    }
     b.addEventListener("click", onclick);
     return b;
+  }
+  function sessionCtx(sp, started) {
+    if (!usageAll) return null;
+    var best = null, s = norm(sp);
+    Object.keys(usageAll.context).forEach(function (k) {
+      var c = usageAll.context[k];
+      if ((k === s || k.indexOf(s + "/") === 0) && c.ctx && (c.ts || 0) >= (started || 0) && (!best || (c.ts || 0) > (best.ts || 0))) best = c;
+    });
+    return best;
   }
   function renderSessions() {
     var box = $("sessions"), now = Date.now() / 1000;
     var keep = document.activeElement && document.activeElement.closest && document.activeElement.closest("#sessions");
     box.textContent = "";
     $("sess-count").textContent = sessions.length;
-    box.appendChild(sessCard(t("all_sessions"), [t("events_n", counts.ev), ""], t("combined"), "idle", !selSession, function () { selSession = ""; renderSessions(); applyFilters(); }));
+    box.appendChild(sessCard(t("all_sessions"), [t("events_n", counts.ev), ""], t("combined"), "idle", !selSession, function () { selSession = ""; renderSessions(); applyFilters(); fetchUsage(); }));
     sessions.forEach(function (se) {
       var n = 0, last = 0;
       lastSeen.forEach(function (ev) { if (inSession(ev, se.repo_path)) { n++; if (ev.ts > last) last = ev.ts; } });
@@ -1094,8 +1247,8 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
         [se.persona, busy ? t("active") : t("idle")],
         t("up", fmtAge(now - se.started)) + " · " + t("events_n", n) + (last ? " · " + t("ago", fmtAge(now - last)) : ""),
         busy ? "busy" : "idle", selSession === se.repo_path,
-        function () { selSession = (selSession === se.repo_path) ? "" : se.repo_path; renderSessions(); applyFilters(); },
-        se.repo_path + " (pid " + se.pid + ")"));
+        function () { selSession = (selSession === se.repo_path) ? "" : se.repo_path; renderSessions(); applyFilters(); fetchUsage(); },
+        se.repo_path + " (pid " + se.pid + ")", sessionCtx(se.repo_path, se.started)));
     });
     if (!sessions.length) box.appendChild(el("div", "hint", t("no_sessions")));
     if (keep) { var p = box.querySelector("[aria-pressed=true]"); if (p) p.focus({preventScroll: true}); }
@@ -1103,7 +1256,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
   function pollSessions() {
     fetch("/api/sessions", {cache: "no-store"}).then(function (r) { return r.json(); }).then(function (arr) {
       sessions = arr;
-      if (selSession && !arr.some(function (x) { return x.repo_path === selSession; })) selSession = "";
+      if (selSession && !arr.some(function (x) { return x.repo_path === selSession; })) { selSession = ""; fetchUsage(); applyFilters(); }
       renderSessions();
     }).catch(function () {});
   }
@@ -1124,6 +1277,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
       d.el = n;
     });
     renderSessions(); applyFilters(); updateView();
+    if (tab === "tokens") renderTokens();
   }
   $("b-lang").addEventListener("click", function () {
     lang = lang === "en" ? "tr" : "en";
@@ -1131,6 +1285,7 @@ aside{border-right:1px solid var(--line);background:var(--s1);overflow-y:auto}
     applyI18n();
   });
   setInterval(pollSessions, 3000);
+  fetchUsage();
   setInterval(renderSessions, 5000);
   pollSessions();
   updateStats();

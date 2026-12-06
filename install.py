@@ -212,6 +212,7 @@ def install_all() -> None:
         ("PostToolUseFailure", "*"),
         ("Stop", None),
         ("SubagentStop", None),
+        ("SessionStart", None),
     ):
         groups = hooks.setdefault(event_name, [])
         done = False
@@ -458,6 +459,26 @@ def run_doctor() -> int:
     else:
         print(f"  [FAIL] Guardrail unit tests failed:\n{t_proc.stderr}")
         issues += 1
+
+    u_proc = subprocess.run([PYTHON_BIN, str(REPO_ROOT / "tests" / "test_usage.py")], text=True, encoding="utf-8", errors="replace", capture_output=True)
+    if u_proc.returncode == 0:
+        print("  [OK] Token-usage / telemetry hook unit tests passed")
+    else:
+        print(f"  [FAIL] Token-usage unit tests failed:\n{u_proc.stderr[-800:]}")
+        issues += 1
+
+    # Token baseline guard (reads saved benchmark results only; never spends quota)
+    try:
+        res_dir = REPO_ROOT / "bench" / "results"
+        base_f, lean_f = res_dir / "baseline.json", res_dir / "lean.json"
+        if base_f.is_file() and lean_f.is_file():
+            b, c = json.loads(base_f.read_text(encoding="utf-8")), json.loads(lean_f.read_text(encoding="utf-8"))
+            print(f"  [OK] Token benchmark on file: baseline {b['units']:.0f} units -> lean {c['units']:.0f} units "
+                  f"(pass rate {b['pass_rate']} -> {c['pass_rate']}); re-run `python3 bench/run_bench.py` + `bench/compare.py` after prompt changes")
+        else:
+            print("  [INFO] No token benchmark results yet (python3 bench/run_bench.py --label baseline)")
+    except Exception as exc:  # pragma: no cover - informational only
+        print(f"  [INFO] Token benchmark results unreadable: {exc}")
 
     if issues == 0:
         print("\nALL SYSTEMS & LOGINS READY: Run `claude-squad` inside any repository!")

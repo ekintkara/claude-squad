@@ -18,6 +18,7 @@ TELEMETRY_DIR = pathlib.Path(
 )
 EVENTS_FILE = TELEMETRY_DIR / "events.jsonl"
 MAX_FILE_BYTES = 5 * 1024 * 1024  # Auto-rotate at 5 MB
+USAGE_MAX_BYTES = 20 * 1024 * 1024
 
 
 def emit_event(
@@ -60,6 +61,13 @@ def emit_event(
         line = json.dumps(record, ensure_ascii=False) + "\n"
         with open(EVENTS_FILE, "a", encoding="utf-8") as f:
             f.write(line)
+        if event_type in ("usage", "compact"):  # small dedicated log: survives the 5 MB chat/event rotation
+            ufile = TELEMETRY_DIR / "usage.jsonl"
+            if ufile.is_file() and ufile.stat().st_size > USAGE_MAX_BYTES:
+                (TELEMETRY_DIR / "usage.prev.jsonl").unlink(missing_ok=True)
+                ufile.replace(TELEMETRY_DIR / "usage.prev.jsonl")
+            with open(ufile, "a", encoding="utf-8") as f:
+                f.write(line)
     except Exception:
         pass
 

@@ -43,6 +43,7 @@ ORCH_ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ORCH_ROOT / "hooks"))
 import guardrail  # type: ignore  # noqa: E402
 import telemetry  # type: ignore  # noqa: E402  (server/ is already on sys.path as this file's dir)
+import usage as usage_mod  # type: ignore  # noqa: E402
 
 
 def _lead_name() -> str:
@@ -57,6 +58,41 @@ def _assignment_snippet(cmd: list[str]) -> tuple[str, str]:
             return body[:280].replace("\n", " "), item[:6000]
     last = cmd[-1] if cmd else ""
     return last[:280].replace("\n", " "), last[:6000]
+
+
+def _worker_kind(cmd: list[str]) -> str:
+    base = pathlib.Path(cmd[0]).name.lower() if cmd else ""
+    return "opencode" if base.startswith("opencode") else ("agy" if base.startswith("agy") else "other")
+
+
+def _emit_worker_usage(res: dict[str, Any], cmd: list[str], persona: str, cwd: pathlib.Path, slug: str, model: str) -> None:
+    """Token usage of one worker run (real numbers when the CLI reports them, else a flagged estimate)."""
+    try:
+        rec, source = usage_mod.worker_usage(res.get("stdout") or "", res.get("stderr") or "", " ".join(cmd), _worker_kind(cmd))
+        p = {k: rec.get(k, 0) for k in usage_mod.FIELDS}
+        p.update({"units": usage_mod.units(rec), "source": source, "turns": 1})
+        telemetry.emit_event(
+            "usage", sender=persona, recipient="", repo=str(cwd), task_slug=slug, model=model, status="info",
+            headline=f"in {usage_mod.fmt_tokens(rec.get('in', 0) + rec.get('cr', 0))} · out {usage_mod.fmt_tokens(rec.get('out', 0))}"
+            + (" (est.)" if source == "estimated" else ""),
+            payload=p,
+        )
+    except Exception:
+        pass
+
+
+def _budget_note(slug: str) -> dict[str, Any] | None:
+    """Optional per-task budget (SQUAD_TASK_BUDGET_UNITS, relative units; unset/0 = off). Costs ~0 tokens."""
+    try:
+        limit = float(os.environ.get("SQUAD_TASK_BUDGET_UNITS") or 0)
+        if limit <= 0 or not slug:
+            return None
+        spent = usage_mod.summarize(usage_mod.load_events(telemetry.TELEMETRY_DIR), task=slug)["total"]["units"]
+        if spent >= limit * 0.8:
+            return {"spent_units": spent, "limit_units": limit, "note": "task token budget " + ("EXCEEDED" if spent >= limit else "at 80%") + " - prefer cheaper options, avoid re-reads"}
+    except Exception:
+        pass
+    return None
 
 
 def _emit_result(persona: str, repo: pathlib.Path, slug: str, model: str, parsed: dict[str, Any], failover: bool = False) -> None:
@@ -517,6 +553,7 @@ def run_worker_subprocess(
         headline=f"exit={res.get('returncode')} in {res.get('duration_sec')}s",
         payload={"stdout_tail": (res.get("stdout") or "")[-1500:], "stderr_tail": (res.get("stderr") or "")[-600:]},
     )
+    _emit_worker_usage(res, cmd, persona, cwd, task_slug, model)
     return res
 
 
@@ -609,6 +646,8 @@ def run_opencode_with_gemini_failover(
         headline=f"exit={res.get('returncode')} in {res.get('duration_sec')}s",
         payload={"stdout_tail": (res.get("stdout") or "")[-1500:], "stderr_tail": (res.get("stderr") or "")[-600:]},
     )
+    if not res.get("failover_used"):  # the Gemini fallback run already reported its own usage
+        _emit_worker_usage(res, opencode_cmd, persona, cwd, task_slug, model)
     return res
 
 
@@ -857,6 +896,7 @@ def _run_single_slice(
             )
             opencode_cmd = [
                 OPENCODE_BIN, "run",
+                "--format", "json",  # JSONL events: carries token counts (step_finish) for usage tracking
                 "--standalone",
                 "--agent", persona,
                 "--model", glm_model,
@@ -1216,6 +1256,7 @@ def tool_delegate_implementer(args: dict[str, Any]) -> dict[str, Any]:
     before = git_changed_paths(repo_root)
     cmd = [
         OPENCODE_BIN, "run",
+        "--format", "json",
         "--standalone",
         "--agent", "core-implementer",
         "--model", glm_model,
@@ -1386,6 +1427,7 @@ def tool_delegate_qa(args: dict[str, Any]) -> dict[str, Any]:
     before = git_changed_paths(repo_root)
     cmd = [
         OPENCODE_BIN, "run",
+        "--format", "json",
         "--standalone",
         "--agent", "qa-engineer",
         "--model", glm_model,
@@ -1736,11 +1778,16 @@ def handle_rpc(msg: dict[str, Any]) -> dict[str, Any] | None:
                 payload={k: v for k, v in arguments.items() if k not in ("plan_markdown",)},
             )
             data = handler(arguments)
+            if isinstance(data, dict):
+                note = _budget_note(str(arguments.get("task_slug", "")))
+                if note:
+                    data["token_budget"] = note
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "content": [{"type": "text", "text": json.dumps(data, indent=2, ensure_ascii=False)}],
+                    # compact separators: no indentation whitespace in tool results the lead model must re-read every turn
+                    "content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, separators=(",", ":"))}],
                     "isError": False,
                 },
             }

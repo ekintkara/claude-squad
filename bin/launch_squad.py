@@ -26,6 +26,13 @@ Cross-platform Inverted-Pyramid launcher & Git auto-syncer for claude-squad (Win
    - `claude-squad --ui`               : Same, but always re-open the dashboard page
    - `claude-squad --no-ui`            : Do not start / attach the dashboard
    - `claude-squad --ui-only`          : Run the dashboard server in the foreground (no claude session)
+
+5. Token & context control:
+   - Squad sessions compact early (default window 250k, trigger at 80% -> ~200k) instead of drifting toward 1M:
+     `--ctx-window 300k` / SQUAD_CTX_WINDOW / SQUAD_COMPACT_PCT to tune, `--no-ctx-limit` to keep your global setting.
+   - `claude-squad --lean` (or SQUAD_LEAN=1): opt-in; drops ALL global plugins (skills, hooks, MCP) + bundled skills for
+     this session only (-22% first-turn context; bench: -46% tokens on 2 tiny Tier-0 tasks, same pass rate).
+   - `claude-squad --usage`            : Token usage report (by provider / model / agent / task, cache-hit, context vs compaction line)
 """
 
 from __future__ import annotations
@@ -321,6 +328,77 @@ def ensure_ui(force_open: bool) -> None:
     webbrowser.open(url)
 
 
+DEFAULT_CTX_WINDOW = 250_000   # tokens; NOT benchmarked (see README): chosen to stay far below 1M. Tune with --ctx-window.
+DEFAULT_COMPACT_PCT = 80       # compact when context reaches this % of the window -> ~200k
+
+
+def parse_tokens(raw: str) -> int:
+    """'250000', '250k', '1m', '2e5', '250_000' -> int. Raises ValueError on anything else."""
+    txt = str(raw).strip().lower().replace("_", "").replace(",", "")
+    mult = 1
+    if txt.endswith("k"):
+        txt, mult = txt[:-1], 1_000
+    elif txt.endswith("m"):
+        txt, mult = txt[:-1], 1_000_000
+    val = float(txt) * mult
+    if val != val or val in (float("inf"), float("-inf")):
+        raise ValueError(raw)
+    return int(val)
+
+
+def apply_context_limits(window_arg: str | None, disable: bool) -> None:
+    """Keep squad sessions far below the model's 1M window: every turn re-reads the whole context
+    (cache-read tokens dominate usage) and quality degrades in very long contexts.
+
+    Verified empirically (env propagation only): a process-level CLAUDE_CODE_AUTO_COMPACT_WINDOW beats the same key
+    in the user's ~/.claude/settings.json `env` (and `--settings` overlays lose to it), so we export it from the
+    launcher and the user's global 1M setup stays untouched for non-squad Claude sessions. The 250k/80% values are
+    a conservative choice, not a benchmarked optimum: watch `compact` events / the Token tab and tune.
+    Override with SQUAD_CTX_WINDOW / SQUAD_COMPACT_PCT, `--ctx-window N`, or opt out with `--no-ctx-limit`."""
+    if disable:
+        return
+    window, pct = DEFAULT_CTX_WINDOW, DEFAULT_COMPACT_PCT
+    raw = window_arg or os.environ.get("SQUAD_CTX_WINDOW")
+    if raw:
+        try:
+            window = parse_tokens(raw)
+            if window < 100_000:
+                print(f"[claude-squad] --ctx-window {raw} is below Claude Code's 100k minimum; using 100k")
+                window = 100_000
+        except (ValueError, OverflowError):
+            print(f"[claude-squad] invalid context window '{raw}'; using {DEFAULT_CTX_WINDOW // 1000}k")
+    raw_pct = os.environ.get("SQUAD_COMPACT_PCT")
+    if raw_pct:
+        try:
+            pct = min(100, max(1, int(raw_pct)))
+        except ValueError:
+            print(f"[claude-squad] invalid SQUAD_COMPACT_PCT '{raw_pct}'; using {DEFAULT_COMPACT_PCT}")
+    os.environ["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(window)
+    os.environ["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"] = str(pct)
+    os.environ["SQUAD_CTX_WINDOW"] = str(window)          # read by hooks/telemetry_hook.py (dashboard gauge)
+    os.environ["SQUAD_COMPACT_AT"] = str(window * pct // 100)
+
+
+def lean_settings_path() -> str:
+    """Per-session settings overlay that drops the always-loaded plugin/bundled skill listings. Written to a small
+    file (not inline JSON: avoids Windows .cmd-shim quoting bugs); the user's global settings are never modified.
+
+    Measured on a 1-turn squad-dispatcher session: ~31.0k -> ~24.2k tokens of first-turn context (-22%)
+    (reproduce: python3 bench/measure_context.py). Side effects of `--lean`: every plugin enabled in your global
+    settings (skills, SessionStart/PreToolUse hooks, MCP servers, agents, commands) and bundled skills are OFF for
+    that session."""
+    plugins: dict[str, bool] = {}
+    try:
+        data = json.loads((HOME / ".claude" / "settings.json").read_text(encoding="utf-8"))
+        plugins = {name: False for name, on in (data.get("enabledPlugins") or {}).items() if on}
+    except Exception:
+        pass
+    out = HOME / ".claude" / "squad-lean-settings.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps({"enabledPlugins": plugins, "disableBundledSkills": True}), encoding="utf-8")
+    return str(out)
+
+
 def register_this_session(persona: str) -> None:
     """Publish this terminal's session so the dashboard can list every open claude-squad."""
     try:
@@ -341,6 +419,9 @@ def main() -> int:
 
     if "--doctor" in raw_args:
         return subprocess.call([get_python_bin(), str(ORCH_ROOT / "install.py"), "--doctor"])
+
+    if "--usage" in raw_args:
+        return subprocess.call([get_python_bin(), str(ORCH_ROOT / "server" / "usage.py")])
 
     if "--ui-only" in raw_args:
         try:
@@ -363,11 +444,32 @@ def main() -> int:
     force_opus = False
     use_opusplan = False
     skip_auto_update = False
+    ctx_window_arg: str | None = None
+    no_ctx_limit = False
+    lean = os.environ.get("SQUAD_LEAN") == "1"  # opt-in: --lean or SQUAD_LEAN=1 (see README for the evidence and caveats)
+    skip_next = False
     ui_mode = "auto"  # auto: attach-or-start; open: also re-open the page; off: --no-ui
     forwarded: list[str] = []
 
-    for arg in raw_args:
-        if arg == "--with-azure":
+    for i, arg in enumerate(raw_args):
+        if skip_next:
+            skip_next = False
+            continue
+        if arg == "--ctx-window":
+            if i + 1 < len(raw_args):
+                ctx_window_arg = raw_args[i + 1]
+                skip_next = True
+            else:
+                print("[claude-squad] --ctx-window needs a value (e.g. 300k); ignoring")
+        elif arg.startswith("--ctx-window="):
+            ctx_window_arg = arg.split("=", 1)[1]
+        elif arg == "--no-ctx-limit":
+            no_ctx_limit = True
+        elif arg == "--lean":
+            lean = True
+        elif arg in ("--no-lean", "--full"):
+            lean = False
+        elif arg == "--with-azure":
             include_azure = True
         elif arg == "--all-mcps":
             use_all_mcps = True
@@ -401,6 +503,7 @@ def main() -> int:
         model_args = ["--agent", "squad-dispatcher", "--model", "sonnet", "--effort", "medium"]
 
     os.environ["SQUAD_ACTIVE_PERSONA"] = persona
+    apply_context_limits(ctx_window_arg, no_ctx_limit)
     register_this_session(persona)
 
     cmd = [
@@ -413,6 +516,10 @@ def main() -> int:
         lean_cfg = build_lean_mcp_config(include_azure=include_azure)
         if lean_cfg is not None:
             cmd.extend(["--strict-mcp-config", "--mcp-config", str(lean_cfg)])
+
+    if lean:
+        cmd.extend(["--settings", lean_settings_path()])
+        print("[claude-squad] lean mode: global plugins (skills, hooks, MCP, agents) and bundled skills are OFF for this session only")
 
     cmd.extend(forwarded)
 
