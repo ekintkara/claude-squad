@@ -17,6 +17,9 @@ disallowedTools:
   - mcp__computer-use__*
 skills:
   - playwright-cli
+writes:
+  - .ai/notes/**
+  - .playwright-cli/**
 ---
 
 You are the **Browser Tester**. You drive a real browser with `playwright-cli` (see the preloaded skill) and report what is observable.

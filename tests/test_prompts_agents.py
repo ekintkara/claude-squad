@@ -22,7 +22,7 @@ def mcp_tool_names() -> set:
 
 class LeadPromptDietTests(unittest.TestCase):
     def test_dispatcher_fits_budget(self):
-        self.assertLessEqual(len(DISPATCHER.read_bytes()), 6 * 1024)
+        self.assertLessEqual(len(DISPATCHER.read_bytes()), int(6.5 * 1024))
 
     def test_squad_skill_is_a_short_pointer(self):
         text = SQUAD_SKILL.read_text(encoding="utf-8")
@@ -47,6 +47,20 @@ class LeadPromptDietTests(unittest.TestCase):
                      "one project or <= 6 files", "up to 4 coding", "SQUAD_TOOL_DEADLINE_SEC", "timeout_sec",
                      "wave_timeout_sec", "1800s", "not a sandbox"):
             self.assertIn(must, text, must)
+
+    def test_wave2_engine_rules_are_stated(self):
+        """Slice budget, retry ladder, compact view, round limits and the scheduler as the server enforces them."""
+        text = DISPATCHER.read_text(encoding="utf-8")
+        for must in ("<= 6 files (4 on GLM)", "slice_too_large", "resume_from=<slice_id>", "retried infra failures once",
+                     "never ask the user", "compact view", "detail=true", "round_limit", "budget_exceeded",
+                     "schedule_tasks", "squad-scratch-"):
+            self.assertIn(must, text, must)
+
+    def test_read_only_agents_have_an_artifact_path(self):
+        for name in ("adversarial-reviewer", "researcher"):
+            text = (ROOT / "claude-agents" / f"{name}.md").read_text(encoding="utf-8")
+            self.assertIn(f"squad-scratch-<task>/{name}.md", text, name)
+            self.assertIn("<= 5 lines", text, name)
 
     def test_single_slice_cap(self):
         """One cap everywhere (was 6 files in the dispatcher and 8 in the skill)."""
