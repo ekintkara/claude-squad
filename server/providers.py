@@ -221,10 +221,13 @@ def clear(provider: str | None = None) -> None:
 # Per-provider concurrency slots (G7). One server process runs several waves at once; without a cap a 4-lane run
 # starts 8+ workers on two subscriptions and the provider answers with rate-limit / quota errors that cascade into
 # failovers. A worker waits for a free slot of its engine instead (bounded by its tool-call deadline).
-#   SQUAD_SLOTS_<ENGINE>=n   (GLM, GEMINI, CODEX, CLAUDE; default 2; 0 = unlimited)
+#   SQUAD_SLOTS_<ENGINE>=n   (GLM, GEMINI, CODEX, CLAUDE; default 0 = unlimited, as before the slots existed)
+# The default stays unlimited until the limits are tuned on real data. With a limit set, slices beyond it queue
+# inside their wave; a queued worker starts only with at least _MIN_WORKER_SEC of its deadline left, otherwise it
+# returns slot_busy (an infrastructure failure for the retry ladder).
 # ---------------------------------------------------------------------------
 SLOT_ENGINES = ("glm", "gemini", "codex", "claude")
-DEFAULT_SLOTS = 2
+DEFAULT_SLOTS = 0
 _SLOT_COND = threading.Condition()
 _SLOT_BUSY: dict[str, int] = {}
 _SLOT_WAITING: dict[str, int] = {}

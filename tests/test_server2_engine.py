@@ -52,7 +52,7 @@ class SlotTests(unittest.TestCase):
 
     def test_limit_default_env_and_unlimited(self):
         with EnvVars(SQUAD_SLOTS_GLM=None):
-            self.assertEqual(providers.slot_limit("glm"), 2)
+            self.assertEqual(providers.slot_limit("glm"), 0)              # default: unlimited, as before the slots
         with EnvVars(SQUAD_SLOTS_GEMINI="5"):
             self.assertEqual(providers.slot_limit("gemini"), 5)
         with EnvVars(SQUAD_SLOTS_CODEX="0"):
@@ -60,7 +60,7 @@ class SlotTests(unittest.TestCase):
             self.assertTrue(all(providers.acquire_slot("codex", 0) for _ in range(10)))
             self.assertEqual(providers.slots()["codex"]["free"], -1)
         with EnvVars(SQUAD_SLOTS_CLAUDE="junk"):
-            self.assertEqual(providers.slot_limit("claude"), 2)
+            self.assertEqual(providers.slot_limit("claude"), 0)
 
     def test_third_worker_waits_for_a_slot(self):
         """4 concurrent GLM workers with 2 slots: never more than 2 run at once, all 4 finish (queue, no failure)."""
@@ -96,6 +96,21 @@ class SlotTests(unittest.TestCase):
                 providers.release_slot("gemini")
         self.assertEqual(res["slot_busy"], "gemini")
         self.assertIn("no free gemini slot", sm._infra_failure(res))
+
+    def test_queued_worker_starts_with_at_least_min_worker_sec(self):
+        """A worker that waited for a slot inside its deadline still gets >= _MIN_WORKER_SEC when it starts."""
+        got = []
+        with EnvVars(SQUAD_SLOTS_GLM="1"):
+            self.assertTrue(providers.acquire_slot("glm", 0))
+            threading.Timer(1.0, providers.release_slot, args=("glm",)).start()
+            try:
+                sm._set_deadline(time.time() + sm._MIN_WORKER_SEC + 3)
+                res = sm._run_in_slot("glm", lambda: got.append(sm._cap_timeout(10_000)) or {"returncode": 0})
+            finally:
+                sm._set_deadline(None)
+        self.assertEqual(res["returncode"], 0)
+        self.assertGreaterEqual(got[0], sm._MIN_WORKER_SEC)
+        self.assertEqual(providers.slots()["glm"]["busy"], 0)
 
     def test_worker_subprocess_runs_inside_its_engine_slot(self):
         seen = []

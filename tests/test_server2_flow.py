@@ -140,6 +140,52 @@ class LimitTests(Base):
         sm.tool_collect_review_bundle({"workspace_dir": str(self.repo), "task_slug": "t", "verdict": "approve"})
         self.assertEqual([v["verdict"] for v in self.state()["verdicts"]], ["fail", "changes_requested", "approve"])
 
+    def test_multi_qa_slice_wave_is_one_fix_round(self):
+        self.init(max_fix_rounds=3)
+        self.reply = {"returncode": 0, "duration_sec": 0.1, "stderr": "",
+                      "stdout": json.dumps({"verdict": "fail", "tests_total": 2, "tests_failed": 1, "failures": ["x"]})}
+        out = sm.tool_dispatch_parallel_wave({"workspace_dir": str(self.repo), "task_slug": "t", "detail": True, "slices": [
+            {"slice_id": f"q{i}", "persona": "qa-engineer", "allowed_paths": ["a/**"], "instruction": "test", "engine": "gemini"}
+            for i in range(4)]})
+        self.assertEqual(len(out["results"]), 4)
+        self.assertEqual(self.state()["fix_attempts"], 1)               # 4 failing QA slices, one round
+        self.assertEqual(out["counts"]["fix_rounds"], 1)
+        self.reply = _report()
+        self.assertNotIn("error_code", self.wave())                     # the next wave is still allowed
+
+    def test_qa_fail_then_review_changes_requested_is_one_round(self):
+        self.init(max_fix_rounds=1)
+        self.reply = {"returncode": 0, "duration_sec": 0.1, "stderr": "",
+                      "stdout": json.dumps({"verdict": "fail", "tests_total": 1, "tests_failed": 1, "failures": ["x"]})}
+        self.wave(persona="qa-engineer")
+        b = sm.tool_collect_review_bundle({"workspace_dir": str(self.repo), "task_slug": "t", "verdict": "changes_requested"})
+        self.assertEqual(b["counts"]["fix_rounds"], 1)                  # same round: no double count
+        self.reply = _report()
+        self.assertNotIn("error_code", self.wave())                     # the fix for round 1 runs
+        sm.tool_collect_review_bundle({"workspace_dir": str(self.repo), "task_slug": "t", "verdict": "reject"})
+        self.assertEqual(self.state()["fix_attempts"], 2)               # a fail after new work opens round 2
+        self.assertEqual(self.wave()["error_code"], "round_limit")
+
+    def test_env_budget_is_not_frozen_into_state(self):
+        old = os.environ.get("SQUAD_TASK_BUDGET_UNITS")
+        sm._task_spent_units = lambda slug: 1500.0
+        try:
+            os.environ["SQUAD_TASK_BUDGET_UNITS"] = "1000"
+            self.assertEqual(self.init()["limits"]["budget_units"], 1000.0)
+            self.assertNotIn("budget_units", self.state()["limits"])
+            self.assertEqual(self.wave()["error_code"], "budget_exceeded")
+            self.assertNotIn("budget_units", self.state()["limits"])
+            os.environ["SQUAD_TASK_BUDGET_UNITS"] = "0"                 # turned off after a "restart": applies at once
+            self.assertNotIn("error_code", self.wave())
+            self.init(budget_units=1000)                                # an explicit contract budget is sticky
+            self.assertEqual(self.state()["limits"]["budget_source"], "contract")
+            self.assertEqual(self.wave()["error_code"], "budget_exceeded")
+        finally:
+            if old is None:
+                os.environ.pop("SQUAD_TASK_BUDGET_UNITS", None)
+            else:
+                os.environ["SQUAD_TASK_BUDGET_UNITS"] = old
+
     def test_infra_failed_qa_is_not_a_fix_round(self):
         self.init()
         self.reply = {"returncode": 124, "stdout": "", "stderr": "timed out", "duration_sec": 1}
@@ -182,6 +228,13 @@ class VerifiedDoneTests(Base):
         self.assertEqual((r["status"], r["verification"]["exit_code"]), ("completed", 0))
         self.reply = _report(verification=[{"command": "python3 -m unittest -q", "exit_code": 1, "outcome": "1 failed"}])
         self.assertEqual(self.wave()["results"][0]["status"], "unverified")
+
+    def test_shorter_reported_command_is_unverified(self):
+        self.init(test_command="pytest tests/integration -q")
+        self.reply = _report(verification=[{"command": "pytest", "exit_code": 0, "outcome": "ok"}])
+        r = self.wave()["results"][0]
+        self.assertEqual(r["status"], "unverified")
+        self.assertFalse(r["verification"]["ran"])
 
     def test_no_test_command_keeps_old_behaviour(self):
         self.init()
@@ -339,6 +392,40 @@ class SchedulerTests(unittest.TestCase):
         st = self.wait_finished()
         self.assertEqual(self.peak, 1)
         self.assertIn("gate exit 3", st["table"])
+
+    def test_gate_command_read_from_disk_is_never_run(self):
+        """A worker could write .ai/schedule.json: a gate_command that no schedule_tasks call submitted is not run."""
+        sm.tool_dispatch_parallel_wave = self.fake_dispatch
+        marker = self.base / "planted"
+        ws = self.wt("g")
+        (self.main / ".ai").mkdir()
+        (self.main / ".ai" / "schedule.json").write_text(json.dumps({"tasks": [
+            {"task_slug": "g", "workspace_dir": ws, "depends_on": [], "state": "pending", "wave_index": 0,
+             "waves": [[{"slice_id": "s1", "persona": "core-implementer", "allowed_paths": ["a/**"], "instruction": "x"}]],
+             "gate_command": f'"{sys.executable}" -c "open(r\'{marker}\', \'w\').close()"'}]}))
+        sm.tool_schedule_tasks({"workspace_dir": str(self.main), "tasks": []})
+        st = self.wait_finished()
+        self.assertFalse(marker.exists())
+        self.assertEqual(st["counts"], {"needs_lead": 1})
+        self.assertIn("re-submit", st["table"])
+        self.assertEqual(self.starts, [])                                # no waves spent on it either
+
+    def test_max_lanes_is_server_wide(self):
+        sm.tool_dispatch_parallel_wave = self.fake_dispatch
+        other = self.base / "other"
+        (other / ".git").mkdir(parents=True)
+        os.environ["SQUAD_MAX_LANES"] = "3"
+        try:
+            sm.tool_schedule_tasks({"workspace_dir": str(self.main), "tasks": [self.task(f"m{i}") for i in range(4)]})
+            sm.tool_schedule_tasks({"workspace_dir": str(other), "tasks": [self.task(f"o{i}") for i in range(4)]})
+            self.wait_finished()
+            end = time.time() + 20
+            while time.time() < end and sm.tool_schedule_status({"workspace_dir": str(other), "wait_sec": 1})["status"] != "finished":
+                pass
+        finally:
+            os.environ.pop("SQUAD_MAX_LANES", None)
+        self.assertEqual(len(self.order), 8)
+        self.assertLessEqual(self.peak, 3)
 
     def test_validation(self):
         out = sm.tool_schedule_tasks({"workspace_dir": str(self.main), "tasks": [self.task("p", ["q"])]})

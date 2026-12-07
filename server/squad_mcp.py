@@ -2897,9 +2897,20 @@ def _task_limits(state: dict[str, Any]) -> dict[str, Any]:
         legacy = state.get("max_fix_iterations")
         lim["max_fix_rounds"] = int(legacy) if isinstance(legacy, int) and not isinstance(legacy, bool) else DEFAULT_MAX_FIX_ROUNDS
     lim.setdefault("max_waves", DEFAULT_MAX_WAVES)
-    if "budget_units" not in lim:
+    # Only a budget the contract set explicitly is sticky. The env / measured default is worked out on every call, so
+    # SQUAD_TASK_BUDGET_UNITS=0 (or a new value) also applies to existing tasks after a restart.
+    if lim.get("budget_source") != "contract" or "budget_units" not in lim:
         lim["budget_units"], lim["budget_source"] = _default_budget_units()
     return lim
+
+
+def _stored_limits(lim: dict[str, Any]) -> dict[str, Any]:
+    """Limits as persisted in state.json: the budget only when the contract set it (budget_source 'contract')."""
+    out = dict(lim)
+    if out.get("budget_source") != "contract":
+        out.pop("budget_units", None)
+        out.pop("budget_source", None)
+    return out
 
 
 def _task_spent_units(slug: str) -> float:
@@ -2958,7 +2969,9 @@ def _round_gate(task_dir: pathlib.Path, slug: str, kind: str, args: dict[str, An
         ctr["worker_calls"] = int(ctr.get("worker_calls", 0)) + 1
         if kind == "wave":
             ctr["waves"] = int(ctr.get("waves", 0)) + 1
-        state.setdefault("limits", lim)
+        if kind in ("wave", "fix"):
+            state["round_open"] = False   # work ran since the last verdict: the next fail verdict opens a new round
+        state["limits"] = _stored_limits(lim)
         _save_task_state(task_dir, state)
     return None
 
@@ -2968,8 +2981,11 @@ def _record_verdict(task_dir: pathlib.Path, source: str, verdict: str, detail: s
     with _STATE_LOCK:
         state = _load_task_state(task_dir)
         v = str(verdict or "").strip().lower()
-        if v in _FAIL_VERDICTS:
+        # One fix round per round: the first fail verdict after a wave / implementer run opens it; further fail
+        # verdicts in the same round (other QA slices of the wave, the review after a QA fail) do not add to it.
+        if v in _FAIL_VERDICTS and not state.get("round_open"):
             state["fix_attempts"] = int(state.get("fix_attempts", 0)) + 1
+            state["round_open"] = True
         state.setdefault("verdicts", []).append({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "source": source,
                                                  "verdict": v[:40], "detail": _clean(detail, 300),
                                                  "fix_rounds_now": int(state.get("fix_attempts", 0))})
@@ -2999,7 +3015,7 @@ def _verify_done(status: str, parsed: Any, test_command: str) -> tuple[str, dict
             continue
         got = _norm_cmd(r.get("command"))
         ec = r.get("exit_code")
-        if got and (want in got or got in want) and isinstance(ec, int) and not isinstance(ec, bool):
+        if got and want in got and isinstance(ec, int) and not isinstance(ec, bool):
             info = {"test_command": test_command, "ran": True, "exit_code": ec}
             return (status if ec == 0 else "unverified"), info
     return "unverified", {"test_command": test_command, "ran": False,
@@ -3102,7 +3118,7 @@ def tool_init_task_contract(args: dict[str, Any]) -> dict[str, Any]:
         if args.get("budget_units") is not None:
             limits["budget_units"], limits["budget_source"] = max(0.0, float(args["budget_units"])), "contract"
         state["limits"] = limits
-        state["limits"] = _task_limits(state)
+        state["limits"] = _stored_limits(_task_limits(state))
         state["max_fix_iterations"] = state["limits"]["max_fix_rounds"]
         for k in ("test_command", "context_pack", "plan_path"):
             if args.get(k):
@@ -3123,7 +3139,7 @@ def tool_init_task_contract(args: dict[str, Any]) -> dict[str, Any]:
         "plan_path": str(plan_file),
         "scope_path": str(scope_file),
         "git_excluded": True,
-        "limits": {k: state["limits"][k] for k in ("max_fix_rounds", "max_waves", "budget_units")},
+        "limits": {k: v for k, v in _task_limits(state).items() if k in ("max_fix_rounds", "max_waves", "budget_units")},
         "counts": _task_counts(state),
     }
     pack = _context_pack_path(repo_root, state)
@@ -3562,6 +3578,16 @@ _SCHEDULES: dict[str, dict[str, Any]] = {}      # schedule file path -> schedule
 _SCHED_STATE: dict[str, Any] = {"runner": None}
 _SCHED_OK_SLICE = ("done", "completed", "pass")
 _SCHED_FINAL = ("done", "needs_lead", "cancelled")
+# gate_command runs with shell=True outside the hook guard, so it is only taken from a schedule_tasks call made in this
+# server process: (schedule key, task_slug) -> command. A gate_command read back from .ai/schedule.json (which a
+# worker could have written) is never run; such a task needs the lead to re-submit it.
+_TRUSTED_GATES: dict[tuple[str, str], str] = {}
+_UNTRUSTED_GATE_NOTE = "gate_command was not submitted to this server process (read from schedule.json): re-submit the task"
+
+
+def _sched_gate_trusted(key: str, t: dict[str, Any]) -> bool:
+    gate = str(t.get("gate_command") or "").strip()
+    return not gate or _TRUSTED_GATES.get((key, t["task_slug"])) == gate
 
 
 def _max_lanes() -> int:
@@ -3614,6 +3640,9 @@ def _sched_free_slots() -> bool:
 def _sched_tick() -> bool:
     """Start every ready task that fits (caller holds _SCHED_COND). False = nothing is running or startable."""
     alive = False
+    # SQUAD_MAX_LANES caps the whole server process (all repositories); a schedule's max_lanes can only lower it.
+    total = sum(1 for sch in _SCHEDULES.values() for t in sch["tasks"] if t.get("state") == "running")
+    cap = _max_lanes()
     for key, sch in list(_SCHEDULES.items()):
         running = [t for t in sch["tasks"] if t.get("state") == "running"]
         busy_repos = {t["workspace_dir"] for t in running}
@@ -3621,13 +3650,18 @@ def _sched_tick() -> bool:
             busy_repos |= {k[0] for k in _ACTIVE_WAVES}
         lanes = int(sch.get("max_lanes") or _max_lanes())
         for t in sch["tasks"]:
-            if len(running) >= lanes:
+            if len(running) >= lanes or total >= cap:
                 break
             if _sched_task_view(sch, t) != "ready" or t["workspace_dir"] in busy_repos:
                 continue
             if running and not _sched_free_slots():
                 break   # every GLM/Gemini slot is taken: a new lane would only queue
+            if not _sched_gate_trusted(key, t):
+                t.update(state="needs_lead", error=_UNTRUSTED_GATE_NOTE)
+                _sched_save(key)
+                continue
             t.update(state="running", started_at=round(time.time(), 3), error="")
+            total += 1
             running.append(t)
             busy_repos.add(t["workspace_dir"])
             threading.Thread(target=_sched_run_task, args=(key, t["task_slug"]), daemon=True,
@@ -3704,6 +3738,8 @@ def _sched_run_task(key: str, slug: str) -> None:
                                      error=f"wave {wi + 1}: " + ", ".join(f"{c['id']}={c['status']}" for c in bad)[:300]
                                      or f"wave {wi + 1}: slices without result")
         gate = str(t.get("gate_command") or "").strip()
+        if gate and not _sched_gate_trusted(key, t):
+            return _sched_finish(key, slug, "needs_lead", error=_UNTRUSTED_GATE_NOTE)
         if gate:
             try:
                 g = subprocess.run(gate, shell=True, cwd=t["workspace_dir"], text=True, capture_output=True,
@@ -3795,6 +3831,12 @@ def tool_schedule_tasks(args: dict[str, Any]) -> dict[str, Any]:
         if err:
             return {"status": "error", "error": err}
         sch["tasks"] = list(keep.values()) + tasks_in
+        for t in tasks_in:
+            gate = str(t.get("gate_command") or "").strip()
+            if gate:
+                _TRUSTED_GATES[(key, t["task_slug"])] = gate
+            else:
+                _TRUSTED_GATES.pop((key, t["task_slug"]), None)
         if args.get("max_lanes"):
             sch["max_lanes"] = max(1, int(args["max_lanes"]))
         sch.setdefault("created_at", round(time.time(), 3))
@@ -4104,7 +4146,7 @@ TOOLS_SPEC = [
             "required": ["workspace_dir"],
             "properties": {
                 "workspace_dir": {"type": "string", "description": "Repo that holds .ai/schedule.json (and the default worktree of the tasks)."},
-                "max_lanes": {"type": "integer", "description": "Concurrent tasks (default SQUAD_MAX_LANES, 4)."},
+                "max_lanes": {"type": "integer", "description": "Concurrent tasks of this schedule. SQUAD_MAX_LANES (default 4) caps all schedules of the server together."},
                 "cancel": {"type": "array", "items": {"type": "string"}},
                 "tasks": {
                     "type": "array",
@@ -4121,7 +4163,7 @@ TOOLS_SPEC = [
                             "plan_path": {"type": "string"},
                             "context_pack": {"type": "string"},
                             "test_command": {"type": "string"},
-                            "gate_command": {"type": "string", "description": "Shell command run in the worktree after the last wave; non-zero exit = needs_lead (SQUAD_GATE_TIMEOUT_SEC, default 900)."},
+                            "gate_command": {"type": "string", "description": "Shell command run in the worktree after the last wave; non-zero exit = needs_lead (SQUAD_GATE_TIMEOUT_SEC, default 900). Only run when submitted in this server process: after a restart, re-submit tasks that have a gate."},
                             "wave_timeout_sec": {"type": "integer"},
                             "isolate_worktrees": {"type": "boolean"},
                             "forbidden_paths": {"type": "array", "items": {"type": "string"}},
