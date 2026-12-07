@@ -462,7 +462,7 @@ def run_doctor() -> int:
         issues += 1
 
     for tname, label in (("test_usage.py", "Token-usage / telemetry hook"), ("test_fallback.py", "Worker fallback chain (GLM -> Gemini -> Claude)"),
-                         ("test_profiles_board.py", "Project profiles + team board"), ("test_session_scope.py", "Nested-session scoping"), ("test_specialists.py", "Specialist agents + guardrails"), ("test_metrics.py", "Logging policy + metrics ledger"), ("test_metrics_hardening.py", "Ledger hardening regressions"), ("test_zcode_idle.py", "ZCode idle-time lane"), ("test_wave_robustness.py", "Wave deadline + sibling scope"), ("test_mcp_concurrency.py", "MCP concurrency + wave result")):
+                         ("test_profiles_board.py", "Project profiles + team board"), ("test_session_scope.py", "Nested-session scoping"), ("test_specialists.py", "Specialist agents + guardrails"), ("test_metrics.py", "Logging policy + metrics ledger"), ("test_metrics_hardening.py", "Ledger hardening regressions"), ("test_zcode_idle.py", "ZCode idle-time lane"), ("test_wave_robustness.py", "Wave deadline + sibling scope"), ("test_mcp_concurrency.py", "MCP concurrency + wave result"), ("test_token_quality.py", "Token/quality audit regressions")):
         u_proc = subprocess.run([PYTHON_BIN, str(REPO_ROOT / "tests" / tname)], text=True, encoding="utf-8", errors="replace", capture_output=True)
         if u_proc.returncode == 0:
             print(f"  [OK] {label} unit tests passed")

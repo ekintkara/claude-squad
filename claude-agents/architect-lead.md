@@ -6,6 +6,7 @@ disallowedTools:
   - mcp__Playwright__*
   - mcp__yargi-mcp__*
   - mcp__postman__*
+  - mcp__plugin_postman_postman__*
 skills:
   - squad
   - squad-orchestration

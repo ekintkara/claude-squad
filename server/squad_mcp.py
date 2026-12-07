@@ -272,7 +272,8 @@ def _board_digest(slug: str, repo: pathlib.Path | None = None, limit: int = 1400
 
 
 def _emit_result(persona: str, repo: pathlib.Path, slug: str, model: str, parsed: dict[str, Any], failover: bool = False) -> None:
-    status_val = str(parsed.get("status") or parsed.get("verdict") or "done")
+    # an empty / status-less result means the worker produced nothing usable: that is a failure, never "done"
+    status_val = str(parsed.get("status") or parsed.get("verdict") or ("done" if parsed else "failed"))
     summary = parsed.get("summary")
     if not summary and parsed.get("verdict"):
         summary = (
@@ -2720,7 +2721,32 @@ def _run_tool_request(msg: dict[str, Any], received: float, dl: Deadline, framed
         with _INFLIGHT_LOCK:
             _INFLIGHT.pop(req_id, None)
     if resp is not None and not dl.cancelled:
+        _flag_stale(resp)
         _write_msg(stdout, resp, framed, lock)
+
+
+def _source_mtime() -> float:
+    try:
+        return max(p.stat().st_mtime for p in pathlib.Path(__file__).resolve().parent.glob("*.py"))
+    except OSError:
+        return 0.0
+
+
+_STARTED_AT = time.time()
+_STALE_NOTICE = ("WARNING: this squad-orchestrator server started before its code on disk changed; it still runs the OLD code "
+                 "(fixes, timeouts, scope rules). Restart the squad session / MCP server before trusting results.")
+
+
+def _flag_stale(resp: dict[str, Any]) -> None:
+    """Append a visible notice to a tool result when server/*.py changed after this process started."""
+    try:
+        if _source_mtime() <= _STARTED_AT + 1:
+            return
+        content = (resp.get("result") or {}).get("content")
+        if isinstance(content, list):
+            content.append({"type": "text", "text": _STALE_NOTICE})
+    except Exception:
+        pass
 
 
 def serve_stdio(stdin=None, stdout=None) -> None:

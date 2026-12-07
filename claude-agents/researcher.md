@@ -9,11 +9,10 @@ disallowedTools:
   - NotebookEdit
   - mcp__Playwright__*
   - mcp__postman__*
+  - mcp__plugin_postman_postman__*
   - mcp__zai-mcp-server__*
   - mcp__yargi-mcp__*
   - mcp__squad-orchestrator__*
-skills:
-  - hindsight-coding-agent
 ---
 
 You are the **Researcher**: a read-only investigator. Answer the question you were handed with evidence, then stop.

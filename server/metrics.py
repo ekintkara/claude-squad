@@ -396,7 +396,13 @@ def _reduce(con: sqlite3.Connection, ev: dict[str, Any]) -> Optional[dict[str, A
                 _close_turn(con, turn, ts, "ok", len(str(payload.get("text") or ev.get("headline") or "")))
                 extras["turn"] = int(turn["id"])
         elif to in LEADS and frm != "user":  # SubagentStop: a delegated agent finished
-            run = _open_run(con, rp, frm, "agent", _agent_key(ev), ts) or _open_run(con, rp, frm, "agent", "", ts)
+            key = _agent_key(ev)
+            run = _open_run(con, rp, frm, "agent", key, ts) or _open_run(con, rp, frm, "agent", "", ts)
+            if not run and key:
+                # background agents stop AFTER the lead's turn closed and were swept to orphaned/interrupted: their stop is
+                # the truth, so give the run its real end instead of leaving it as a fake failure
+                run = con.execute("SELECT * FROM runs WHERE repo_path=? AND kind='agent' AND run_key=? AND status IN ('orphaned','interrupted') "
+                                  "ORDER BY start_ts DESC LIMIT 1", (rp, key)).fetchone()
             if run:
                 _close_run(con, run, ts, "ok")
         return extras

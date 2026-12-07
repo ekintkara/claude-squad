@@ -7,6 +7,7 @@ disallowedTools:
   - MultiEdit
   - NotebookEdit
   - mcp__postman__*
+  - mcp__plugin_postman_postman__*
   - mcp__zai-mcp-server__*
   - mcp__yargi-mcp__*
   - mcp__squad-orchestrator__*

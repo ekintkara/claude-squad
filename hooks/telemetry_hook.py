@@ -18,6 +18,7 @@ Only active inside claude-squad sessions (SQUAD_ACTIVE_PERSONA set). Always exit
 from __future__ import annotations
 
 import json
+import re
 import os
 import pathlib
 import sys
@@ -57,6 +58,16 @@ def _preview(resp) -> str:
         return _clip(str(resp))
 
 
+def _meta_agent_type(transcript: pathlib.Path) -> str:
+    """Real agent name for an unlabelled subagent transcript, from its sibling agent-<id>.meta.json (agentType)."""
+    try:
+        m = json.loads(transcript.with_suffix(".meta.json").read_text(encoding="utf-8"))
+        t = str(m.get("agentType") or "")
+        return t if re.fullmatch(r"[\w.-]{1,64}", t) else ""
+    except Exception:
+        return ""
+
+
 def _emit_usage(telemetry, payload: dict, agent: str, cwd: str, slug: str, sub_agent: str = "") -> None:
     """Emit one `usage` event per (model, thread) delta found in the main + subagent transcripts.
 
@@ -84,7 +95,7 @@ def _emit_usage(telemetry, payload: dict, agent: str, cwd: str, slug: str, sub_a
         for f in sorted(subdir.glob("agent-*.jsonl")):
             if str(f) not in known:
                 aid = str(payload.get("agent_id") or "")
-                label = (sub_agent or "subagent") if (aid and aid in f.name) else "subagent"
+                label = (sub_agent or "subagent") if (aid and aid in f.name) else (_meta_agent_type(f) or "subagent")
                 files.append((str(f), True, label))
 
     window = int(os.environ.get("SQUAD_CTX_WINDOW") or 0)
