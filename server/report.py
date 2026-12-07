@@ -176,8 +176,121 @@ def compute(days: int = 7, repo: str = "") -> dict[str, Any]:
         "quality": quality, "efficiency": efficiency, "expensive_turns": expensive,
         "estimated_usage_events": est, "usage_events": len(usage_rows),
     }
+    rep["items"] = item_metrics(runs, usage_rows, outc)
+    rep["engines"] = engine_metrics(runs)
+    rep["idle"] = idle_cost(usage_rows, sum(u["units"] for u in usage_rows), sum(u["units"] for u in usage_rows if u["agent"] in metrics.LEADS))
+    rep["otel"] = {m: usage_mod.otel_attrs({"in": v["in"], "cw": v["cw"], "cr": v["cr"], "out": v["out"]}, m) for m, v in by_model.items()}
     rep["findings"] = findings(rep, turns, fb)
     return rep
+
+
+def _col(row: sqlite3.Row, name: str, default: Any = "") -> Any:
+    try:
+        v = row[name]
+    except (IndexError, KeyError):
+        return default
+    return default if v is None else v
+
+
+def item_metrics(runs: list[sqlite3.Row], usage_rows: list[sqlite3.Row], outc: list[sqlite3.Row]) -> dict[str, Any]:
+    """Per work item: lead time (item_start -> item_done), units by phase, plan/review rounds, PR, first-push CI result,
+    worker runs. Plus totals: first-push CI pass rate and average lead time of finished items."""
+    items: dict[str, dict[str, Any]] = {}
+
+    def it(item: str) -> dict[str, Any]:
+        return items.setdefault(item, {"item": item, "first_ts": None, "start_ts": None, "done_ts": None, "units": 0.0, "units_by_phase": {},
+                                       "plan_rounds": 0, "review_rounds": 0, "plan_ok": None, "review_ok": None, "pr_created": False,
+                                       "first_push_ok": None, "pipeline_runs": 0, "worker_runs": 0, "worker_ok": 0})
+
+    def seen(d: dict[str, Any], ts: float) -> None:
+        d["first_ts"] = ts if d["first_ts"] is None else min(d["first_ts"], ts)
+
+    for u in usage_rows:
+        item = _col(u, "item_id")
+        if item:
+            d = it(item); seen(d, u["ts"])
+            d["units"] += u["units"] or 0
+            ph = _col(u, "phase") or "-"
+            d["units_by_phase"][ph] = round(d["units_by_phase"].get(ph, 0.0) + (u["units"] or 0), 1)
+    for r in runs:
+        item = _col(r, "item_id")
+        if item and r["kind"] == "worker":
+            d = it(item); seen(d, r["start_ts"])
+            d["worker_runs"] += 1
+            d["worker_ok"] += 1 if r["status"] == "ok" else 0
+    for o in sorted(outc, key=lambda o: o["ts"]):
+        item = _col(o, "item_id")
+        if not item:
+            continue
+        d = it(item); seen(d, o["ts"])
+        k = o["kind"]
+        if k == "item_start":
+            d["start_ts"] = o["ts"] if d["start_ts"] is None else min(d["start_ts"], o["ts"])
+        elif k == "item_done":
+            d["done_ts"] = o["ts"]
+        elif k in ("plan_verdict", "review_verdict"):
+            pre = k.split("_")[0]
+            d[f"{pre}_rounds"] = max(d[f"{pre}_rounds"] + 1, int(o["value"] or 0))
+            if o["ok"] is not None:
+                d[f"{pre}_ok"] = bool(o["ok"])
+        elif k == "pr_created":
+            d["pr_created"] = True
+        elif k == "pipeline_result":
+            d["pipeline_runs"] += 1
+            if _col(o, "first_push", 0) and d["first_push_ok"] is None and o["ok"] is not None:
+                d["first_push_ok"] = bool(o["ok"])
+    rows = []
+    for d in items.values():
+        start = d["start_ts"] if d["start_ts"] is not None else d["first_ts"]
+        d["lead_time_h"] = round((d["done_ts"] - start) / 3600, 2) if d["done_ts"] and start else None
+        d["units"] = round(d["units"], 1)
+        for k in ("first_ts", "start_ts"):
+            d.pop(k)
+        rows.append(d)
+    rows.sort(key=lambda d: -d["units"])
+    fp = [d["first_push_ok"] for d in rows if d["first_push_ok"] is not None]
+    lt = [d["lead_time_h"] for d in rows if d["lead_time_h"] is not None]
+    return {"rows": rows, "count": len(rows), "done": sum(1 for d in rows if d["done_ts"]),
+            "first_push_pass_pct": _pct(sum(1 for x in fp if x), len(fp)), "first_push_n": len(fp),
+            "avg_lead_time_h": round(sum(lt) / len(lt), 2) if lt else None}
+
+
+def engine_of(model: str) -> str:
+    prov = usage_mod.provider_of(model or "")
+    return prov if prov != "other" else (model or "?").split("/")[-1][:30]
+
+
+def engine_metrics(runs: list[sqlite3.Row]) -> list[dict[str, Any]]:
+    """Worker success and cost per engine (GLM / Gemini / Codex / Claude...): closed runs only; units per successful run."""
+    eng: dict[str, dict[str, Any]] = {}
+    for r in runs:
+        if r["kind"] != "worker" or r["end_ts"] is None:
+            continue
+        e = eng.setdefault(engine_of(r["model"]), {"engine": engine_of(r["model"]), "runs": 0, "ok": 0, "units": 0.0, "reasons": {}})
+        e["runs"] += 1
+        e["units"] += r["units"] or 0
+        if r["status"] == "ok":
+            e["ok"] += 1
+        else:
+            why = _col(r, "reason") or "failed"
+            e["reasons"][why] = e["reasons"].get(why, 0) + 1
+    out = []
+    for e in eng.values():
+        e["units"] = round(e["units"], 1)
+        e["success_pct"] = _pct(e["ok"], e["runs"])
+        e["units_per_success"] = round(e["units"] / e["ok"], 1) if e["ok"] else None
+        out.append(e)
+    return sorted(out, key=lambda e: -e["runs"])
+
+
+def idle_cost(usage_rows: list[sqlite3.Row], total_units: float, lead_units: float = 0.0) -> dict[str, Any]:
+    """Units spent while nobody was working: away-summary recaps (whole record) and cold-cache rebuilds (the cache write)."""
+    away = [u for u in usage_rows if _col(u, "reason") == "away_summary"]
+    cold = [u for u in usage_rows if _col(u, "reason") == "cold_cache"]
+    a = round(sum(u["units"] or 0 for u in away), 1)
+    c = round(sum((u["tok_cw"] or 0) * usage_mod.W_CW for u in cold), 1)
+    return {"away_summary_units": a, "away_summary_calls": len(away), "cold_cache_units": c, "cold_cache_calls": len(cold),
+            "units": round(a + c, 1), "share_pct": _pct(a + c, total_units), "lead_share_pct": _pct(a + c, lead_units)}
 
 
 def findings(rep: dict[str, Any], turns: list[sqlite3.Row], fb: list[sqlite3.Row]) -> list[dict[str, str]]:
@@ -243,6 +356,21 @@ def findings(rep: dict[str, Any], turns: list[sqlite3.Row], fb: list[sqlite3.Row
     if rep["usage_events"] and rep["estimated_usage_events"] / rep["usage_events"] > 0.5:
         add("low", "estimates", "Most worker token numbers are estimates", f"{rep['estimated_usage_events']} of {rep['usage_events']} usage records are estimated.",
             "The provider CLI did not report tokens; treat worker cost as indicative.")
+    idle = rep.get("idle") or {}
+    if idle.get("units", 0) > 100000 and (idle.get("share_pct", 0) >= 5 or idle.get("lead_share_pct", 0) >= 10):
+        add("medium", "idle-cost", "Idle time costs tokens",
+            f"{idle['share_pct']}% of all units, {idle['lead_share_pct']}% of the leads' ({usage_mod.fmt_tokens(idle['units'])}), went to {idle['away_summary_calls']} away-summary recaps "
+            f"and {idle['cold_cache_calls']} cold-cache rebuilds.",
+            "Turn recaps off for squad sessions and compact or /clear the lead before a long user wait or a long wave.")
+    for e in rep.get("engines") or []:
+        if e["runs"] >= 5 and e["success_pct"] < 60:
+            top = ", ".join(f"{k} x{v}" for k, v in sorted(e["reasons"].items(), key=lambda kv: -kv[1])[:3])
+            add("high", f"engine-{e['engine']}", f"{e['engine']} workers fail often", f"{e['success_pct']}% of {e['runs']} runs ok ({top}).",
+                "Shrink slices for this engine (timeouts), fix auth/quota, or route its work to another engine.")
+    it = rep.get("items") or {}
+    if it.get("first_push_n", 0) >= 3 and it.get("first_push_pass_pct", 100) < 60:
+        add("medium", "first-push", "First pushes often fail CI", f"{it['first_push_pass_pct']}% of {it['first_push_n']} first-push pipelines passed.",
+            "Run the pipeline's build/test gates locally before the first push.")
     if not out and n >= 5:
         out.append({"severity": "info", "id": "none", "title": "No inefficiencies detected", "evidence": f"{n} turns analysed.", "suggestion": "Keep collecting data."})
     order = {"high": 0, "medium": 1, "low": 2, "info": 3}
@@ -266,6 +394,25 @@ def render(rep: dict[str, Any]) -> str:
         L += ["", "Agents:"] + [f"  {a['agent']:<22} {a['kind']:<8} runs {a['runs']:>3}  ok {a['success_pct']:>5}%  avg {a['avg_duration_s']:>6.0f}s  units {f(a['units']):>7}  tool-fail {a['tool_fail_pct']:>5}%  blocked {a['blocked']}" for a in rep["agents"]]
     if rep["expensive_turns"]:
         L += ["", "Most expensive turns:"] + [f"  #{e['id']} {e['repo']:<16} {f(e['units']):>8} units  {e['duration_s'] or 0:>6.0f}s  {e['tools']} tools  {e['delegations']} delegations" for e in rep["expensive_turns"]]
+    if rep.get("engines"):
+        L += ["", "Engines (worker runs):"] + [
+            f"  {e['engine']:<22} runs {e['runs']:>3}  ok {e['success_pct']:>5}%  units {f(e['units']):>8}  units/success "
+            f"{f(e['units_per_success']) if e['units_per_success'] is not None else '-':>8}  "
+            + ", ".join(f"{k} {v}" for k, v in sorted(e["reasons"].items(), key=lambda kv: -kv[1])) for e in rep["engines"]]
+    it = rep.get("items") or {}
+    if it.get("rows"):
+        L += ["", f"Work items: {it['count']} (done {it['done']}) | first-push CI pass {it['first_push_pass_pct']}% of {it['first_push_n']}"
+              + (f" | avg lead time {it['avg_lead_time_h']:.1f} h" if it.get("avg_lead_time_h") is not None else "")]
+        for d in it["rows"][:15]:
+            phases = ", ".join(f"{k} {f(v)}" for k, v in sorted(d["units_by_phase"].items(), key=lambda kv: -kv[1])[:4])
+            lead = f"{d['lead_time_h']:.1f} h" if d["lead_time_h"] is not None else "open"
+            fp = {True: "pass", False: "FAIL", None: "-"}[d["first_push_ok"]]
+            L.append(f"  #{d['item']:<8} {lead:>8}  units {f(d['units']):>8}  plan x{d['plan_rounds']} review x{d['review_rounds']}  "
+                     f"PR {'yes' if d['pr_created'] else 'no'}  first-push {fp}  workers {d['worker_ok']}/{d['worker_runs']}  [{phases}]")
+    idle = rep.get("idle") or {}
+    if idle.get("units"):
+        L += ["", f"Idle cost: {f(idle['units'])} units ({idle['share_pct']}% of all, {idle['lead_share_pct']}% of the leads') - away summaries {f(idle['away_summary_units'])} "
+                  f"({idle['away_summary_calls']} calls), cold-cache rebuilds {f(idle['cold_cache_units'])} ({idle['cold_cache_calls']} calls)"]
     L += ["", "Findings:"]
     if not rep["findings"]:
         L.append("  (not enough data yet)")
