@@ -161,9 +161,17 @@ def az_write_violation(command: str, _depth: int = 0, allow_delivery: bool = Fal
             continue
         if _az_is_write(words, args):
             return True
+    # A heredoc body fed to a shell (bash <<EOF) is a script: judge it as one. Other heredoc bodies are data.
+    for script in persona_rules.shell_heredoc_scripts(command):
+        if az_write_violation(script, _depth + 1, allow_delivery):
+            return True
     # Fallback: `az` anywhere (after xargs, `then`, `{ }`, backticks, $( )...): judge the words that follow it up to the next separator.
-    # Quoted literals of pure text consumers (grep "az ... add" docs, echo, git commit -m) are not commands.
-    for m in _AZ_ANYWHERE.finditer(_quoted_text_removed(command)):
+    # Not commands: quoted literals of pure text consumers (grep "az ... add" docs, git commit -m), the unquoted
+    # arguments of echo/printf/grep (`echo daha az run`), and heredoc bodies (cat > notes.md <<EOF, git commit -F -).
+    scan = _quoted_text_removed(persona_rules.split_heredocs(command)[0])
+    for m in _AZ_ANYWHERE.finditer(scan):
+        if _in_text_consumer_args(scan, m.start()):
+            continue
         raw = [w.strip("'\"") for w in m.group(1).split()]
         words = [w for w in raw if not w.startswith("-")][:4]
         if allow_delivery and _az_delivery_ok(words, raw):
@@ -289,6 +297,17 @@ def _quoted_text_removed(command: str) -> str:
         last = en
     return "".join(out) + command[last:]
 
+
+
+def _in_text_consumer_args(command: str, pos: int) -> bool:
+    """True when `pos` lies in the plain arguments of a pure text consumer (echo/printf/grep/rg...) of its own shell
+    segment, outside $( ) and backticks: `echo daha az run` prints text, `echo $(az vm start ...)` still runs az."""
+    head = command[:pos]
+    cut = max(head.rfind(sep) for sep in (";", "&", "|", "\n", "{", "}", "(", "`"))
+    words = head[cut + 1:].split()
+    while words and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=[^$`]*", words[0]):
+        words.pop(0)
+    return bool(words) and os.path.basename(words[0]) in _TEXT_CONSUMERS
 
 def find_repo_root(start_dir: str) -> pathlib.Path:
     cur = pathlib.Path(start_dir).resolve()
