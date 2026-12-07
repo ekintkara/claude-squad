@@ -1,0 +1,11 @@
+{
+  "id": "t2-plan-rubric",
+  "tier": 2,
+  "kind": "plan",
+  "fixture": "shop",
+  "prompt": "Plan only, do not change any code: write an implementation plan for DISCOUNTS.md to PLAN.md with the headings Goal, Slices, Tests and Risks. Split the work into parallel slices; give every slice an 'allowed_paths:' line (no file in two slices) and '- [ ]' acceptance criteria, and name the test command.",
+  "allowed_paths": ["PLAN.md"],
+  "check": ["python3", "{bench}/rubrics/plan_rubric.py", "PLAN.md", "--min-slices", "2"],
+  "solution": "t2-plan-rubric",
+  "needs_workers": false
+}

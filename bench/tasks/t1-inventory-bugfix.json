@@ -1,0 +1,11 @@
+{
+  "id": "t1-inventory-bugfix",
+  "tier": 1,
+  "kind": "code",
+  "fixture": "inventory",
+  "prompt": "tests/test_inventory.py fails. Find the cause in inventory.py and fix it so every test passes. Do not edit the tests.",
+  "allowed_paths": ["inventory.py"],
+  "check": ["python3", "-m", "unittest", "discover", "-q"],
+  "solution": "t1-inventory-bugfix",
+  "needs_workers": false
+}

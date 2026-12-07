@@ -1,0 +1,12 @@
+{
+  "id": "t2-cart-discount",
+  "tier": 2,
+  "kind": "code",
+  "fixture": "shop",
+  "prompt": "Implement the discount-code feature described in DISCOUNTS.md. It is two independent slices: (1) pricing.apply_discount in pricing.py, (2) the discount line in receipt.render in receipt.py. Every test in tests/ must pass. Do not edit the tests or DISCOUNTS.md.",
+  "allowed_paths": ["pricing.py", "receipt.py"],
+  "check": ["python3", "-m", "unittest", "discover", "-q"],
+  "solution": "t2-cart-discount",
+  "slices": 2,
+  "needs_workers": true
+}
