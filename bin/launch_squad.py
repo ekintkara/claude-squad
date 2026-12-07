@@ -27,11 +27,14 @@ Cross-platform Inverted-Pyramid launcher & Git auto-syncer for claude-squad (Win
    - `claude-squad --ask-permissions`  : Keep Claude Code's permission prompts (default: --dangerously-skip-permissions; guardrail hooks still apply)
 
 4. Squad Mission Control (ONE shared live dashboard for all sessions, 127.0.0.1 only, 0 LLM tokens):
-   - `claude-squad`                    : Attaches to the running dashboard, or starts it (detached) + opens the browser if none runs.
+   - `claude-squad`                    : Attaches to the running dashboard, or starts it (detached); a tab opens only if no old dashboard tab reconnects.
                                          Every session registers itself so the dashboard lists all open projects.
    - `claude-squad --ui`               : Same, but always re-open the dashboard page
    - `claude-squad --no-ui`            : Do not start / attach the dashboard
    - `claude-squad --ui-only`          : Run the dashboard server in the foreground (no claude session)
+   - `claude-squad --ui-stop`          : Stop every running dashboard server of this checkout (any port)
+   - `claude-squad --sessions`         : List live claude-squad sessions (pid, repo, started, persona)
+   - `claude-squad --close <pid|all>`  : Terminate a registered, verified session (`all` needs --yes; unsaved work is lost)
 
 5. Token & context control:
    - Squad sessions compact early (default window 500k, trigger at 40% -> compact at ~200k) instead of drifting toward 1M:
@@ -303,7 +306,8 @@ def ui_running() -> bool:
     try:
         import urllib.request
 
-        with urllib.request.urlopen(f"http://127.0.0.1:{ui_port()}/api/sessions", timeout=0.6) as r:
+        req = urllib.request.Request(f"http://127.0.0.1:{ui_port()}/api/sessions", headers={"X-Squad-Probe": "1"})   # a probe is not a dashboard client
+        with urllib.request.urlopen(req, timeout=0.6) as r:
             return r.status == 200
     except Exception:
         return False
@@ -316,9 +320,21 @@ def ui_server_cmd(open_browser: bool) -> list[str]:
     return cmd
 
 
+UI_OPEN_IF_NO_CLIENT_SEC = 5   # an already open dashboard tab reconnects (polls every <= 3 s) within this window
+
+
+def ui_start_cmd(force_open: bool) -> list[str]:
+    """Detached dashboard command: stops with the last session; opens a tab only if no old tab reconnects (no pile-up)."""
+    cmd = ui_server_cmd(open_browser=False) + ["--exit-when-idle"]
+    if not force_open:
+        cmd += ["--open-if-no-client", str(UI_OPEN_IF_NO_CLIENT_SEC)]
+    return cmd
+
+
 def ensure_ui(force_open: bool) -> None:
-    """One shared dashboard for every claude-squad session: attach if it is already running,
-    otherwise start it detached and open the browser. `force_open` re-opens the page when attached."""
+    """One shared dashboard for every claude-squad session: attach if it is already running, otherwise start it
+    detached. The server opens the browser itself only when no existing tab reconnects; `force_open` (--ui) always
+    opens the page."""
     import webbrowser
 
     url = f"http://127.0.0.1:{ui_port()}/"
@@ -340,7 +356,7 @@ def ensure_ui(force_open: bool) -> None:
     else:
         kwargs["start_new_session"] = True
     try:
-        subprocess.Popen(ui_server_cmd(open_browser=False) + ["--exit-when-idle"], **kwargs)   # stops with the last session
+        subprocess.Popen(ui_start_cmd(force_open), **kwargs)
     except Exception as exc:
         print(f"[claude-squad] Could not start Mission Control: {exc}")
         return
@@ -348,8 +364,9 @@ def ensure_ui(force_open: bool) -> None:
         if ui_running():
             break
         time.sleep(0.15)
-    print(f"[claude-squad] Mission Control started: {url}")
-    webbrowser.open(url)
+    print(f"[claude-squad] Mission Control started: {url}  (stop: claude-squad --ui-stop)")
+    if force_open:
+        webbrowser.open(url)
 
 
 DEFAULT_CTX_WINDOW = 500_000   # tokens; owner's choice (compaction point ~200k; lowered from 450k after telemetry showed 84% of dispatcher cache-read came from ctx >150k). Tune with --ctx-window.
@@ -722,6 +739,16 @@ def main() -> int:
     if "--idle" in raw_args:
         extra = raw_args[raw_args.index("--idle") + 1:]
         return subprocess.call([get_python_bin(), str(ORCH_ROOT / "server" / "zcode_idle.py"), *(extra or ["doctor"])])
+
+    if "--ui-stop" in raw_args:
+        return subprocess.call([get_python_bin(), str(ORCH_ROOT / "server" / "lifecycle.py"), "ui-stop"])
+
+    if "--sessions" in raw_args:
+        return subprocess.call([get_python_bin(), str(ORCH_ROOT / "server" / "lifecycle.py"), "sessions"])
+
+    if "--close" in raw_args:
+        extra = raw_args[raw_args.index("--close") + 1:]
+        return subprocess.call([get_python_bin(), str(ORCH_ROOT / "server" / "lifecycle.py"), "close", *extra])
 
     if "--ui-only" in raw_args:
         try:

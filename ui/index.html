@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="squad-token" content="__SQUAD_TOKEN__">
 <title>Squad Mission Control</title>
 <style>
 :root{
@@ -80,6 +81,19 @@ button.pill:hover{border-color:var(--line2);color:var(--txt)}
 .switch{display:flex;align-items:center;gap:8px;margin:0 12px 6px;padding:8px 10px;border:1px solid var(--line);border-radius:var(--r);background:var(--s2);color:var(--mute);font-size:12.5px}
 .switch input{accent-color:var(--accent)}
 .chatlist{flex:1;overflow:auto;padding:4px 8px 16px}
+.sesspanel{margin:0 12px 8px;padding:8px;border:1px solid var(--line);border-radius:var(--r);background:var(--s2);max-height:36vh;overflow:auto}
+.sesspanel h4{margin:0 0 6px;font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--faint);font-weight:650;display:flex;gap:8px;align-items:center}
+.sesspanel h4 small{margin-left:auto;font:11px var(--mono);letter-spacing:0}
+.sessrow{display:flex;align-items:center;gap:8px;padding:5px 2px;border-top:1px solid var(--line);font-size:12.5px}
+.sessrow:first-of-type{border-top:0}
+.sessrow .si{flex:1;min-width:0} .sessrow .si b{display:block;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sessrow .si small{display:block;color:var(--faint);font:11px var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.btn.sm{height:26px;padding:0 9px;font-size:12px}
+.btn.danger{color:var(--fail);border-color:rgba(240,112,126,.45)} .btn.danger:hover{background:rgba(240,112,126,.13);color:var(--fail)}
+.btn:disabled{opacity:.45;cursor:default}
+.sesspanel .stopall{width:100%;justify-content:center;margin-top:8px}
+.downbar{position:fixed;top:calc(var(--top-h) + 8px);left:50%;transform:translateX(-50%);z-index:70;display:flex;gap:10px;align-items:center;padding:9px 16px;border-radius:var(--r);border:1px solid rgba(240,112,126,.5);background:var(--s2);color:var(--fail);box-shadow:0 10px 30px rgba(0,0,0,.45);font-size:13px;max-width:min(640px,92vw)}
+.downbar[hidden]{display:none}
 .chat-item{all:unset;box-sizing:border-box;display:block;width:100%;cursor:pointer;padding:8px 10px;border-radius:var(--r);border:1px solid transparent;transition:background .12s}
 .chat-item:hover{background:var(--s2)}
 .chat-item[aria-current=true]{background:var(--s3);border-color:var(--line2)}
@@ -414,11 +428,13 @@ details.more>summary{cursor:pointer;color:var(--faint);font-size:12.5px;padding:
   </div>
 </header>
 <div class="pop" id="pop" hidden role="dialog" aria-label="Providers"></div>
+<div class="downbar" id="downbar" role="alert" hidden><i class="led"></i><span id="downbar-t"></span></div>
 
 <div class="app" id="app" data-view="live">
   <nav class="chats" id="chats-col" data-i18n-aria="chats_aria" aria-label="Chats">
     <div class="phead"><span data-i18n="chats">Chats</span><em id="chat-count">0</em></div>
     <label class="switch"><input type="checkbox" id="follow" checked><span data-i18n="follow_newest">Follow the newest chat</span></label>
+    <div class="sesspanel" id="sesspanel" data-i18n-aria="ls_title" aria-label="Live sessions"></div>
     <div class="chat-tools"><button class="btn" id="b-stale-all" type="button" data-i18n-title="stale_finished_t" title="Move finished chats to Stale"><svg class="i"><use href="#i-archive"/></svg><span data-i18n="stale_finished">Move finished to stale</span></button></div>
     <div class="chatlist" id="chatlist"></div>
     <div class="navfoot"><svg class="i" style="width:14px;height:14px"><use href="#i-bolt"/></svg><span data-i18n="nav_hint">Each new chat (/clear, new window) is listed here</span></div>
@@ -602,7 +618,15 @@ details.more>summary{cursor:pointer;color:var(--faint);font-size:12.5px;padding:
       ch_none: "No stream recorded for this run (older runs had no log). The summary below comes from the run's end event.", ch_err: "Could not load the stream: {0}",
       ch_earlier: "{0} earlier lines not shown", ch_final: "Final report", ch_done_ok: "finished", ch_done_fail: "failed", ch_no_activity: "No activity recorded for this agent yet.",
       sec_active: "Active", sec_recent: "Recent", sec_stale: "Stale", stale_mark: "Mark as stale", stale_restore: "Restore from stale", stale_finished: "Move finished to stale",
-      stale_finished_t: "Move every chat that is not working and has been quiet for 30 minutes to Stale (reversible)", stale_moved: "{0} chat(s) moved to Stale", stale_none: "Nothing to move: no finished chat older than 30 minutes.", live_proc: "live session"
+      stale_finished_t: "Move every chat that is not working and has been quiet for 30 minutes to Stale (reversible)", stale_moved: "{0} chat(s) moved to Stale", stale_none: "Nothing to move: no finished chat older than 30 minutes.", live_proc: "live session",
+      ls_title: "Live sessions", ls_none: "No live claude-squad session.", ls_close: "Close", ls_close_t: "End this claude-squad session (terminates its process)",
+      ls_close_confirm: "Close the claude-squad session in {0} (pid {1})?\n\nThe Claude process is terminated; unsaved work in that session is lost.",
+      ls_closed: "Session closed: {0}", ls_close_fail: "Could not close the session: {0}", ls_stop: "Stop dashboard",
+      ls_stop_t: "Stop this dashboard server (sessions keep running; the next claude-squad start brings it back)",
+      ls_stop_confirm: "Stop the dashboard server? Sessions keep running. This tab reconnects when the dashboard is started again.",
+      ls_stop_fail: "Could not stop the dashboard: {0}",
+      down_banner: "Dashboard stopped — reconnecting… (it comes back with the next claude-squad start; you can also close this tab)",
+      down_stopped: "Dashboard stopped on request — this tab reconnects when it is started again."
     },
     tr: {
       z_leads: "Liderler ve denetçiler", z_ext: "Harici", legend_run: "işçi çalışması", legend_run_t: "Biten işçi çalışmaları haritada 10 dakika kalır; başarısız olanlar siz açana kadar ya da 30 dakika boyunca kalır.",
@@ -613,7 +637,15 @@ details.more>summary{cursor:pointer;color:var(--faint);font-size:12.5px;padding:
       ch_none: "Bu çalışma için kayıtlı akış yok (eski çalışmaların logu yoktu). Aşağıdaki özet çalışmanın bitiş olayından gelir.", ch_err: "Akış yüklenemedi: {0}",
       ch_earlier: "{0} önceki satır gösterilmiyor", ch_final: "Son rapor", ch_done_ok: "bitti", ch_done_fail: "hata", ch_no_activity: "Bu ajan için henüz kayıtlı etkinlik yok.",
       sec_active: "Aktif", sec_recent: "Son", sec_stale: "Eski", stale_mark: "Eski olarak işaretle", stale_restore: "Eskilerden geri al", stale_finished: "Bitenleri eskiye taşı",
-      stale_finished_t: "Çalışmayan ve 30 dakikadır sessiz olan tüm sohbetleri Eski bölümüne taşı (geri alınabilir)", stale_moved: "{0} sohbet Eski bölümüne taşındı", stale_none: "Taşınacak bir şey yok: 30 dakikadan eski biten sohbet yok.", live_proc: "canlı oturum"
+      stale_finished_t: "Çalışmayan ve 30 dakikadır sessiz olan tüm sohbetleri Eski bölümüne taşı (geri alınabilir)", stale_moved: "{0} sohbet Eski bölümüne taşındı", stale_none: "Taşınacak bir şey yok: 30 dakikadan eski biten sohbet yok.", live_proc: "canlı oturum",
+      ls_title: "Canlı oturumlar", ls_none: "Canlı claude-squad oturumu yok.", ls_close: "Kapat", ls_close_t: "Bu claude-squad oturumunu sonlandır (sürecini kapatır)",
+      ls_close_confirm: "{0} içindeki claude-squad oturumu (pid {1}) kapatılsın mı?\n\nClaude süreci sonlandırılır; o oturumdaki kaydedilmemiş iş kaybolur.",
+      ls_closed: "Oturum kapatıldı: {0}", ls_close_fail: "Oturum kapatılamadı: {0}", ls_stop: "Dashboard'u kapat",
+      ls_stop_t: "Bu dashboard sunucusunu durdur (oturumlar çalışmaya devam eder; bir sonraki claude-squad başlangıcında geri gelir)",
+      ls_stop_confirm: "Dashboard sunucusu kapatılsın mı? Oturumlar çalışmaya devam eder. Dashboard yeniden başlatılınca bu sekme otomatik bağlanır.",
+      ls_stop_fail: "Dashboard kapatılamadı: {0}",
+      down_banner: "Dashboard durdu — yeniden bağlanılıyor… (bir sonraki claude-squad başlangıcında geri gelir; bu sekmeyi kapatabilirsiniz)",
+      down_stopped: "Dashboard isteğinizle kapatıldı — yeniden başlatılınca bu sekme otomatik bağlanır."
     }
   });
 
@@ -2558,13 +2590,14 @@ details.more>summary{cursor:pointer;color:var(--faint);font-size:12.5px;padding:
   function connect() {
     setConn("wait", retry ? "c_reconnecting" : "c_connecting");
     es = new EventSource("/events");
-    es.onopen = function () { retry = 0; setConn("on", "c_live"); loadHistory(); };
+    es.onopen = function () { retry = 0; setConn("on", "c_live"); markUp(); loadHistory(); };
     es.onmessage = function (m) { try { ingest(JSON.parse(m.data), historyLoaded); } catch (e) {} };
     es.onerror = function () {
       setConn("off", "c_down");
+      if (es && es.readyState !== 2) return;   // CONNECTING: the browser retries natively (server sends retry: 2000), also in background tabs
       if (es) { es.close(); es = null; }
       retry++;
-      setTimeout(connect, Math.min(1000 * Math.pow(1.6, retry), 8000));
+      setTimeout(connect, Math.min(1000 * Math.pow(1.6, retry), 3000));
     };
   }
 
@@ -2606,11 +2639,70 @@ details.more>summary{cursor:pointer;color:var(--faint);font-size:12.5px;padding:
   $("p-prov").addEventListener("click", function (e) { e.stopPropagation(); var p = $("pop"); p.hidden = !p.hidden; this.setAttribute("aria-expanded", String(!p.hidden)); });
   document.addEventListener("click", function (e) { var p = $("pop"); if (!p.hidden && !p.contains(e.target)) { p.hidden = true; $("p-prov").setAttribute("aria-expanded", "false"); } });
 
-  /* ---------------------------------------------------------------- sessions registry (live dots) */
-  function pollSessions() {
-    fetch("/api/sessions", {cache: "no-store"}).then(function (r) { return r.json(); }).then(function (arr) { sessions = arr; renderChats(); }).catch(function () {});
+  /* ---------------------------------------------------------------- server liveness (one tab, reused across restarts) */
+  var TOKEN = (document.querySelector('meta[name="squad-token"]') || {}).content || "";
+  var serverUp = true, downFails = 0, stoppedByUser = false;
+  function refreshToken() {
+    return fetch("/api/token", {cache: "no-store"}).then(function (r) { if (!r.ok) throw new Error("token"); return r.json(); })
+      .then(function (j) { TOKEN = j.token || TOKEN; return TOKEN; });
   }
-  setInterval(pollSessions, 4000); pollSessions();
+  function postCtl(path, body, again) {
+    return fetch(path, {method: "POST", cache: "no-store", headers: {"Content-Type": "application/json", "X-Squad-Token": TOKEN}, body: JSON.stringify(body || {})})
+      .then(function (r) {
+        if (r.status === 403 && !again) return refreshToken().then(function () { return postCtl(path, body, true); });   // server restarted: new token
+        return r.json().catch(function () { return {}; }).then(function (j) { if (!r.ok || !j.ok) throw new Error(j.error || ("HTTP " + r.status)); return j; });
+      });
+  }
+  function showDown() { var b = $("downbar"); $("downbar-t").textContent = t(stoppedByUser ? "down_stopped" : "down_banner"); b.hidden = false; }
+  function markDown() { downFails++; if (serverUp) { serverUp = false; showDown(); } }
+  function markUp() {
+    downFails = 0;
+    if (serverUp) return;
+    serverUp = true; stoppedByUser = false; $("downbar").hidden = true;
+    refreshToken().catch(function () {});
+    if (!es) connect();
+    pollProviders(); fetchUsage();
+  }
+
+  /* ---------------------------------------------------------------- sessions registry (live dots + close controls) */
+  function renderLivePanel() {
+    var box = $("sesspanel"); if (!box) return;
+    box.textContent = "";
+    var h = el("h4"); h.appendChild(el("i", "led" + (sessions.length ? " live" : ""))); h.appendChild(el("span", "", t("ls_title"))); h.appendChild(el("small", "", String(sessions.length))); box.appendChild(h);
+    if (!sessions.length) box.appendChild(el("div", "hint", t("ls_none")));
+    var now = Date.now() / 1000;
+    sessions.forEach(function (se) {
+      var row = el("div", "sessrow"), info = el("div", "si"), name = se.repo || norm(se.repo_path).split("/").pop() || "?";
+      info.appendChild(el("b", "", name)); info.title = se.repo_path || "";
+      info.appendChild(el("small", "", (se.persona || "") + " · pid " + se.pid + (se.started ? " · " + t("up", fmtAge(now - se.started)) : "")));
+      row.appendChild(info);
+      var b = el("button", "btn sm danger", t("ls_close")); b.type = "button"; b.title = t("ls_close_t"); b.setAttribute("aria-label", t("ls_close") + ": " + name + " (pid " + se.pid + ")");
+      b.addEventListener("click", function () {
+        if (!window.confirm(t("ls_close_confirm", name).replace("{1}", String(se.pid)))) return;
+        b.disabled = true;
+        postCtl("/api/sessions/close", {pid: se.pid}).then(function () { alertBanner("ok", t("ls_closed", name)); pollSessions(); })
+          .catch(function (e) { b.disabled = false; alertBanner("blocked", t("ls_close_fail", e.message)); });
+      });
+      row.appendChild(b); box.appendChild(row);
+    });
+    var stop = el("button", "btn sm stopall", t("ls_stop")); stop.type = "button"; stop.title = t("ls_stop_t"); stop.disabled = !serverUp;
+    stop.addEventListener("click", function () {
+      if (!window.confirm(t("ls_stop_confirm"))) return;
+      stop.disabled = true;
+      postCtl("/api/shutdown", {}).then(function () { stoppedByUser = true; markDown(); showDown(); })
+        .catch(function (e) { stop.disabled = false; alertBanner("blocked", t("ls_stop_fail", e.message)); });
+    });
+    box.appendChild(stop);
+  }
+  var sessTimer = null;
+  function pollSessions() {
+    clearTimeout(sessTimer);
+    fetch("/api/sessions", {cache: "no-store"}).then(function (r) { if (!r.ok) throw new Error("sessions"); return r.json(); })
+      .then(function (arr) { markUp(); sessions = arr; renderChats(); renderLivePanel(); })
+      .catch(function () { markDown(); renderLivePanel(); })
+      .then(function () { sessTimer = setTimeout(pollSessions, serverUp ? 4000 : Math.min(3000, 750 * Math.pow(1.5, downFails))); });   // <= 3 s while disconnected
+  }
+  pollSessions();
   setInterval(renderChats, 15000);
 
   /* ---------------------------------------------------------------- views + chrome */
@@ -2660,6 +2752,7 @@ details.more>summary{cursor:pointer;color:var(--faint);font-size:12.5px;padding:
     mapRelabel();
     $("langlbl").textContent = t("lang_next"); $("conntxt").textContent = t(connKey);
     renderAll(); renderModels(); if (provState && provState.glm) renderProviders(provState);
+    renderLivePanel(); if (!serverUp) showDown();
     if (tab === "tokens") renderTokens(); if (tab === "metrics") renderMetrics();
     if (selAgent) scheduleDetail();
   }

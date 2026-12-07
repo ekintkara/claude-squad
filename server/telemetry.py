@@ -284,15 +284,26 @@ SESSIONS_DIR = TELEMETRY_DIR / "sessions"
 def register_session(repo: str, persona: str) -> None:
     """Record a running claude-squad session (one file per PID). Best-effort; never raises.
     The launcher execv()s into claude on POSIX, so the PID stays valid for the session's lifetime;
-    liveness is checked by PID in ui_server (stale files are pruned there)."""
+    liveness is checked by PID + process start time in server/lifecycle.py (stale files are pruned there)."""
     try:
         SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            import sys
+
+            here = str(pathlib.Path(__file__).resolve().parent)
+            if here not in sys.path:
+                sys.path.insert(0, here)
+            from lifecycle import proc_start_time  # same directory; optional
+            start_time = proc_start_time(os.getpid())
+        except Exception:
+            start_time = None
         rec = {
             "pid": os.getpid(),
             "repo": pathlib.Path(repo).name,
             "repo_path": str(repo),
             "persona": persona,
             "started": round(time.time(), 3),
+            "start_time": start_time,
         }
         (SESSIONS_DIR / f"{os.getpid()}.json").write_text(json.dumps(rec), encoding="utf-8")
     except Exception:

@@ -49,13 +49,21 @@ claude-squad --ask-permissions # Opsiyonel: izin sorularını geri açar (varsay
 Hangi ajan ne diyor, kim kime ne görev veriyor, hangi araç çağrısı guardrail'e takıldı: hepsini canlı izle.
 
 ```bash
-claude-squad             # dashboard çalışmıyorsa arka planda başlatır + tarayıcıyı açar; çalışıyorsa ona bağlanır
-claude-squad --ui        # aynı, ama çalışsa bile sayfayı yeniden açar
+claude-squad             # dashboard çalışmıyorsa arka planda başlatır; çalışıyorsa ona bağlanır (sekme açma kuralı aşağıda)
+claude-squad --ui        # aynı, ama her durumda sayfayı açar
 claude-squad --no-ui     # dashboard'a hiç dokunma
 claude-squad --ui-only   # yalnızca dashboard sunucusu (önde çalışır, Ctrl+C ile durur)
+claude-squad --ui-stop   # bu checkout'un çalışan tüm dashboard sunucularını durdurur (her port) ve ne durdurduğunu yazar
+claude-squad --sessions  # canlı claude-squad oturumlarını listeler (pid, başlangıç, persona, repo)
+claude-squad --close <pid>        # o oturumun Claude sürecini sonlandırır (kaydedilmemiş iş kaybolur)
+claude-squad --close all --yes    # tüm canlı oturumları kapatır (--yes zorunlu)
 ```
 
-* **Çok proje / çok terminal:** tüm `claude-squad` oturumları TEK bir dashboard'u paylaşır (ilk başlatan sunucuyu açar, diğerleri bağlanır). Her oturum `~/.claude/squad-telemetry/sessions/<pid>.json` dosyasıyla kendini kaydeder; soldaki **Sohbetler** listesi sohbetleri projeye göre gruplar, açık oturumu olan projenin yanında yeşil nokta yanar. Kapanan oturumlar PID kontrolüyle otomatik silinir.
+* **Sekmeler birikmez:** açık bir dashboard sekmesi sunucu durunca "Dashboard durdu — yeniden bağlanılıyor" şeridi gösterir ve en geç 3 sn arayla yeniden dener; sunucu aynı portta tekrar başlayınca sessizce bağlanır. Başlatıcı tarayıcıyı körlemesine açmaz: sunucuyu `--open-if-no-client 5` ile başlatır, sunucu yalnızca 5 sn içinde eski bir sekme bağlanmazsa yeni sekme açar. `--ui` sayfayı her zaman açar.
+* **Kendiliğinden kapanma:** başlatıcının açtığı sunucu son oturum bittikten ~20 sn sonra kapanır (`SQUAD_UI_IDLE_EXIT`, başlangıç payı `SQUAD_UI_START_GRACE`=90). Elle açılanlar dahil her sunucu, canlı oturum **ve** bağlı sayfa/API istemcisi olmadan `SQUAD_UI_MAX_IDLE_SEC` saniye (varsayılan 1800; `0` kapatır) geçince kapanır. Kapanırken ölü oturumların kayıt dosyalarını siler.
+* **Kapatma düğmeleri:** soldaki **Canlı oturumlar** kutusunda her oturumun yanında **Kapat** (onay sorar; Claude süreci sonlandırılır) ve altta **Dashboard'u kapat** düğmesi vardır. İkisi de sunucunun her açılışta ürettiği rastgele belirteci (`X-Squad-Token`) ister; belirteçsiz, loopback dışı `Host`'lu ya da farklı `Origin`'li istekler 403 alır. Yalnızca kayıtta olan, başlangıç zamanı tutan ve komutu `claude`/`launch_squad` olan süreçler kapatılır; başka hiçbir süreç öldürülmez.
+
+* **Çok proje / çok terminal:** tüm `claude-squad` oturumları TEK bir dashboard'u paylaşır (ilk başlatan sunucuyu açar, diğerleri bağlanır). Her oturum `~/.claude/squad-telemetry/sessions/<pid>.json` dosyasıyla kendini kaydeder; soldaki **Sohbetler** listesi sohbetleri projeye göre gruplar, açık oturumu olan projenin yanında yeşil nokta yanar. Kayıt sürecin başlangıç zamanını da tutar; kapanan oturumlar (PID yeniden kullanılsa bile) PID + başlangıç zamanı kontrolüyle otomatik silinir.
 
 * Adres: `http://127.0.0.1:8765/` (yalnızca localhost; port için `SQUAD_UI_PORT`).
 * **Dört görünüm** (üstte): **Canlı** (varsayılan: seçili sohbetin konuşması), **Harita** (canlı topoloji), **Token**, **Metrikler**. Üst çubuk anlık durumu özetler: çalışan ajan sayısı, yedeğe geçiş, engellenen çağrı, toplam birim, sağlayıcı sağlığı (tıklayınca açılır), bağlantı. Yedeğe geçiş / guardrail engeli / bağlam sıkıştırması sağ altta kısa bildirim olarak çıkar. Adres `#live`, `#map`, `#tokens`, `#metrics` ile doğrudan açılır; `/` arama kutusuna odaklar.
