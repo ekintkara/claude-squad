@@ -211,7 +211,7 @@ class FeedbackAndBackfillTests(Base):
 class ReportTests(Base):
     def test_report_numbers_and_findings(self):
         for _ in range(6):
-            self.a_turn(tools=9, fail=3)                              # lead does everything itself, repeated failures
+            self.a_turn(tools=9, fail=3, output="done")               # lead does everything itself, repeated failures
         self.a_turn(tools=2, delegate="researcher")
         rep = self.rep.compute(days=7)
         ov = rep["overview"]
@@ -224,6 +224,16 @@ class ReportTests(Base):
         text = self.rep.render(rep)
         self.assertIn("Findings:", text)
         self.assertIn("researcher", text)
+
+    def test_gate_phase_turns_are_exempt_from_inline_heavy(self):
+        for _ in range(6):
+            self.a_turn(tools=9, output="12 passed in 1s")            # build/test gate loop: tests outcome inside the turn
+        rep = self.rep.compute(days=7)
+        self.assertEqual(rep["lead"]["inline_heavy_count"], 0)
+        self.assertNotIn("inline-heavy", {f["id"] for f in rep["findings"]})
+        for _ in range(6):
+            self.a_turn(tools=30, output="12 passed in 1s")           # even a gate phase has a ceiling
+        self.assertEqual(self.rep.compute(days=7)["lead"]["inline_heavy_count"], 6)
 
     def test_quiet_data_produces_no_noise(self):
         self.a_turn(tools=2)

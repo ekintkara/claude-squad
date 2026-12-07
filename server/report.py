@@ -23,6 +23,7 @@ import metrics  # noqa: E402
 import usage as usage_mod  # noqa: E402
 
 INLINE_HEAVY_TOOLS = 8
+GATE_PHASE_FACTOR = 3   # a skill phase with build/test/git gates legitimately needs this many times more lead tool calls
 LONG_TURN_S = 600
 
 
@@ -100,10 +101,22 @@ def compute(days: int = 7, repo: str = "") -> dict[str, Any]:
         a["tool_fail_pct"] = _pct(a["tool_fail"], a["tools"])
         agent_rows.append(a)
     agent_rows.sort(key=lambda a: -a["units"])
+    def _gate_phase(t: sqlite3.Row) -> bool:
+        """The ledger is content-free (no commands), so a skill phase running dotnet/npm/vitest/git gates is recognised by
+        its footprint: the turn carries a task slug, or it produced a tests outcome (a gate run) inside its time window."""
+        if t["task"]:
+            return True
+        end = t["end_ts"] if t["end_ts"] is not None else float("inf")
+        return any(o["kind"] == "tests" and o["repo"] == t["repo"] and t["start_ts"] <= o["ts"] <= end for o in outc)
+
+    def _inline_heavy(t: sqlite3.Row) -> bool:
+        limit = INLINE_HEAVY_TOOLS * (GATE_PHASE_FACTOR if _gate_phase(t) else 1)
+        return t["tools_inline"] >= limit and t["delegations"] == 0
+
     lead = {
         "turns": len(turns), "tools_inline": sum(t["tools_inline"] for t in turns),
         "turns_with_delegation": sum(1 for t in turns if t["delegations"]),
-        "turns_inline_heavy": [t for t in turns if t["tools_inline"] >= INLINE_HEAVY_TOOLS and t["delegations"] == 0],
+        "turns_inline_heavy": [t for t in turns if _inline_heavy(t)],
     }
     lead["inline_heavy_count"] = len(lead["turns_inline_heavy"])
     lead["inline_heavy_units"] = round(sum(t["units"] for t in lead.pop("turns_inline_heavy")), 1)

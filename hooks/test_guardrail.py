@@ -189,6 +189,39 @@ class GuardrailTests(unittest.TestCase):
         )
         self.assertEqual(blocked["hookSpecificOutput"]["permissionDecision"], "deny")
 
+    def _bash(self, cmd, persona="core-implementer"):
+        return run_hook({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": str(self.repo)}, {"SQUAD_ACTIVE_PERSONA": persona})
+
+    def test_az_reads_allowed_writes_blocked(self):
+        for cmd in ("az account show -o json; sed 's/=.*/=set/' f", "az account show && echo a=set/ x",
+                    "az repos pr list --status active", "az account get-access-token | jq .x", "az boards work-item show --id 1"):
+            self.assertEqual(self._bash(cmd), {}, cmd)
+        for cmd in ("az group delete -n x", "az repos pr create --title t", "az repos pr update --id 1", "az account set -s x",
+                    "echo hi; az group delete -n x", "bash -c 'az group delete -n x'", "git push origin feature/x"):
+            self.assertEqual(self._bash(cmd)["hookSpecificOutput"]["permissionDecision"], "deny", cmd)
+
+    def test_az_write_hidden_behind_shell_constructs_blocked(self):
+        for cmd in ("echo `az group delete -n x`", "{ az group delete -n x; }", "if true; then az group delete -n x; fi",
+                    "ls | xargs -I{} az group delete -n {}"):
+            self.assertEqual(self._bash(cmd)["hookSpecificOutput"]["permissionDecision"], "deny", cmd)
+
+    def test_git_global_options_and_branch_for_read_only_persona(self):
+        for cmd in ("git -C . commit -m x", "git -C . worktree remove x", "git branch newname", "git branch -D x"):
+            self.assertEqual(self._bash(cmd, "adversarial-reviewer")["hookSpecificOutput"]["permissionDecision"], "deny", cmd)
+        for cmd in ("git branch --list", "git branch -a", "git worktree list", "git -C . status"):
+            self.assertEqual(self._bash(cmd, "adversarial-reviewer"), {}, cmd)
+
+    def test_architect_denial_message_and_scratch_dir(self):
+        denied = run_hook({"tool_name": "Write", "tool_input": {"file_path": "/tmp/plan.md", "content": "x"}, "cwd": str(self.repo)},
+                          {"SQUAD_ACTIVE_PERSONA": "oracle-architect"})
+        self.assertIn("dispatcher persists it via @doc-writer", denied["hookSpecificOutput"]["permissionDecisionReason"])
+        scratch = os.path.join(tempfile.gettempdir(), "squad-scratch-abc", "n.md")
+        for persona in ("oracle-architect", "adversarial-reviewer", "researcher"):
+            self.assertEqual(run_hook({"tool_name": "Write", "tool_input": {"file_path": scratch, "content": "x"}, "cwd": str(self.repo)},
+                                      {"SQUAD_ACTIVE_PERSONA": persona}), {}, persona)
+            self.assertEqual(self._bash(f"echo x > {scratch}", persona), {}, persona)
+            self.assertEqual(self._bash(f"touch {scratch}", persona), {}, persona)
+
 
 if __name__ == "__main__":
     unittest.main()

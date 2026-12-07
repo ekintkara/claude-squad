@@ -147,6 +147,8 @@ Bir skill/betik squad oturumunun Bash'inden kendi `claude -p` oturumunu (ör. Op
 
 **Uzun süren, ayrı süreç başlatan skill'ler:** dispatcher'ın tanımı, başlatıcının çıktısını kırpmadan (`| tail`) çalıştırmasını, "başladı" satırını doğrulamasını, skill'in kendi bekleme/izleme komutunu arka plan Bash görevi olarak koşmasını ve turu o şekilde bitirmesini söyler; görev bitince harness dispatcher'ı uyandırır, sonucu aktarır ya da engeli kullanıcıya sorar. Böylece arka plan koşuları sahipsiz ve sessiz kalmaz.
 
+**Dalga ve çalışma kuralları:** dispatcher kullanıcıyı yalnız ürün kararı, geri alınamaz işlem, kimlik bilgisi ve kapsam için bekletir; işçi hatası, yeniden deneme ve dilim boyutu onundur (önce dar dilimle yeniden dene, sonra motor değiştir, sonra raporla). Başarısız ya da zaman aşımına uğrayan dalga "başarısız işçi" sayılmaz: önce worktree'de `git status`, `git diff --stat`, görevin kendi build+test'i ve `.ai/specs/<slug>/02-parallel-wave.json` (veya `wave_result` aracı) okunur; gerçek durum diskteki durumdur. Planlama derinlik-öncelikli, aynı anda en çok 2 iş kodlamada; aynı worktree'deki dilimler `allowed_paths` ayrık değilse sırayla koşar. `git push` ve uzak PR yazmaları kilitli kalır; iş bitince kullanıcıya hazır bir push betiği verilir. Kullanıcı mesajları en çok 3 satırla açılır: ne bitti, ne takıldı, kullanıcının yapacağı tek şey.
+
 ---
 
 ## Genel Amaçlı Uzman Ajanlar (her iş için bir ajan, ama genel roller)

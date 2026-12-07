@@ -127,6 +127,23 @@ class ShellRuleTests(unittest.TestCase):
                     "gh run list --limit 5", "gh pr view 12", "docker ps", "docker logs web | tail", "az boards work-item show --id 1"):
             self.assertEqual(self.v("devops-engineer", cmd), "", cmd)
 
+    def test_git_worktree_list_allowed_mutations_blocked(self):
+        self.assertEqual(self.v("researcher", "git worktree list"), "")
+        self.assertEqual(self.v("researcher", "git worktree list --porcelain | head"), "")
+        for sub in ("add ../x", "remove x", "prune", "move a b", "lock x", "unlock x"):
+            self.assertNotEqual(self.v("researcher", "git worktree " + sub), "", sub)
+
+    def test_scratch_dir_writable_for_read_only(self):
+        import tempfile
+        scratch = os.path.join(tempfile.gettempdir(), "squad-scratch-1", "a.txt")
+        self.assertTrue(persona_rules._scratch_ok(scratch))
+        self.assertFalse(persona_rules._scratch_ok(os.path.join(tempfile.gettempdir(), "other", "a.txt")))
+        self.assertFalse(persona_rules._scratch_ok(os.path.join(tempfile.gettempdir(), "squad-scratch-1", "..", "x")))
+        self.assertFalse(persona_rules._scratch_ok("src/a.py"))
+        for persona in ("researcher", "adversarial-reviewer", "debugger"):
+            self.assertEqual(self.v(persona, f"echo x > {scratch}"), "")
+            self.assertEqual(self.v(persona, f"mkdir -p {os.path.dirname(scratch)}"), "")
+
     def test_other_personas_are_untouched(self):
         self.assertEqual(self.v("core-implementer", "rm -rf build && echo x > a"), "")
 

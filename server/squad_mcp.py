@@ -193,6 +193,12 @@ def _budget_note(slug: str) -> dict[str, Any] | None:
 _BOARD_LOCK = threading.Lock()
 _BOARD_REPOS: dict[str, pathlib.Path] = {}  # base task slug -> base repo (workers may run in a git worktree)
 BOARD_MAX_LINES = 30
+_BOARD_REPOS_LOCK = threading.Lock()
+
+
+def _set_board_repo(slug: str, repo: pathlib.Path) -> None:
+    with _BOARD_REPOS_LOCK:
+        _BOARD_REPOS[(slug or "").split("--")[0]] = repo
 
 
 def _base_slug(slug: str) -> str:
@@ -215,7 +221,7 @@ def _board_append(repo: pathlib.Path, slug: str, persona: str, model: str, parse
     """One compact line per finished worker: who, status, what, which files, open issues. Pull-based: later agents
     receive the tail in their prompt (<= ~1.4k chars) or can Read the file; nothing is pushed into anyone's context."""
     try:
-        _BOARD_REPOS[_base_slug(slug)] = repo
+        _set_board_repo(slug, repo)
         f = _board_file(repo, slug)
         f.parent.mkdir(parents=True, exist_ok=True)
         status_val = _clean(parsed.get("status") or parsed.get("verdict") or "done", 24)
@@ -508,7 +514,15 @@ def discover_existing_repo_context(repo_root: pathlib.Path) -> dict[str, Any]:
     }
 
 
+_AI_DIRS_LOCK = threading.RLock()   # tool calls run concurrently: .git/info/exclude and the context files are edited by one at a time
+
+
 def ensure_ai_dirs(repo_root: pathlib.Path) -> pathlib.Path:
+    with _AI_DIRS_LOCK:
+        return _ensure_ai_dirs_impl(repo_root)
+
+
+def _ensure_ai_dirs_impl(repo_root: pathlib.Path) -> pathlib.Path:
     ai_dir = repo_root / ".ai"
     (ai_dir / "context").mkdir(parents=True, exist_ok=True)
     (ai_dir / "specs").mkdir(parents=True, exist_ok=True)
@@ -566,17 +580,40 @@ def ensure_ai_dirs(repo_root: pathlib.Path) -> pathlib.Path:
 # chain (GLM -> Gemini -> Codex accounts -> Claude, 900 s each) could run for hours and the lead never got a result.
 # ---------------------------------------------------------------------------
 TOOL_DEADLINE_SEC = int(os.environ.get("SQUAD_TOOL_DEADLINE_SEC", "1500") or 1500)
+WAVE_DEADLINE_SEC = int(os.environ.get("SQUAD_WAVE_DEADLINE_SEC", "1200") or 1200)   # default wall-clock cap of one wave
+CLIENT_IDLE_LIMIT_SEC = int(os.environ.get("SQUAD_CLIENT_IDLE_LIMIT_SEC", "1800") or 1800)   # the MCP client gives up after this
+WAVE_DEADLINE_MAX_SEC = CLIENT_IDLE_LIMIT_SEC - 100   # a wave_timeout_sec above this could not return before the client gives up
+SLICE_TIMEOUT_DEFAULT_SEC = int(os.environ.get("SQUAD_SLICE_TIMEOUT_SEC", "1200") or 1200)
+PROGRESS_INTERVAL_SEC = float(os.environ.get("SQUAD_PROGRESS_INTERVAL_SEC", "30") or 30)
+MAX_CONCURRENT_CALLS = 8
 _MIN_WORKER_SEC = 20
 _DL = threading.local()
 
 
-def _set_deadline(deadline: float | None) -> None:
-    _DL.deadline = deadline
+class Deadline:
+    """Mutable absolute deadline of one tool call. A wave deadline has the call's deadline as parent, so cancelling the
+    call (or its client going away) also stops every slice that is still to start."""
+
+    def __init__(self, at: float, parent: "Deadline | None" = None):
+        self._at = at
+        self.parent = parent
+        self.cancelled = False
+
+    @property
+    def at(self) -> float:
+        return self._at if self.parent is None else min(self._at, self.parent.at)
+
+    def expire(self) -> None:
+        self._at = 0.0
+
+
+def _set_deadline(deadline: "float | Deadline | None") -> None:
+    _DL.deadline = Deadline(float(deadline)) if isinstance(deadline, (int, float)) else deadline
 
 
 def _remaining_sec() -> float | None:
     d = getattr(_DL, "deadline", None)
-    return None if d is None else d - time.time()
+    return None if d is None else d.at - time.time()
 
 
 def _cap_timeout(timeout_sec: int) -> int:
@@ -592,11 +629,72 @@ def _deadline_result(started: float) -> dict[str, Any]:
             "duration_sec": round(time.time() - started, 2)}
 
 
-def _with_deadline(fn, deadline: float | None):
+def _with_deadline(fn, deadline: "float | Deadline | None"):
     def run(*a, **kw):
         _set_deadline(deadline)
         return fn(*a, **kw)
     return run
+
+
+class _SliceLog:
+    """Append-only worker log (.ai/specs/<slug>/<slice>.log), flushed per line so the lead can tail a running worker."""
+
+    def __init__(self, path: pathlib.Path):
+        self._lock = threading.Lock()
+        self._f = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._f = open(path, "a", encoding="utf-8", errors="replace")
+        except OSError:
+            self._f = None
+
+    def write(self, text: str, prefix: str = "") -> None:
+        if self._f is None or not text:
+            return
+        with self._lock:
+            try:
+                self._f.write(prefix + text if text.endswith("\n") else prefix + text + "\n")
+                self._f.flush()
+            except (OSError, ValueError):
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            if self._f is not None:
+                try:
+                    self._f.close()
+                except OSError:
+                    pass
+                self._f = None
+
+
+def _current_log() -> "_SliceLog | None":
+    return getattr(_DL, "slice_log", None)
+
+
+_GLM_TIMEOUTS = 0   # consecutive GLM worker timeouts (reset by a GLM success)
+_GLM_TIMEOUT_LOCK = threading.Lock()
+GLM_TIMEOUT_ALERT_AFTER = 2
+GLM_ROUTING_HINT = "GLM hit its timeout repeatedly: split the slice smaller, or pass engine=gemini (or delegate to Codex) for this work."
+
+
+def _note_glm_timeout(cwd: pathlib.Path, persona: str, task_slug: str, timeout_sec: int) -> str:
+    """Counts consecutive GLM timeouts; from the second on emits an alert event and returns a routing hint."""
+    global _GLM_TIMEOUTS
+    with _GLM_TIMEOUT_LOCK:
+        _GLM_TIMEOUTS += 1
+        n = _GLM_TIMEOUTS
+    if n < GLM_TIMEOUT_ALERT_AFTER:
+        return ""
+    telemetry.emit_event("alert", sender="squad-mcp", recipient=_lead_name(), repo=str(cwd), task_slug=task_slug, model="glm",
+                         status="warn", headline=f"GLM worker timed out {n}x in a row (limit {timeout_sec}s). {GLM_ROUTING_HINT}"[:300])
+    return GLM_ROUTING_HINT
+
+
+def _note_glm_ok() -> None:
+    global _GLM_TIMEOUTS
+    with _GLM_TIMEOUT_LOCK:
+        _GLM_TIMEOUTS = 0
 
 
 def _kill_group(proc: "subprocess.Popen[str]", grace: float = 3.0) -> None:
@@ -642,6 +740,9 @@ def git_changed_paths(repo_root: pathlib.Path) -> set[str]:
     return paths
 
 
+_SCOPE_LOCK = threading.RLock()
+
+
 def enforce_post_run_scope(
     repo_root: pathlib.Path,
     before_paths: set[str],
@@ -661,6 +762,7 @@ def enforce_post_run_scope(
                          if not (guardrail.glob_matches(r, sibling_allowed) and not guardrail.glob_matches(r, own_allowed or []))]
     violations: list[str] = []
 
+    _SCOPE_LOCK.acquire()   # os.environ is process-wide: concurrent slices/waves must not see each other's persona
     old_persona = os.environ.get("SQUAD_ACTIVE_PERSONA")
     old_slug = os.environ.get("SQUAD_TASK_SLUG")
     os.environ["SQUAD_ACTIVE_PERSONA"] = persona
@@ -702,36 +804,59 @@ def enforce_post_run_scope(
             os.environ.pop("SQUAD_TASK_SLUG", None)
         else:
             os.environ["SQUAD_TASK_SLUG"] = old_slug
+        _SCOPE_LOCK.release()
 
     return violations
 
 
+_NOISE_EVENTS = ("step_start", "step-start", "step_finish", "step-finish")
+
+
 def extract_json_object(raw_text: str) -> dict[str, Any]:
-    """Extracts the final JSON object from CLI stdout or OpenCode JSON event stream."""
+    """Extracts the final JSON object from CLI stdout or OpenCode JSON event stream.
+
+    OpenCode step_start/step_finish events are bookkeeping, never a result; when the stream carries text parts the
+    LAST part is tried first (the final answer), then all parts joined."""
     text = raw_text.strip()
     if not text:
         return {}
 
-    # If OpenCode --format json emitted JSONL events, concatenate assistant text parts first
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    collected_text_parts: list[str] = []
+    parts: list[str] = []
     jsonl_detected = False
+    kept: list[str] = []
     for ln in lines:
         if ln.startswith("{") and ln.endswith("}"):
             try:
                 ev = json.loads(ln)
                 if isinstance(ev, dict) and ("type" in ev or "part" in ev):
                     jsonl_detected = True
+                    if str(ev.get("type") or "") in _NOISE_EVENTS:
+                        continue
                     part = ev.get("part") or {}
                     if isinstance(part, dict) and isinstance(part.get("text"), str):
-                        collected_text_parts.append(part["text"])
+                        parts.append(part["text"])
                     elif isinstance(ev.get("text"), str):
-                        collected_text_parts.append(ev["text"])
+                        parts.append(ev["text"])
             except Exception:
                 pass
+        kept.append(ln)
 
-    search_blob = "\n".join(collected_text_parts) if jsonl_detected and collected_text_parts else text
+    if jsonl_detected and parts:
+        candidates = [parts[-1]] + (["\n".join(parts)] if len(parts) > 1 else [])
+    elif jsonl_detected and not kept:
+        return {"raw_output": text[-1500:]}   # only bookkeeping events: no worker answer at all
+    else:
+        candidates = ["\n".join(kept) if jsonl_detected else text]
+    res: dict[str, Any] = {}
+    for blob in candidates:
+        res = _parse_json_blob(blob)
+        if set(res) != {"raw_output"}:
+            return res
+    return res
 
+
+def _parse_json_blob(search_blob: str) -> dict[str, Any]:
     # Try direct parse
     try:
         parsed = json.loads(search_blob)
@@ -932,20 +1057,50 @@ def _run_worker_subprocess_impl(
         cmd, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, encoding="utf-8", errors="replace", **popen_kwargs,
     )
+    slog = _current_log()
+    if slog is not None:
+        slog.write(f"--- worker start {time.strftime('%H:%M:%S')} persona={persona} timeout={timeout_sec}s", "")
+    out_chunks: list[str] = []
+    err_chunks: list[str] = []
+
+    def _pump(stream, chunks: list[str], prefix: str) -> None:
+        try:
+            for line in stream:
+                chunks.append(line)
+                if slog is not None:
+                    slog.write(line, prefix)
+        except (OSError, ValueError):
+            pass
+
+    t_out = threading.Thread(target=_pump, args=(proc.stdout, out_chunks, ""), daemon=True)
+    t_err = threading.Thread(target=_pump, args=(proc.stderr, err_chunks, "[stderr] "), daemon=True)
+    t_out.start()
+    t_err.start()
     try:
-        out, err = proc.communicate(timeout=timeout_sec)
-        return {"returncode": proc.returncode, "stdout": out, "stderr": err,
-                "duration_sec": round(time.time() - started, 2)}
-    except subprocess.TimeoutExpired as exc:
+        proc.wait(timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
         _kill_group(proc)
-        try:  # subprocess.run() would block here forever when a grandchild still holds the pipe
-            out, err = proc.communicate(timeout=5)
-        except Exception:
-            out, err = exc.stdout or "", ""
-        if isinstance(out, bytes):
-            out = out.decode("utf-8", "replace")
-        return {"returncode": 124, "stdout": out or "", "stderr": f"Worker timed out after {timeout_sec}s.",
+        t_out.join(timeout=5)   # a grandchild may still hold the pipe: never wait for it
+        t_err.join(timeout=5)
+        if slog is not None:
+            slog.write(f"--- worker timed out after {timeout_sec}s")
+        _close_pipes(proc)
+        return {"returncode": 124, "stdout": "".join(out_chunks), "stderr": f"Worker timed out after {timeout_sec}s.",
                 "duration_sec": round(time.time() - started, 2)}
+    t_out.join(timeout=5)
+    t_err.join(timeout=5)
+    _close_pipes(proc)
+    return {"returncode": proc.returncode, "stdout": "".join(out_chunks), "stderr": "".join(err_chunks),
+            "duration_sec": round(time.time() - started, 2)}
+
+
+def _close_pipes(proc: "subprocess.Popen[str]") -> None:
+    for st in (proc.stdout, proc.stderr):
+        try:
+            if st is not None:
+                st.close()
+        except Exception:
+            pass
 
 
 def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
@@ -1061,16 +1216,24 @@ def _run_opencode_with_gemini_failover_impl(
     rate_limit_hits = 0
     rate_limited_abort = threading.Event()
 
+    slog = _current_log()
+    if slog is not None:
+        slog.write(f"--- opencode worker start {time.strftime('%H:%M:%S')} persona={persona} timeout={timeout_sec}s")
+
     def _read_stdout() -> None:
         assert proc.stdout is not None
         for line in proc.stdout:
             stdout_chunks.append(line)
+            if slog is not None:
+                slog.write(line)
 
     def _read_stderr() -> None:
         nonlocal rate_limit_hits
         assert proc.stderr is not None
         for line in proc.stderr:
             stderr_chunks.append(line)
+            if slog is not None:
+                slog.write(line, "[stderr] ")
             if "rate limit reached" in line.lower() or "429" in line:
                 rate_limit_hits += 1
                 if rate_limit_hits >= 2:
@@ -1087,13 +1250,21 @@ def _run_opencode_with_gemini_failover_impl(
         proc.wait(timeout=timeout_sec)
     except subprocess.TimeoutExpired:
         _kill_group(proc)
-        return {
+        t_out.join(timeout=2)
+        t_err.join(timeout=2)
+        if slog is not None:
+            slog.write(f"--- opencode worker timed out after {timeout_sec}s")
+        res_to = {
             "returncode": 124,
             "stdout": "".join(stdout_chunks),
-            "stderr": "OpenCode worker timed out.",
+            "stderr": f"OpenCode worker timed out after {timeout_sec}s.",
             "duration_sec": round(time.time() - started, 2),
             "failover_used": False,
         }
+        hint = _note_glm_timeout(cwd, persona, task_slug, timeout_sec)
+        if hint:
+            res_to["routing_hint"] = hint
+        return res_to
 
     t_out.join(timeout=2)
     t_err.join(timeout=2)
@@ -1101,6 +1272,7 @@ def _run_opencode_with_gemini_failover_impl(
     oc_stdout, oc_stderr = "".join(stdout_chunks), "".join(stderr_chunks)
     if proc.returncode == 0 and not rate_limited_abort.is_set():
         providers.mark_ok("glm")
+        _note_glm_ok()
     reason, secs, detail = providers.classify("opencode", int(proc.returncode or 0), oc_stdout, oc_stderr)
     if rate_limited_abort.is_set() or reason:
         providers.mark_down("glm", reason or "rate_limit", secs or providers.COOLDOWN["rate_limit"], detail)
@@ -1154,13 +1326,28 @@ def tool_inspect_project_context(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _disk_state(work_dir: pathlib.Path, allowed_paths: list[str]) -> dict[str, str]:
+    """What a failed worker left on disk, limited to its own allowed_paths: `git status --short` + `git diff --stat`."""
+    if not (work_dir / ".git").exists():
+        return {"git_status": "", "git_diff_stat": "", "note": "not a git repository"}
+    spec = [f":(glob){p.replace(chr(92), '/').lstrip('/')}" if "*" in p else p.replace(chr(92), "/") for p in allowed_paths]
+    out: dict[str, str] = {}
+    for key, cmd in (("git_status", ["git", "status", "--short", "-uall"]), ("git_diff_stat", ["git", "diff", "--stat"])):
+        try:
+            r = subprocess.run(cmd + (["--"] + spec if spec else []), cwd=str(work_dir), text=True, capture_output=True, timeout=30)
+            out[key] = (r.stdout if r.returncode == 0 else r.stderr)[-2000:]
+        except Exception as exc:   # never let diagnostics break the result
+            out[key] = f"unavailable: {type(exc).__name__}"
+    return out
+
+
 def _run_single_slice(
     idx: int,
     slice_spec: dict[str, Any],
     base_repo: pathlib.Path,
     slug: str,
     use_worktree: bool,
-    sibling_allowed: list[str] | None = None,
+    sibling_allowed: Any = None,   # list of patterns, or a callable returning one (evaluated at enforcement time)
 ) -> dict[str, Any]:
     slice_id = re.sub(r"[^a-zA-Z0-9._-]+", "-", slice_spec["slice_id"].strip())
     persona = slice_spec["persona"].strip()
@@ -1168,6 +1355,15 @@ def _run_single_slice(
     forbidden_paths = slice_spec.get("forbidden_paths") or []
     instruction = slice_spec["instruction"]
     engine_pref = (slice_spec.get("engine") or "auto").lower()
+    try:
+        slice_timeout = int(slice_spec.get("timeout_sec") or SLICE_TIMEOUT_DEFAULT_SEC)
+    except (TypeError, ValueError):
+        slice_timeout = SLICE_TIMEOUT_DEFAULT_SEC
+    slice_timeout = max(60, slice_timeout)   # the wave deadline (_cap_timeout) is the hard upper limit
+    spec_dir = base_repo / ".ai" / "specs" / slug
+    spec_dir.mkdir(parents=True, exist_ok=True)
+    slog = _SliceLog(spec_dir / f"{slice_id}.log")
+    _DL.slice_log = slog
 
     # Determine execution directory (shared repo for disjoint file edits, or isolated git worktree)
     work_dir = base_repo
@@ -1246,7 +1442,7 @@ def _run_single_slice(
 
     try:
         if chosen_engine == "gemini":
-            res = run_worker_subprocess(gemini_cmd, work_dir, persona=persona, task_slug=slice_slug)
+            res = run_worker_subprocess(gemini_cmd, work_dir, persona=persona, task_slug=slice_slug, timeout_sec=slice_timeout)
             effective_model = res.get("actual_model", gemini_model)
             failover_used = bool(res.get("failover_used"))
         else:
@@ -1282,22 +1478,28 @@ def _run_single_slice(
                 task_slug=slice_slug,
                 opencode_extra_env={"OPENCODE_CONFIG_CONTENT": opencode_mcp_override},
                 fallback_model=gemini_model,
+                timeout_sec=slice_timeout,
             )
             effective_model = res.get("actual_model", glm_model)
             failover_used = bool(res.get("failover_used"))
 
-        shared = sibling_allowed if work_dir == base_repo else None  # isolated worktrees cannot see sibling edits
+        # evaluated NOW (not at submit time): waves that started after this one still count as siblings
+        sib_now = sibling_allowed() if callable(sibling_allowed) else sibling_allowed
+        shared = sib_now if work_dir == base_repo else None  # isolated worktrees cannot see sibling edits
         violations = enforce_post_run_scope(work_dir, before, persona, slice_slug,
                                             sibling_allowed=shared, own_allowed=allowed_paths)
         after = git_changed_paths(work_dir)
-        touched_in_slice = sorted(after - before)
+        touched_all = sorted(after - before)
         if shared:
-            touched_in_slice = [r for r in touched_in_slice
-                                if not (guardrail.glob_matches(r, shared) and not guardrail.glob_matches(r, allowed_paths))]
+            touched_all = [r for r in touched_all
+                           if not (guardrail.glob_matches(r, shared) and not guardrail.glob_matches(r, allowed_paths))]
+
+        failed_run = int(res.get("returncode") or 0) != 0
+        disk_state = _disk_state(work_dir, allowed_paths) if failed_run else None
 
         # If isolated worktree was used, copy authorized touched files back to base_repo
         if wt_dir and work_dir == wt_dir:
-            for rel in touched_in_slice:
+            for rel in touched_all:
                 src_f = wt_dir / rel
                 dst_f = base_repo / rel
                 if src_f.is_file():
@@ -1306,7 +1508,24 @@ def _run_single_slice(
                 elif not src_f.exists() and dst_f.is_file():
                     dst_f.unlink(missing_ok=True)
 
-        parsed = extract_json_object(res["stdout"])
+        # touched_files = only what lies inside this slice's own allowed_paths; the rest is reported separately
+        if allowed_paths:
+            touched_in_slice = [r for r in touched_all if guardrail.glob_matches(r, allowed_paths)]
+        else:
+            touched_in_slice = list(touched_all)
+        foreign = [r for r in touched_all if r not in touched_in_slice]
+
+        error = ""
+        if failed_run:
+            # A failed/timed-out worker has no trustworthy answer: never parse its stdout (it is a step_start event or half a reply)
+            rc = int(res.get("returncode") or 0)
+            stdout_tail = (res.get("stdout") or "")[-1500:]
+            stderr_tail = (res.get("stderr") or "")[-600:]
+            parsed = {"status": "timeout" if rc == 124 else "failed", "summary": stderr_tail or f"worker exited with code {rc}",
+                      "stdout_tail": stdout_tail}
+            error = f"worker {'timed out' if rc == 124 else 'failed'} (exit {rc}): {stderr_tail[-300:]}".strip()
+        else:
+            parsed = extract_json_object(res["stdout"])
         out_record = {
             "slice_id": slice_id,
             "persona": persona,
@@ -1316,15 +1535,24 @@ def _run_single_slice(
             "duration_sec": res["duration_sec"],
             "returncode": res["returncode"],
             "touched_files": touched_in_slice,
+            "foreign_touched": foreign,
             "scope_violations_reverted": violations,
             "output": parsed,
+            "log_file": f".ai/specs/{slug}/{slice_id}.log",
         }
+        if error:
+            out_record["error"] = error
+            out_record["disk_state"] = disk_state
+        if res.get("routing_hint"):
+            out_record["routing_hint"] = res["routing_hint"]
         _emit_result(persona, base_repo, slug, effective_model, parsed if isinstance(parsed, dict) else {}, failover_used)
         (base_repo / ".ai" / "specs" / slug / f"02-slice-{slice_id}.json").write_text(
             json.dumps(out_record, indent=2), encoding="utf-8"
         )
         return out_record
     finally:
+        _DL.slice_log = None
+        slog.close()
         if wt_dir and wt_dir.exists():
             subprocess.run(
                 ["git", "worktree", "remove", "--force", str(wt_dir)],
@@ -1335,36 +1563,45 @@ def _run_single_slice(
             shutil.rmtree(wt_dir, ignore_errors=True)
 
 
+_SLUG_LOCKS: dict[str, threading.Lock] = {}
+_SLUG_LOCKS_GUARD = threading.Lock()
+_ACTIVE_WAVES: dict[tuple[str, str], list[str]] = {}   # (repo, slug) -> every allowed path of the wave that is running now
+_ACTIVE_GUARD = threading.Lock()
+WAVE_RESULT_FILE = "02-parallel-wave.json"
+WAVE_STATUS_FILE = "02-wave-status.json"
+WAVE_HEARTBEAT_SEC = 30
+WAVE_LOST_AFTER_SEC = 150   # a "running" status not refreshed for this long belongs to a dead server process
+
+
+def _slug_lock(repo: pathlib.Path, slug: str) -> threading.Lock:
+    with _SLUG_LOCKS_GUARD:
+        return _SLUG_LOCKS.setdefault(f"{repo}::{slug}", threading.Lock())
+
+
+def _write_json_atomic(path: pathlib.Path, data: Any) -> None:
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _clean_slice_id(spec: dict[str, Any]) -> str:
+    return re.sub(r"[^a-zA-Z0-9._-]+", "-", str(spec.get("slice_id", "?")).strip())
+
+
 def tool_dispatch_parallel_wave(args: dict[str, Any]) -> dict[str, Any]:
-    """Executes multiple independent persona slices concurrently across GLM 5.4 and Gemini 4."""
+    """Executes multiple independent persona slices concurrently across GLM 5.4 and Gemini 4.
+
+    Several waves may run at once (the server handles tool calls concurrently); two waves on the SAME task_slug are
+    serialized. The result file .ai/specs/<slug>/02-parallel-wave.json is ALWAYS written (also on timeout, cancel, crash)
+    and a live 02-wave-status.json says running / finished, so the lead can tell "still running" from "lost"."""
     repo_root = find_repo_root_real(args["workspace_dir"])
     ai_dir = ensure_ai_dirs(repo_root)
     slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", args["task_slug"].strip()).strip("-")
     task_dir = ai_dir / "specs" / slug
     task_dir.mkdir(parents=True, exist_ok=True)
-    _BOARD_REPOS[_base_slug(slug)] = repo_root
-
-    # Allow inline contract creation in the same call to save an extra round-trip!
-    if args.get("plan_markdown"):
-        all_allowed: list[str] = []
-        for s in args["slices"]:
-            for p in s.get("allowed_paths") or []:
-                if p not in all_allowed:
-                    all_allowed.append(p)
-        tool_init_task_contract(
-            {
-                "workspace_dir": str(repo_root),
-                "task_slug": slug,
-                "plan_markdown": args["plan_markdown"],
-                "allowed_paths": all_allowed,
-                "forbidden_paths": args.get("forbidden_paths") or [],
-            }
-        )
-    elif not (task_dir / "01-plan.md").is_file():
-        return {"status": "error", "error": f"Missing .ai/specs/{slug}/01-plan.md. Pass plan_markdown or call init_task_contract first."}
+    _set_board_repo(slug, repo_root)
 
     slices: list[dict[str, Any]] = args["slices"]
-    use_worktree = bool(args.get("isolate_worktrees", False))
 
     # Pre-flight check: verify exact file paths aren't duplicated across two concurrent slices
     seen_exact: dict[str, str] = {}
@@ -1380,40 +1617,123 @@ def tool_dispatch_parallel_wave(args: dict[str, Any]) -> dict[str, Any]:
                     }
                 seen_exact[norm] = sid
 
+    parent_dl = getattr(_DL, "deadline", None)
+    base_t = getattr(_DL, "received", None) or time.time()
+    try:
+        wave_cap = int(args.get("wave_timeout_sec") or WAVE_DEADLINE_SEC)
+    except (TypeError, ValueError):
+        wave_cap = WAVE_DEADLINE_SEC
+    wave_cap = max(_MIN_WORKER_SEC, min(wave_cap, WAVE_DEADLINE_MAX_SEC))
+    wave_dl = Deadline(base_t + wave_cap, parent_dl)   # counted from when the request was READ, so queueing is not free
+
+    lock = _slug_lock(repo_root, slug)
+    wait = max(0.0, wave_dl.at - time.time())
+    if not lock.acquire(timeout=wait):
+        return {"status": "error", "task_slug": slug,
+                "error": f"Another wave on task_slug '{slug}' is still running and did not finish within this call's time budget. "
+                         f"Poll wave_result {{task_slug: '{slug}'}} instead of dispatching again."}
+    key = (str(repo_root), slug)
+    try:
+        # Allow inline contract creation in the same call to save an extra round-trip!
+        if args.get("plan_markdown"):
+            all_allowed: list[str] = []
+            for s in slices:
+                for p in s.get("allowed_paths") or []:
+                    if p not in all_allowed:
+                        all_allowed.append(p)
+            tool_init_task_contract(
+                {
+                    "workspace_dir": str(repo_root),
+                    "task_slug": slug,
+                    "plan_markdown": args["plan_markdown"],
+                    "allowed_paths": all_allowed,
+                    "forbidden_paths": args.get("forbidden_paths") or [],
+                }
+            )
+        elif not (task_dir / "01-plan.md").is_file():
+            return {"status": "error", "error": f"Missing .ai/specs/{slug}/01-plan.md. Pass plan_markdown or call init_task_contract first."}
+        return _run_wave(args, repo_root, slug, task_dir, slices, wave_dl, key)
+    finally:
+        with _ACTIVE_GUARD:
+            _ACTIVE_WAVES.pop(key, None)
+        lock.release()
+
+
+def _run_wave(args: dict[str, Any], repo_root: pathlib.Path, slug: str, task_dir: pathlib.Path,
+              slices: list[dict[str, Any]], wave_dl: Deadline, key: tuple[str, str]) -> dict[str, Any]:
+    use_worktree = bool(args.get("isolate_worktrees", False))
     wall_start = time.time()
-    deadline = wall_start + int(args.get("wave_timeout_sec") or TOOL_DEADLINE_SEC)
-    max_workers = min(len(slices), 6)
+    max_workers = max(1, min(len(slices), 6))
     results: list[dict[str, Any]] = []
+    own_all = [p for o in slices for p in (o.get("allowed_paths") or [])]
+    with _ACTIVE_GUARD:
+        _ACTIVE_WAVES[key] = own_all
+
+    result_path = task_dir / WAVE_RESULT_FILE
+    if result_path.is_file():   # a new wave supersedes the old result, but keep it readable
+        try:
+            os.replace(result_path, task_dir / "02-parallel-wave.prev.json")
+        except OSError:
+            pass
+    status_path = task_dir / WAVE_STATUS_FILE
+
+    def _status(state: str, **extra: Any) -> None:
+        try:
+            _write_json_atomic(status_path, {
+                "state": state, "task_slug": slug, "pid": os.getpid(), "started_at": round(wall_start, 3),
+                "updated_at": round(time.time(), 3), "deadline_at": round(wave_dl.at, 3),
+                "slices": [_clean_slice_id(sp) for sp in slices],
+                "done": [r["slice_id"] for r in results], **extra})
+        except OSError:
+            pass
+
+    _status("running")
 
     def _siblings(i: int) -> list[str]:
-        return [p for j, o in enumerate(slices) if j != i for p in (o.get("allowed_paths") or [])]
+        own = [p for j, o in enumerate(slices) if j != i for p in (o.get("allowed_paths") or [])]
+        with _ACTIVE_GUARD:   # other waves editing this same working tree are siblings too (shared worktree only)
+            other = [p for k, v in _ACTIVE_WAVES.items() if k[0] == key[0] and k != key for p in v]
+        return own + other
 
     def _failed(spec: dict[str, Any], exc: BaseException) -> dict[str, Any]:
-        return {"slice_id": re.sub(r"[^a-zA-Z0-9._-]+", "-", str(spec.get("slice_id", "?")).strip()),
+        return {"slice_id": _clean_slice_id(spec),
                 "persona": spec.get("persona", ""), "engine_selected": "", "model": "", "failover_used": False,
-                "duration_sec": 0, "returncode": 1, "touched_files": [], "scope_violations_reverted": [],
-                "output": {}, "error": f"{type(exc).__name__}: {exc}"}
+                "duration_sec": 0, "returncode": 1, "touched_files": [], "foreign_touched": [], "scope_violations_reverted": [],
+                "output": {"status": "failed", "summary": f"{type(exc).__name__}: {exc}"[:600]},
+                "error": f"{type(exc).__name__}: {exc}"}
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futs = {
-            pool.submit(_with_deadline(_run_single_slice, deadline), idx, s, repo_root, slug, use_worktree,
-                        _siblings(idx) if not use_worktree else None): s
-            for idx, s in enumerate(slices)
-        }
-        for fut in concurrent.futures.as_completed(futs):
-            try:  # one crashed slice must not lose the results of the others
-                results.append(fut.result())
-            except Exception as exc:
-                results.append(_failed(futs[fut], exc))
+    crashed: BaseException | None = None
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futs = {
+                pool.submit(_with_deadline(_run_single_slice, wave_dl), idx, s, repo_root, slug, use_worktree,
+                            (lambda i=idx: _siblings(i)) if not use_worktree else None): s
+                for idx, s in enumerate(slices)
+            }
+            pending = set(futs)
+            while pending:
+                done, pending = concurrent.futures.wait(pending, timeout=WAVE_HEARTBEAT_SEC,
+                                                        return_when=concurrent.futures.FIRST_COMPLETED)
+                for fut in done:
+                    try:  # one crashed slice must not lose the results of the others
+                        results.append(fut.result())
+                    except Exception as exc:
+                        results.append(_failed(futs[fut], exc))
+                _status("running")
+    except BaseException as exc:   # noqa: BLE001 - whatever happened, the result file below must still be written
+        crashed = exc
 
     # Sort back into original slice order
-    order = {s["slice_id"]: i for i, s in enumerate(slices)}
+    order = {_clean_slice_id(s): i for i, s in enumerate(slices)}
     results.sort(key=lambda r: order.get(r["slice_id"], 999))
+    missing = [_clean_slice_id(s) for s in slices if _clean_slice_id(s) not in {r["slice_id"] for r in results}]
     wall_sec = round(time.time() - wall_start, 2)
     sum_individual_sec = round(sum(r["duration_sec"] for r in results), 2)
+    timed_out = [r["slice_id"] for r in results if r.get("returncode") == 124]
+    clean = all(r["returncode"] == 0 and not r["scope_violations_reverted"] for r in results) and not missing and crashed is None
 
     wave_summary = {
-        "status": "completed" if all(r["returncode"] == 0 and not r["scope_violations_reverted"] for r in results) else "partial_issues",
+        "status": "error" if crashed is not None else ("completed" if clean else "partial_issues"),
         "task_slug": slug,
         "slices_count": len(results),
         "wall_clock_sec": wall_sec,
@@ -1421,8 +1741,58 @@ def tool_dispatch_parallel_wave(args: dict[str, Any]) -> dict[str, Any]:
         "speedup_factor": round(sum_individual_sec / max(wall_sec, 0.1), 2),
         "results": results,
     }
-    (task_dir / "02-parallel-wave.json").write_text(json.dumps(wave_summary, indent=2), encoding="utf-8")
+    if timed_out:
+        wave_summary["timed_out_slices"] = timed_out
+    if missing:
+        wave_summary["slices_without_result"] = missing
+    if crashed is not None:
+        wave_summary["error"] = f"{type(crashed).__name__}: {crashed}"
+    hints = sorted({r["routing_hint"] for r in results if r.get("routing_hint")})
+    if hints:
+        wave_summary["routing_hint"] = " ".join(hints)
+    try:
+        _write_json_atomic(result_path, wave_summary)
+    finally:
+        _status("finished" if crashed is None else "crashed", status=wave_summary["status"])
+    if isinstance(crashed, (KeyboardInterrupt, SystemExit)):
+        raise crashed
     return wave_summary
+
+
+def tool_wave_result(args: dict[str, Any]) -> dict[str, Any]:
+    """Result (or live state) of a dispatch_parallel_wave: running / lost / the final 02-parallel-wave.json."""
+    repo_root = find_repo_root_real(args["workspace_dir"])
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(args["task_slug"]).strip()).strip("-")
+    task_dir = repo_root / ".ai" / "specs" / slug
+    status: dict[str, Any] = {}
+    sp = task_dir / WAVE_STATUS_FILE
+    if sp.is_file():
+        try:
+            status = json.loads(sp.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            status = {}
+    rp = task_dir / WAVE_RESULT_FILE
+    if status.get("state") == "running":
+        age = time.time() - float(status.get("updated_at") or 0)
+        partial = []
+        for f in sorted(task_dir.glob("02-slice-*.json")):
+            try:
+                if f.stat().st_mtime >= float(status.get("started_at") or 0):
+                    partial.append(json.loads(f.read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                continue
+        if age <= WAVE_LOST_AFTER_SEC:
+            return {"status": "running", "task_slug": slug, "wave": status, "finished_slices": partial,
+                    "hint": "Wave still running. Call wave_result again later; do not dispatch the same slices again."}
+        return {"status": "lost", "task_slug": slug, "wave": status, "finished_slices": partial,
+                "hint": f"No heartbeat for {int(age)}s: the server process that ran this wave is gone. Check git status / the slice logs "
+                        f"(.ai/specs/{slug}/<slice>.log) for what is on disk before retrying with narrower slices."}
+    if rp.is_file():
+        try:
+            return json.loads(rp.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return {"status": "error", "task_slug": slug, "error": f"{WAVE_RESULT_FILE} unreadable: {exc}"}
+    return {"status": "none", "task_slug": slug, "hint": "No wave has been dispatched for this task_slug (or its result was removed)."}
 
 
 def tool_enrich_context_directory(args: dict[str, Any]) -> dict[str, Any]:
@@ -1554,7 +1924,7 @@ def tool_init_task_contract(args: dict[str, Any]) -> dict[str, Any]:
     slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", args["task_slug"].strip()).strip("-")
     task_dir = ai_dir / "specs" / slug
     task_dir.mkdir(parents=True, exist_ok=True)
-    _BOARD_REPOS[_base_slug(slug)] = repo_root
+    _set_board_repo(slug, repo_root)
 
     plan_file = task_dir / "01-plan.md"
     scope_file = task_dir / "01-scope.json"
@@ -2005,7 +2375,7 @@ TOOLS_SPEC = [
                 "task_slug": {"type": "string"},
                 "plan_markdown": {"type": "string", "description": "Shared architectural contract (interfaces, DTOs, acceptance criteria) saved automatically to 01-plan.md."},
                 "forbidden_paths": {"type": "array", "items": {"type": "string"}},
-                "wave_timeout_sec": {"type": "integer", "default": 1500, "description": "Hard wall-clock cap for the whole wave; workers still running are killed and reported as exit 124 so the call always returns before the client's own timeout."},
+                "wave_timeout_sec": {"type": "integer", "default": 1200, "description": "Hard wall-clock cap for the whole wave, counted from when the request was read (max 1700); workers still running are killed and reported as status 'timeout' (exit 124) so the call always returns before the client's own 1800 s timeout. The result is always saved to .ai/specs/<slug>/02-parallel-wave.json (read it with wave_result)."},
                 "isolate_worktrees": {"type": "boolean", "default": False, "description": "Set true when parallel slices run concurrent compiler builds that lock shared obj/target folders."},
                 "slices": {
                     "type": "array",
@@ -2027,10 +2397,20 @@ TOOLS_SPEC = [
                             },
                             "gemini_model": {"type": "string", "description": "Optional explicit override; omit to use persona x complexity matrix."},
                             "run_e2e": {"type": "boolean", "default": False},
+                            "timeout_sec": {"type": "integer", "default": 1200, "description": "Per-worker timeout for this slice (min 60); the wave deadline is the hard cap. Keep slices small enough to finish well inside it. Worker output is streamed to .ai/specs/<slug>/<slice_id>.log."},
                         },
                     },
                 },
             },
+        },
+    },
+    {
+        "name": "wave_result",
+        "description": "Result or live state of a dispatch_parallel_wave for a task_slug: status running (still working, poll again), lost (server died, check disk), or the final per-slice results incl. disk_state of failed slices. Use this instead of re-dispatching when a wave call timed out or was cancelled.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["workspace_dir", "task_slug"],
+            "properties": {"workspace_dir": {"type": "string"}, "task_slug": {"type": "string"}},
         },
     },
     {
@@ -2185,6 +2565,7 @@ TOOL_HANDLERS = {
     "inspect_project_context": tool_inspect_project_context,
     "enrich_context_directory": tool_enrich_context_directory,
     "dispatch_parallel_wave": tool_dispatch_parallel_wave,
+    "wave_result": tool_wave_result,
     "bootstrap_project_context": tool_bootstrap_project_context,
     "init_task_contract": tool_init_task_contract,
     "delegate_implementer": tool_delegate_implementer,
@@ -2197,13 +2578,28 @@ TOOL_HANDLERS = {
 }
 
 
-def handle_rpc(msg: dict[str, Any]) -> dict[str, Any] | None:
+_INFLIGHT: dict[Any, Deadline] = {}   # request id -> deadline of a tools/call that was read and is not answered yet
+_INFLIGHT_LOCK = threading.Lock()
+
+
+def _cancel_request(request_id: Any) -> None:
+    with _INFLIGHT_LOCK:
+        dl = _INFLIGHT.get(request_id)
+    if dl is not None:
+        dl.cancelled = True
+        dl.expire()   # a running call starts no further worker; a queued one is skipped
+
+
+def handle_rpc(msg: dict[str, Any], received_ts: float | None = None, deadline: Deadline | None = None) -> dict[str, Any] | None:
+    """received_ts / deadline: when the request was READ (and the deadline stamped then), not when this handler got a thread."""
     method = msg.get("method")
     req_id = msg.get("id")
     params = msg.get("params") or {}
 
     # Notifications have no id and expect no response
     if req_id is None:
+        if method == "notifications/cancelled" and "requestId" in params:
+            _cancel_request(params["requestId"])
         return None
 
     if method == "initialize":
@@ -2234,6 +2630,13 @@ def handle_rpc(msg: dict[str, Any]) -> dict[str, Any] | None:
                 "id": req_id,
                 "error": {"code": -32601, "message": f"Unknown tool: {name}"},
             }
+        received = received_ts or time.time()
+        dl = deadline or Deadline(received + TOOL_DEADLINE_SEC)
+        if dl.cancelled:
+            return None   # the client withdrew this request while it was queued: nobody waits for an answer, run no worker
+        if time.time() - received > CLIENT_IDLE_LIMIT_SEC:
+            return {"jsonrpc": "2.0", "id": req_id,
+                    "error": {"code": -32000, "message": f"Request waited {int(time.time() - received)}s in the server queue (client limit {CLIENT_IDLE_LIMIT_SEC}s): not started. Retry it."}}
         try:
             telemetry.emit_event(
                 "dispatch", sender=_lead_name(), recipient="squad-mcp",
@@ -2241,7 +2644,8 @@ def handle_rpc(msg: dict[str, Any]) -> dict[str, Any] | None:
                 status="working", headline=f"{name}",
                 payload={k: v for k, v in arguments.items() if k not in ("plan_markdown", "instructions")},
             )
-            _set_deadline(time.time() + TOOL_DEADLINE_SEC)
+            _set_deadline(dl)
+            _DL.received = received
             data = handler(arguments)
             if isinstance(data, dict):
                 note = _budget_note(str(arguments.get("task_slug", "")))
@@ -2265,6 +2669,9 @@ def handle_rpc(msg: dict[str, Any]) -> dict[str, Any] | None:
                     "isError": True,
                 },
             }
+        finally:
+            _set_deadline(None)
+            _DL.received = None
 
     return {
         "jsonrpc": "2.0",
@@ -2273,39 +2680,97 @@ def handle_rpc(msg: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def serve_stdio() -> None:
-    stdin = sys.stdin.buffer
-    stdout = sys.stdout.buffer
+def _write_msg(stdout, obj: dict[str, Any], framed: bool, lock: threading.Lock) -> None:
+    """One whole frame per call under a lock: concurrent tool calls must never interleave their bytes."""
+    data = json.dumps(obj).encode("utf-8")
+    frame = (f"Content-Length: {len(data)}\r\n\r\n".encode("ascii") + data) if framed else data + b"\n"
+    with lock:
+        try:
+            stdout.write(frame)
+            stdout.flush()
+        except (OSError, ValueError):
+            pass   # the client is gone; the wave result files are on disk anyway
 
-    while True:
-        first_line = stdin.readline()
-        if not first_line:
-            break
 
-        stripped = first_line.strip()
-        if not stripped:
-            continue
+def _run_tool_request(msg: dict[str, Any], received: float, dl: Deadline, framed: bool, stdout, lock: threading.Lock) -> None:
+    req_id = msg.get("id")
+    stop = threading.Event()
+    token = ((msg.get("params") or {}).get("_meta") or {}).get("progressToken")
+    beat: threading.Thread | None = None
+    if token is not None and PROGRESS_INTERVAL_SEC > 0:
+        def _beat() -> None:   # notifications/progress resets the client's idle timer while a long tool runs
+            n = 0
+            while not stop.wait(PROGRESS_INTERVAL_SEC):
+                n += 1
+                _write_msg(stdout, {"jsonrpc": "2.0", "method": "notifications/progress",
+                                    "params": {"progressToken": token, "progress": n,
+                                               "message": f"{(msg.get('params') or {}).get('name', 'tool')} running {int(time.time() - received)}s"}},
+                           framed, lock)
+        beat = threading.Thread(target=_beat, daemon=True)
+        beat.start()
+    try:
+        try:
+            resp = handle_rpc(msg, received, dl)
+        except Exception as exc:   # handle_rpc answers tool errors itself; this is the last line of defence against a silent hang
+            resp = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": f"{type(exc).__name__}: {exc}"}}
+    finally:
+        stop.set()
+        if beat is not None:
+            beat.join(timeout=2)
+        with _INFLIGHT_LOCK:
+            _INFLIGHT.pop(req_id, None)
+    if resp is not None and not dl.cancelled:
+        _write_msg(stdout, resp, framed, lock)
 
-        # Support both Content-Length framed stdio and newline-delimited JSON stdio
-        if stripped.lower().startswith(b"content-length:"):
-            length = int(stripped.split(b":", 1)[1].strip())
-            while True:
-                hdr = stdin.readline()
-                if not hdr or hdr in (b"\r\n", b"\n"):
-                    break
-            body = stdin.read(length)
-            msg = json.loads(body.decode("utf-8"))
-            resp = handle_rpc(msg)
+
+def serve_stdio(stdin=None, stdout=None) -> None:
+    """Reads requests; tools/call runs on a small thread pool (a slow wave must not block pings or other tools),
+    everything else is answered inline. Each response is one atomic frame."""
+    stdin = stdin if stdin is not None else sys.stdin.buffer
+    stdout = stdout if stdout is not None else sys.stdout.buffer
+    out_lock = threading.Lock()
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=MAX_CONCURRENT_CALLS, thread_name_prefix="mcp-call")
+
+    try:
+        while True:
+            first_line = stdin.readline()
+            if not first_line:
+                break
+
+            stripped = first_line.strip()
+            if not stripped:
+                continue
+
+            # Support both Content-Length framed stdio and newline-delimited JSON stdio
+            framed = stripped.lower().startswith(b"content-length:")
+            try:
+                if framed:
+                    length = int(stripped.split(b":", 1)[1].strip())
+                    while True:
+                        hdr = stdin.readline()
+                        if not hdr or hdr in (b"\r\n", b"\n"):
+                            break
+                    body = stdin.read(length)
+                    msg = json.loads(body.decode("utf-8"))
+                else:
+                    msg = json.loads(stripped.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                continue   # garbage on the wire must not kill the server
+            received = time.time()   # the deadline starts NOW, not when a pool thread gets to it
+            if not isinstance(msg, dict):
+                continue
+
+            if msg.get("method") == "tools/call" and msg.get("id") is not None:
+                dl = Deadline(received + TOOL_DEADLINE_SEC)
+                with _INFLIGHT_LOCK:
+                    _INFLIGHT[msg["id"]] = dl
+                pool.submit(_run_tool_request, msg, received, dl, framed, stdout, out_lock)
+                continue
+            resp = handle_rpc(msg, received)
             if resp is not None:
-                out_bytes = json.dumps(resp).encode("utf-8")
-                stdout.write(f"Content-Length: {len(out_bytes)}\r\n\r\n".encode("ascii") + out_bytes)
-                stdout.flush()
-        else:
-            msg = json.loads(stripped.decode("utf-8"))
-            resp = handle_rpc(msg)
-            if resp is not None:
-                stdout.write(json.dumps(resp).encode("utf-8") + b"\n")
-                stdout.flush()
+                _write_msg(stdout, resp, framed, out_lock)
+    finally:
+        pool.shutdown(wait=True)   # client closed stdin: running calls finish normally under their own deadlines (one-shot callers rely on it)
 
 
 if __name__ == "__main__":

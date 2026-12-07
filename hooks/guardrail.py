@@ -43,7 +43,6 @@ DEFAULT_FORBIDDEN_BASH = [
     (r"\brm\s+-rf\s+(/(\s|$)|~|\$HOME|\.\.?(\s|/|$)|src\b|tests?\b)", "Destructive 'rm -rf' on critical paths is blocked."),
     (r"\b(Remove-Item|ri|del|rd|rmdir)\b.*(-Recurse|/s).*(\bsrc\b|\btests?\b|[A-Za-z]:\\$)", "Destructive Windows recursive delete on critical paths is blocked."),
     (r"\bterraform\s+(apply|destroy)\b", "Infrastructure mutation ('terraform apply/destroy') requires manual execution."),
-    (r"\baz\s+.*\b(delete|create|update|set)\b", "Mutating Azure CLI commands are blocked by negative constraints."),
 ]
 
 SKIP_TEST_REGEX = re.compile(
@@ -63,6 +62,44 @@ SQUAD_SUBAGENT_PERSONAS = {
 BACKEND_EXTENSIONS_BLOCKED_FOR_UI = {
     ".cs", ".csproj", ".sln", ".fs", ".go", ".rs", ".java", ".kt", ".tf", ".tfvars", ".sql"
 }
+
+
+AZ_WRITE_VERBS = {"delete", "create", "update", "set", "purge"}
+AZ_READ_VERBS = {"show", "list", "get-access-token"}
+_SHELL_WRAPPERS = {"bash", "sh", "zsh", "dash", "eval"}
+
+
+_AZ_ANYWHERE = re.compile(r"(?<![\w./-])az(?:\.cmd|\.exe)?[ \t]+([^;&|`)}\n]*)")
+
+
+def az_write_violation(command: str, _depth: int = 0) -> bool:
+    """True when some shell segment of `command` is an `az` call whose subcommand words (first non-flag tokens)
+    contain a write verb before any read verb. Judged per segment so text elsewhere in the line (sed s/=x/=set/) cannot
+    trigger a false positive."""
+    if _depth > 2:
+        return False
+    for seg in persona_rules._segments(persona_rules._tokens(command)):
+        cmd, args = persona_rules._first_command(seg)
+        if cmd in _SHELL_WRAPPERS:
+            if any(az_write_violation(a, _depth + 1) for a in args if not a.startswith("-") and "az" in a):
+                return True
+            continue
+        if cmd != "az":
+            continue
+        for w in persona_rules._non_flags(args)[:4]:
+            if w in AZ_READ_VERBS:
+                break
+            if w in AZ_WRITE_VERBS:
+                return True
+    # Fallback: `az` anywhere (after xargs, `then`, `{ }`, backticks, $( )...): judge the words that follow it up to the next separator.
+    for m in _AZ_ANYWHERE.finditer(command):
+        words = [w.strip("'\"") for w in m.group(1).split() if not w.startswith("-")][:4]
+        for w in words:
+            if w in AZ_READ_VERBS:
+                break
+            if w in AZ_WRITE_VERBS:
+                return True
+    return False
 
 
 def find_repo_root(start_dir: str) -> pathlib.Path:
@@ -205,6 +242,8 @@ def evaluate_tool_call(
         cmd = extract_command(args)
         if active_persona and re.search(r"\bgit\s+push\b", cmd):
             return False, "GUARDRAIL BLOCKED: Autonomous Squad personas may not run 'git push'; user pushes manually."
+        if az_write_violation(cmd):
+            return False, "GUARDRAIL BLOCKED: Mutating Azure CLI commands are blocked by negative constraints."
         for rx, msg in DEFAULT_FORBIDDEN_BASH:
             if re.search(rx, cmd):
                 return False, f"GUARDRAIL BLOCKED: {msg}"
@@ -234,13 +273,17 @@ def evaluate_tool_call(
         if protected and glob_matches(rel_path, protected):
             return False, f"GUARDRAIL BLOCKED: '{rel_path}' is listed in TECH_MAP protected_paths."
 
+        # Scratch dir <tmp>/squad-scratch-*/ is writable for every persona (outside the repo, never committed)
+        if active_persona and persona_rules._scratch_ok(rel_path):
+            return True, ""
+
         # Role-based separation when a Squad persona is active
         if active_persona in ("architect-lead", "oracle-architect"):
             if not glob_matches(rel_path, [".ai/**", "docs/adr/**", "docs/specs/**"]):
                 return (
                     False,
-                    f"GUARDRAIL BLOCKED: '{active_persona}' (Opus 5.5) may only write contracts/docs under .ai/** (attempted '{rel_path}'). "
-                    "Delegate production/test edits via mcp__squad-orchestrator__*.",
+                    f"GUARDRAIL BLOCKED: '{active_persona}' (Opus 5.5) may only write under .ai/**, docs/adr/** and docs/specs/** (attempted '{rel_path}'). "
+                    "Return the plan as your final answer; the dispatcher persists it via @doc-writer. Code goes to implementers.",
                 )
 
         elif active_persona == "squad-dispatcher":

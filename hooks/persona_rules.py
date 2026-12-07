@@ -80,6 +80,19 @@ def _own_temp_artifact(path: str) -> bool:
     return False
 
 
+def _scratch_ok(path: str) -> bool:
+    """<tmp>/squad-scratch-*/... : a throwaway dir any persona (even read-only reviewers) may write to."""
+    if not path or _inside_repo(path.replace("\\", "/")):
+        return False
+    p = os.path.realpath(path).replace("\\", "/")
+    roots = {r.replace("\\", "/").rstrip("/") for r in (os.path.realpath(tempfile.gettempdir()), os.path.realpath("/tmp"))}
+    for root in roots:
+        if p.startswith(root + "/"):
+            parts = p[len(root) + 1:].split("/")
+            return parts[0].startswith("squad-scratch-") and "squad-wt-" not in p
+    return False
+
+
 INFRA_ALLOW = [
     ".github/**", "pipelines/**", "infra/**", "terraform/**", "k8s/**", "helm/**", "deploy/**",
     "docs/infrastructure*", "docs/**/infrastructure*", "**/Dockerfile", "**/Dockerfile.*", "**/*.dockerfile",
@@ -121,7 +134,8 @@ FS_MUTATORS = {"rm", "mv", "cp", "chmod", "chown", "ln", "truncate", "dd", "inst
 PKG_MANAGERS = {"npm", "pnpm", "yarn", "pip", "pip3", "pipx", "dotnet", "brew", "apt", "apt-get", "cargo", "gem", "composer", "poetry", "uv"}
 PKG_MUTATING = {"install", "i", "add", "ci", "remove", "rm", "uninstall", "update", "upgrade", "publish", "sync"}
 GIT_MUTATING = {"commit", "push", "checkout", "switch", "reset", "restore", "apply", "am", "revert", "cherry-pick", "pull", "merge",
-                "rebase", "clean", "stash", "bisect", "worktree", "rm", "mv", "add", "gc", "prune"}
+                "rebase", "clean", "stash", "bisect", "rm", "mv", "add", "gc", "prune"}
+GIT_WORKTREE_MUTATING = {"add", "remove", "prune", "move", "lock", "unlock", "repair"}  # `git worktree list` is read-only
 WRAPPERS = {"sudo", "env", "nohup", "time", "command", "exec", "nice", "xargs", "timeout"}
 KUBE_MUT = {"delete", "apply", "replace", "patch", "scale", "rollout", "drain", "cordon", "uncordon", "taint", "label", "annotate", "edit", "create", "set", "cp", "exec"}
 DOCKER_MUT = {"rm", "rmi", "stop", "kill", "prune", "push", "run", "system", "volume", "network", "exec", "restart"}
@@ -191,6 +205,8 @@ def bash_violation(persona: str, command: str, resolve: Optional[Callable[[str],
     tokens = _tokens(command)
 
     for target in _redirect_targets(tokens):
+        if _scratch_ok(resolve(target)):
+            continue
         ok, msg = write_allowed(persona, resolve(target)) if persona in RESTRICTED else (False, f"'{persona}' is read-only")
         if not ok:
             return f"shell redirection to '{target}': {msg}"
@@ -199,6 +215,18 @@ def bash_violation(persona: str, command: str, resolve: Optional[Callable[[str],
         cmd, args = _first_command(seg)
         if not cmd:
             continue
+        if cmd == "git":  # skip git's global options so `git -C . commit` is judged like `git commit`
+            _a, _i = [], 0
+            while _i < len(args):
+                if args[_i] in ("-C", "-c", "--git-dir", "--work-tree", "--namespace") and _i + 1 < len(args):
+                    _i += 2
+                    continue
+                if args[_i].startswith(("--git-dir=", "--work-tree=", "--namespace=")):
+                    _i += 1
+                    continue
+                _a.append(args[_i])
+                _i += 1
+            args = _a
         flags = [a for a in args if a.startswith("-")]
         pos = _non_flags(args)
         sub = pos[0] if pos else ""
@@ -206,6 +234,8 @@ def bash_violation(persona: str, command: str, resolve: Optional[Callable[[str],
             return f"'{cmd}' modifies the filesystem (use the Write/Edit tools within your allowed paths)"
         if cmd in ("touch", "mkdir", "tee"):
             for p in pos:
+                if _scratch_ok(resolve(p)):
+                    continue
                 ok, msg = write_allowed(persona, resolve(p)) if persona in RESTRICTED else (False, f"'{persona}' is read-only")
                 if not ok:
                     return f"'{cmd} {p}': {msg}"
@@ -215,6 +245,10 @@ def bash_violation(persona: str, command: str, resolve: Optional[Callable[[str],
             return "'find' with -delete/-exec can modify files"
         if cmd == "curl" and any(f in ("-o", "-O", "--output", "--remote-name", "-J") or (f.startswith("-") and not f.startswith("--") and "o" in f[1:] and len(f) <= 4 and f[1:2] in "oO") for f in flags):
             return "'curl -o/-O' writes a file"
+        if cmd == "git" and sub == "worktree" and (pos[1:2] or [""])[0] in GIT_WORKTREE_MUTATING:
+            return f"'git worktree {pos[1]}' changes repository state"
+        if cmd == "git" and sub == "branch" and (pos[1:] or any(f in ("-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy", "-f", "--force", "--set-upstream-to", "-u", "--unset-upstream") for f in flags)):
+            return "'git branch' with a name or write flag changes repository state"
         if cmd == "git" and sub in GIT_MUTATING:
             return f"'git {sub}' changes repository state"
         if cmd in PKG_MANAGERS and sub in PKG_MUTATING:

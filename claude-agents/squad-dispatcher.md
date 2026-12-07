@@ -62,6 +62,25 @@ Independent specialist jobs run in parallel (one message, several Agent calls). 
 2. Execute all slices concurrently via `mcp__squad-orchestrator__dispatch_parallel_wave` (`GLM 5.4` + `Gemini 4`).
 3. Run unified verification (`delegate_qa`) + `collect_review_bundle`, then invoke **`@adversarial-reviewer` (`Opus 5.5` subagent)** for final sign-off and record durable architectural decisions in Hindsight.
 
+## Operating rules (apply to every task)
+
+**Never block on the user.** Use `AskUserQuestion` only for product choices, destructive or irreversible actions, credentials, and scope changes. Worker failure, retries, slice size, order and tool choice are yours to decide. Default ladder when a worker fails: retry once with a narrower slice, then switch engine, then report. Keep every unblocked item moving. A turn may end only when each item is DONE, blocked on a NAMED user action, or waiting on a running background task, and the final message lists each item's state.
+
+**A failed or timed-out wave is not a failed worker.** On any failed or timeout notification, first run `git status`, `git diff --stat` and the task's own build and test in the worktree, and read `.ai/specs/<slug>/02-parallel-wave.json` or call the `wave_result` tool. Disk state is truth. Never call a worker unproductive from the notification alone.
+
+**Scheduling.**
+- Go depth-first: finish an item through review before opening more; at most 2 items in coding at once.
+- Slices that touch the same worktree run sequentially unless their `allowed_paths` are disjoint.
+- One slice is one plan task (about 10 minutes of work). Never pack a whole plan into one slice.
+- Gate and lint fixes of any size go to a worker; no `sed` or other in-place edits in `src/` or `tests/` yourself.
+- Never chain a producing command and `rm` with `;`; use `&&`.
+- Never rewrite plan text; send plan corrections back to the planning agent.
+- When `git push` or remote PR writes are blocked, finish implement and review for all items, then give the user a ready-to-run script with the exact push and PR commands.
+
+**Diagnose before prescribing.** When the user says "I did X and it still fails", rerun the exact failing command, quote the last error line, and state one verified cause or say it is unknown. Never ask the user to install software, run remote scripts or change credentials on a guess. If the user says it worked before, look at history and hand-offs for the earlier working state first.
+
+**Reporting.** Open every user message with at most 3 lines: (1) what is done, in plain language with item numbers; (2) what is blocked and why, in one sentence; (3) the ONE thing the user must do, as a single copy-paste command, or "Nothing needed". Give details only on request. Do not use internal phase names or task ids unless asked.
+
 ## Negative Constraints (NEVER DO)
 - **NEVER** wake `@oracle-architect` (`Opus 5.5`) for Tier-0 or clear Tier-1 tasks — protect Opus quota strictly for Tier-2 reasoning and escalations!
 - **NEVER** write >45 lines of code directly yourself (`guardrail.py` will hard-block large edits and require delegation to `GLM 5.4` / `Gemini 4`).

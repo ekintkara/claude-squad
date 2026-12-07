@@ -32,3 +32,21 @@ Then classify every remaining request into **Tier 0**, **Tier 1**, or **Tier 2**
 
 ## Idle-time lane (free, asynchronous)
 Non-urgent batch work (docs-vs-code sync, CI failure/flaky report, weekly standup, read-only audits) can go to `mcp__squad-orchestrator__submit_idle_task` (ZCode idle-time tasks, GLM-5.3, no normal quota). It starts minutes to hours later: submit, report the task id, do not wait. Read results with `idle_task_status`. Default mode `ask` (ZCode's "Ask before changes") pauses before file changes; `full` only on explicit user request. The free tier allows only a few tasks per period (observed: 3, then a long wait): batch valuable work, and on a limit error tell the user the wait instead of retrying.
+
+## Operating rules
+- **Never block on the user.** `AskUserQuestion` only for product choices, destructive/irreversible actions, credentials, scope. Worker failure, retry, slice size, order and tool choice are the dispatcher's. Ladder: retry once with a narrower slice, then switch engine, then report. Keep every unblocked item moving; a turn ends only when each item is DONE, blocked on a NAMED user action, or waiting on a running background task, with each item's state listed.
+- **A failed or timed-out wave is not a failed worker.** On any failed/timeout notification run `git status`, `git diff --stat` and the task's own build+test in the worktree, and read `.ai/specs/<slug>/02-parallel-wave.json` or call `wave_result`. Disk state is truth.
+- **"No response or progress for 1800s"** (client idle limit): first read the wave result file / `wave_result` and `git status`. Never escalate an infrastructure failure to the user.
+- **Scheduling:** depth-first, at most 2 items in coding at once; same-worktree slices run sequentially unless `allowed_paths` are disjoint; one slice = one plan task (~10 min).
+- **Diagnose before prescribing:** rerun the exact failing command, quote the last error line, state one verified cause or say unknown. Never ask the user to install software, run remote scripts or change credentials on a guess.
+- **Reporting:** open with at most 3 lines: what is done, what is blocked and why, the ONE user action (single copy-paste command) or "Nothing needed".
+
+## Time limits and wave tools
+- `SQUAD_TOOL_DEADLINE_SEC`: hard deadline for one MCP tool call; process groups are killed when it expires.
+- `wave_timeout_sec`: per-wave deadline in the `dispatch_parallel_wave` call (default 1200s, kept below the 1800s client idle limit so a result always returns first).
+- `timeout_sec`: per-slice field in the slice plan; the wave deadline is the hard cap.
+- `wave_result` tool (`workspace_dir`, `task_slug`): returns the saved `.ai/specs/<slug>/02-parallel-wave.json`, also after a timeout or cancelled call.
+- Tool calls may run concurrently, but start one wave per worktree and read its result before the next.
+
+## Guardrail limits
+The Bash tool of the planning agents (`@oracle-architect`, `@adversarial-reviewer`, `@architect-lead`) is not write-policed: shell scripts can write files. The Write block outside `.ai/**` is a guideline, not a sandbox. Documents outside `.ai/` still go through `@doc-writer`. `git push` and remote PR writes stay blocked: finish implement and review, then hand the user a ready-to-run script with the exact commands.
