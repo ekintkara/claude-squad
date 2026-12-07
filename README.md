@@ -175,12 +175,11 @@ Bir skill/betik squad oturumunun Bash'inden kendi `claude -p` oturumunu (ör. Op
 * **Zaman sınırları:** `timeout_sec` dilim başınadır; verilmezse metrics.db'deki o motorun başarılı koşularının p95 süresinin 2 katı (600..1500 sn), en az 5 örnek yoksa `SQUAD_SLICE_TIMEOUT_SEC` (varsayılan 1200). `wave_timeout_sec` / `SQUAD_WAVE_DEADLINE_SEC` (varsayılan 1200) bütün dalgayı ve dolayısıyla her dilimin `timeout_sec`'ini sınırlar; MCP istemcisinin 1800 sn sınırının (`SQUAD_CLIENT_IDLE_LIMIT_SEC`) altında kalır. `SQUAD_TOOL_DEADLINE_SEC` (varsayılan 1500) tek bir MCP araç çağrısını süreç grubuyla birlikte sert keser.
 * **GLM'yi geri plana alma:** GLM art arda zaman aşımına uğrarsa `engine=auto` dilimleri `SQUAD_GLM_DEMOTE_SEC` (varsayılan 1800) boyunca GLM'ye gönderilmez; süre dolunca ya da bir GLM başarısında kalkar.
 * **Kompakt dalga görünümü:** `dispatch_parallel_wave` ve `wave_result` varsayılan olarak dilim başına kısa kayıt döner: durum (`done`, `failed`, `timeout`, `stalled`; QA dilimlerinde `pass`/`fail`/`error`), QA için `verdict`, `tests_failed`, `tests_total` ve en çok 3 `failures` örneği. Bu görünüm yetkilidir; tam kayıt yalnız gerektiğinde `detail=true` ile alınır.
-* **Otomatik motor seçimi (`engine=auto`):** sunucu motoru ölçülen başarı oranı, süre ve sağlayıcı sağlığına göre puanlar. Motor başına eşzamanlı işçi sınırı `SQUAD_SLOTS_<MOTOR>` (`GLM`, `GEMINI`, `CODEX`, `CLAUDE`; varsayılan 2, `0` sınırsız); sınır doluysa dilim başlatılmaz ve nedeni döner. Tekrarlayan hatalarda motor bir **devre kesici** ile bir süre devre dışı kalır, sonra tek deneme dilimiyle geri açılır.
+* **Otomatik motor seçimi (`engine=auto`):** sunucu motoru ölçülen başarı oranı, süre ve sağlayıcı sağlığına göre puanlar. Motor başına eşzamanlı işçi sınırı `SQUAD_SLOTS_<MOTOR>` (`GLM`, `GEMINI`, `CODEX`, `CLAUDE`; varsayılan `0` = sınırsız, gerçek veriyle ayarlanınca açılır); sınır doluysa işçi süre kaldıkça sırada bekler, yetmezse `slot_busy` ile başlatılmaz. Kota/kimlik hatası veren sağlayıcı **devre kesici** ile bildirdiği sıfırlama zamanına (yoksa varsayılan bekleme süresine) kadar atlanır; Codex hesapları açılışta denetlenir, girişi bozuk olan `needs re-login` olarak ayrılır.
 * **Tur sınırı ve bütçe:** bir öğe için fix/review turları ve birim bütçesi sınırlıdır; aşılınca araç `error_code: round_limit` ya da `budget_exceeded` döner. Dispatcher o öğeyi durdurur ve kök nedeni raporlar. Doğrulanamayan bir sonuç `status: unverified` taşır (başarı sayılmaz). `SQUAD_TASK_BUDGET_UNITS=N` (opsiyonel) birim bütçesini verir; %80'de `token_budget` uyarısı eklenir.
 * **Zamanlayıcı:** birden çok öğe için `schedule_tasks` hazır kuyruğu kurar ve bağımlılığı biten işleri kendisi dalgaya gönderir; `schedule_status` durumu verir. Aynı anda açık hat sayısı `SQUAD_MAX_LANES` ile sınırlanır.
 * **Bağlam paketi enjeksiyonu:** öğenin bağlam paketi (`<plan>.context-pack.md`) her dilimin `plan_markdown`'ının başına aynı önek olarak eklenir (kardeş dilimler aynı önbelleklenebilir öneki paylaşır); en çok `SQUAD_CONTEXT_PACK_MAX_BYTES` bayt.
 
-> Not: otomatik motor puanlaması, `SQUAD_SLOTS_<MOTOR>`, devre kesici, tur sınırı/bütçe, `schedule_tasks`/`schedule_status`, `SQUAD_MAX_LANES` ve bağlam paketi enjeksiyonu sunucu tarafında ikinci dalgada geliyor; kesin varsayılanlar `server/squad_mcp.py` / `server/providers.py` içindedir.
 
 ---
 
@@ -261,9 +260,9 @@ ZCode masaüstü uygulamasının "Idle-time task" özelliği, boşta kalan (off-
 | `SQUAD_WAVE_DEADLINE_SEC` / `SQUAD_TOOL_DEADLINE_SEC` | 1200 / 1500 | dalga sınırı / tek MCP çağrısının sert sınırı |
 | `dispatch_parallel_wave`: `slices[].planned_files`, `slices[].resume_from`, `detail` | | dilim bütçesi kontrolü, kaldığı yerden devam, tam kayıt |
 | `wave_result`: `detail` | `false` | tam dilim kaydı |
-| `SQUAD_SLOTS_<MOTOR>` | 2 | motor başına eşzamanlı işçi (`0` sınırsız) |
-| `SQUAD_MAX_LANES` | sunucuda | zamanlayıcının aynı anda açık hat sayısı |
-| `SQUAD_CONTEXT_PACK_MAX_BYTES` | sunucuda | dilim önekine eklenen bağlam paketinin üst sınırı |
+| `SQUAD_SLOTS_<MOTOR>` | 0 | motor başına eşzamanlı işçi (`0` sınırsız) |
+| `SQUAD_MAX_LANES` | 4 | zamanlayıcının sunucu genelinde aynı anda açık hat sayısı |
+| `SQUAD_CONTEXT_PACK_MAX_BYTES` | 24000 | dilim önekine eklenen bağlam paketinin üst sınırı |
 | `schedule_tasks` / `schedule_status` | | çok öğeli koşular için hazır kuyruk |
 | hata kodları `slice_too_large`, `round_limit`, `budget_exceeded`; durum `unverified` | | böl / dur ve kök nedeni raporla / başarı sayma |
 | `SQUAD_REPLY_CAP_BYTES` / `SQUAD_REPLY_CAP_AGENTS` | 4096 / (squad alt ajanları) | alt ajan yanıt sınırı (`0` kapatır) / sınırlanacak ajanlar |

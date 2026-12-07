@@ -32,7 +32,7 @@ PLAN_CHECKER_WRITES = ["thoughts/plans/**"]
 # Never writable by the specialists (guardrail configuration, agent/skill definitions, VCS internals, dependencies)
 SENSITIVE_DENY = [
     ".git/**", ".claude/**", ".agents/**", "**/node_modules/**", "node_modules/**",
-    ".ai/context/**", ".ai/specs/**/01-scope.json", ".ai/specs/ACTIVE_TASK", ".ai/specs/**/state.json",
+    ".ai/context/**", ".ai/schedule.json", ".ai/specs/**/01-scope.json", ".ai/specs/ACTIVE_TASK", ".ai/specs/**/state.json",
     "CLAUDE.md", "AGENTS.md", "GEMINI.md", "**/CLAUDE.md", "**/AGENTS.md", "**/GEMINI.md", "**/SKILL.md",
     ".pre-commit-config.yaml", "lefthook.yml", "lefthook.yaml", ".husky/**",
 ]
