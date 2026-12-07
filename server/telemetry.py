@@ -89,6 +89,7 @@ def retention_days() -> int:
 SAFE_PAYLOAD_KEYS = {
     "tool_use_id", "agent_id", "turn", "session", "duration_ms", "provider", "reason_code", "seconds", "fails", "trigger", "ctx_before",
     "window", "compact_at", "in", "cw", "cr", "out", "think", "turns", "units", "source", "ctx", "model",
+    "idle", "exit", "timed_out", "kind", "ok", "value", "first_push", "item", "phase",
 }
 BLANK_HEADLINE_TYPES = {"ext_end", "result", "failover", "chat", "dispatch", "worker_start", "ext_start", "contract", "worker_end"}
 
@@ -183,7 +184,8 @@ def _rotate_and_prune() -> None:
         if not marker.is_file() or time.time() - marker.stat().st_mtime > 6 * 3600:
             marker.write_text(str(time.time()), encoding="utf-8")
             cutoff = time.time() - retention_days() * 86400
-            for f in list(TELEMETRY_DIR.glob("events-*.jsonl")) + [TELEMETRY_DIR / "events.prev.jsonl"] + list(TELEMETRY_DIR.glob("usage-*.jsonl")):
+            for f in (list(TELEMETRY_DIR.glob("events-*.jsonl")) + [TELEMETRY_DIR / "events.prev.jsonl"] + list(TELEMETRY_DIR.glob("usage-*.jsonl"))
+                      + list(TELEMETRY_DIR.glob("reply-cap/*"))):  # reply-cap: one marker per capped subagent id
                 try:
                     if f.is_file() and f.stat().st_mtime < cutoff and not f.name.startswith("usage-"):
                         f.unlink()
@@ -214,6 +216,8 @@ def emit_event(
     headline: str = "",
     payload: dict[str, Any] | None = None,
     session: str | None = None,
+    item: str | None = None,
+    phase: str | None = None,
 ) -> None:
     """Best-effort append to the detail log + metrics ledger. Never raises."""
     if os.environ.get("SQUAD_TELEMETRY_DISABLED") == "1":
@@ -240,6 +244,10 @@ def emit_event(
             "headline": raw_headline,
             "payload": raw_payload,
         }
+        for key, val, cap in (("item", item if item is not None else os.environ.get("SQUAD_ITEM", ""), 40),
+                              ("phase", phase if phase is not None else os.environ.get("SQUAD_PHASE", ""), 30)):
+            if val:  # work-item attribution (metrics item_id / phase); absent keys keep old log lines byte-identical
+                ledger_record[key] = str(val)[:cap]
         extras: dict[str, Any] = {}
         try:  # content-free metrics ledger sees the UNSHAPED (but redacted) record, so SQUAD_LOG_CONTENT=0 cannot skew it
             import metrics  # type: ignore
@@ -247,6 +255,8 @@ def emit_event(
             extras = metrics.ingest(ledger_record) or {}
         except Exception:
             pass
+        if extras.pop("_duplicate", False):
+            return  # the very same lifecycle event was just recorded (double hook / retried emit): count it once
         headline_out, shaped = _shape_for_log(event_type, raw_headline, raw_payload)
         shaped.update(extras)
         record = {**ledger_record, "headline": headline_out, "payload": shaped}
