@@ -324,6 +324,35 @@ class CompactViewTests(Base):
         self.assertLess(len(json.dumps(compact)), len(json.dumps(full)))
 
 
+    def test_failed_qa_verdict_is_visible_in_compact_and_full_record(self):
+        report = {"verdict": "fail", "tests_total": 4, "tests_passed": 3, "tests_failed": 1,
+                  "failures": ["boom one", "boom two", "boom three", "boom four"]}
+
+        def fake(cmd, cwd, persona="", task_slug="", timeout_sec=0, extra_env=None, **kw):
+            return {"returncode": 0, "stdout": json.dumps(report), "stderr": "", "duration_sec": 1.0}
+
+        sm.run_worker_subprocess = fake
+        sl = {**self.sl("q", ["a/**"]), "persona": "qa-engineer"}
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "dispatch_parallel_wave", "arguments": self.args([sl])}}
+        body = json.loads(sm.handle_rpc(call)["result"]["content"][0]["text"])
+        c = body["results"][0]
+        self.assertEqual(c["status"], "fail")
+        self.assertEqual(c["verdict"], "fail")
+        self.assertEqual((c["tests_failed"], c["tests_total"]), (1, 4))
+        self.assertEqual(c["failures"]["count"], 4)
+        self.assertEqual(c["failures"]["sample"], ["boom one", "boom two", "boom three"])
+        self.assertIn("verdict=fail", c["summary"])
+        full_disk = json.loads((self.repo / ".ai/specs/t1/02-parallel-wave.json").read_text())
+        self.assertEqual(full_disk["results"][0]["status"], "fail")
+
+    def test_compact_slice_without_status_uses_verdict(self):
+        c = sm._compact_slice({"slice_id": "q", "returncode": 0, "output": {"verdict": "fail", "failures": ["boom"]}})
+        self.assertEqual(c["status"], "fail")
+        self.assertTrue(c["summary"].startswith("verdict=fail"))
+        self.assertEqual(sm._slice_status({"returncode": 0}, {"verdict": "pass"}), "pass")
+        self.assertEqual(sm._slice_status({"returncode": 0}, {"status": "completed", "verdict": "fail"}), "completed")
+
 class DuplicateEmitTests(unittest.TestCase):
     def test_glm_to_gemini_failover_logs_each_attempt_once(self):
         events = []

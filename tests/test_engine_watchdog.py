@@ -69,6 +69,16 @@ class WatchdogTests(unittest.TestCase):
                 res = sm._run_worker_subprocess_impl(["sh", "-c", script, "--log-file", log], TMP, "core-implementer", timeout_sec=30)
         self.assertEqual(res["returncode"], 0, res.get("stderr"))
 
+    def test_log_file_appearing_late_counts_as_life(self):
+        # the log does not exist at the first polls; it is created once, then stays quiet until the worker exits
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "w.log")
+            script = 'sleep 1.2; echo x > "$1"; sleep 1.5'
+            with EnvSilence(2.0):
+                res = sm._run_worker_subprocess_impl(["sh", "-c", script, "--log-file", log], TMP, "core-implementer", timeout_sec=30)
+        self.assertEqual(res["returncode"], 0, res.get("stderr"))
+        self.assertFalse(res.get("stalled"))
+
     def test_timeout_still_wins_over_silence(self):
         with EnvSilence(30):
             res = sm._run_worker_subprocess_impl(["sh", "-c", "sleep 60"], TMP, "core-implementer", timeout_sec=2)

@@ -107,6 +107,29 @@ class GlmDemotionTests(unittest.TestCase):
         sm._note_glm_ok()                                          # a GLM success restores parity routing
         self.assertEqual(sm._choose_engine(0, spec), "glm")
 
+    def test_demotion_expires_after_ttl(self):
+        spec = {"persona": "core-implementer", "engine": "auto"}
+        tmp = Path(tempfile.gettempdir())
+        sm._note_glm_timeout(tmp, "core-implementer", "s", 900)
+        sm._note_glm_timeout(tmp, "core-implementer", "s", 900)
+        self.assertEqual(sm._choose_engine(0, spec), "gemini")
+        real = sm.time.time
+        old_env = os.environ.get("SQUAD_GLM_DEMOTE_SEC")
+        os.environ["SQUAD_GLM_DEMOTE_SEC"] = "600"
+        try:
+            sm.time.time = lambda: real() + 599
+            self.assertEqual(sm._choose_engine(0, spec), "gemini")
+            sm.time.time = lambda: real() + 601                     # TTL over: probe GLM again
+            self.assertEqual(sm._choose_engine(0, spec), "glm")
+            sm._note_glm_timeout(tmp, "core-implementer", "s", 900)  # the probe timed out too: demoted again at once
+            self.assertEqual(sm._choose_engine(0, spec), "gemini")
+        finally:
+            sm.time.time = real
+            if old_env is None:
+                os.environ.pop("SQUAD_GLM_DEMOTE_SEC", None)
+            else:
+                os.environ["SQUAD_GLM_DEMOTE_SEC"] = old_env
+
     def test_no_demotion_when_gemini_is_down(self):
         spec = {"persona": "core-implementer", "engine": "auto"}
         orig = sm.providers.is_down

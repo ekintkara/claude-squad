@@ -702,17 +702,20 @@ def _current_log() -> "_SliceLog | None":
 
 
 _GLM_TIMEOUTS = 0   # consecutive GLM worker timeouts (reset by a GLM success)
+_GLM_LAST_TIMEOUT = 0.0   # time.time() of the last GLM timeout/stall; the demotion expires SQUAD_GLM_DEMOTE_SEC later
 _GLM_TIMEOUT_LOCK = threading.Lock()
 GLM_TIMEOUT_ALERT_AFTER = 2
-GLM_ROUTING_HINT = ("GLM hit its timeout repeatedly: auto-routed slices now go to Gemini until a GLM run succeeds; "
+GLM_ROUTING_HINT = ("GLM hit its timeout repeatedly: auto-routed slices now go to Gemini until a GLM run succeeds "
+                    "or SQUAD_GLM_DEMOTE_SEC (default 1800 s) passes; "
                     "split the slice smaller before forcing engine=glm.")
 
 
 def _note_glm_timeout(cwd: pathlib.Path, persona: str, task_slug: str, timeout_sec: int) -> str:
     """Counts consecutive GLM timeouts; from the second on emits an alert event and returns a routing hint."""
-    global _GLM_TIMEOUTS
+    global _GLM_TIMEOUTS, _GLM_LAST_TIMEOUT
     with _GLM_TIMEOUT_LOCK:
         _GLM_TIMEOUTS += 1
+        _GLM_LAST_TIMEOUT = time.time()
         n = _GLM_TIMEOUTS
     if n < GLM_TIMEOUT_ALERT_AFTER:
         return ""
@@ -833,6 +836,7 @@ def _wait_worker(proc: "subprocess.Popen[str]", timeout_sec: float, activity: _A
             try:
                 st = os.stat(f)
             except OSError:
+                seen_files.setdefault(f, (0, 0.0))   # missing now: its later appearance counts as a sign of life
                 continue
             sig = (st.st_size, st.st_mtime)
             if f in seen_files and seen_files[f] != sig:
@@ -1598,10 +1602,21 @@ def _choose_engine(idx: int, spec: dict[str, Any]) -> str:
 
 def _glm_demoted() -> bool:
     """GLM timed out / stalled GLM_TIMEOUT_ALERT_AFTER times in a row (no success since): auto-routed slices go to
-    Gemini until a GLM run succeeds again, unless Gemini itself is down. Explicit engine='glm' is still honoured."""
+    Gemini until a GLM run succeeds again or SQUAD_GLM_DEMOTE_SEC passes, unless Gemini itself is down. Explicit engine='glm' is still honoured."""
     with _GLM_TIMEOUT_LOCK:
         n = _GLM_TIMEOUTS
-    return n >= GLM_TIMEOUT_ALERT_AFTER and not providers.is_down("gemini")
+        last = _GLM_LAST_TIMEOUT
+    if n < GLM_TIMEOUT_ALERT_AFTER or providers.is_down("gemini"):
+        return False
+    # the demotion expires: after the TTL the next auto slice probes GLM again (one more timeout re-demotes at once)
+    return time.time() - last < _glm_demote_sec()
+
+
+def _glm_demote_sec() -> float:
+    try:
+        return max(0.0, float(os.environ.get("SQUAD_GLM_DEMOTE_SEC", "1800") or 1800))
+    except ValueError:
+        return 1800.0
 
 
 def _check_slice_sizes(slices: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str], dict[int, str]]:
@@ -1771,8 +1786,9 @@ def _slice_status(res: dict[str, Any], parsed: Any) -> str:
     rc = int(res.get("returncode") or 0)
     if rc != 0:
         return "stalled" if res.get("stalled") else ("timeout" if rc == 124 else "failed")
-    if isinstance(parsed, dict) and parsed.get("status"):
-        return str(parsed["status"])[:40]
+    if isinstance(parsed, dict) and (parsed.get("status") or parsed.get("verdict")):
+        # QA reports carry a verdict (pass/fail/error) and no status: surface it, never mask a failed QA as "done"
+        return str(parsed.get("status") or parsed.get("verdict"))[:40]
     return "done"
 
 
@@ -2411,7 +2427,8 @@ def _compact_slice(r: dict[str, Any]) -> dict[str, Any]:
     changed = r.get("changed_files")
     if changed is None:
         changed = r.get("touched_files") or []
-    status = r.get("status") or out.get("status") or ("ok" if r.get("returncode") == 0 else "failed")
+    status = (r.get("status") or out.get("status") or out.get("verdict")
+              or ("ok" if r.get("returncode") == 0 else "failed"))
     c: dict[str, Any] = {
         "id": r.get("slice_id"),
         "rc": r.get("returncode"),
@@ -2424,6 +2441,16 @@ def _compact_slice(r: dict[str, Any]) -> dict[str, Any]:
         "summary": _clean(out.get("summary"), 200),
         "violations": {"count": len(viol), "sample": [_clean(v, 160) for v in viol[:3]]},
     }
+    if out.get("verdict"):
+        c["verdict"] = out.get("verdict")
+        c["tests_failed"] = out.get("tests_failed")
+        c["tests_total"] = out.get("tests_total")
+        fails = out.get("failures") if isinstance(out.get("failures"), list) else []
+        c["failures"] = {"count": len(fails), "sample": [_clean(f if isinstance(f, str) else json.dumps(f), 160)
+                                                         for f in fails[:3]]}
+        if not c["summary"]:
+            c["summary"] = _clean(f"verdict={out.get('verdict')} tests {out.get('tests_passed')}/{out.get('tests_total')} "
+                                  f"failed={out.get('tests_failed')}", 200)
     if r.get("error"):
         c["error"] = _clean(r["error"], 200)
     if r.get("resume_hint"):
@@ -3518,6 +3545,26 @@ def _parse_ps_rows(text: str) -> list[tuple[int, int, str]]:
     return rows
 
 
+def _cmd_exe(cmd: str) -> str:
+    """Basename of the program a command line runs: quote-aware (a "C:\\Program Files\\..." path keeps its spaces),
+    and '/usr/bin/env [-opts] [VAR=x] python3 ...' resolves to the interpreter env starts."""
+    toks = re.findall(r'"[^"]*"|\'[^\']*\'|\S+', cmd or "")
+    toks = [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in "\"'" else t for t in toks]
+    if not toks:
+        return ""
+
+    def base(t: str) -> str:
+        return re.split(r"[\\/]", t)[-1]
+
+    exe = base(toks[0])
+    if exe.lower() in ("env", "env.exe"):
+        for t in toks[1:]:
+            if t.startswith("-") or ("=" in t and not t.startswith(("/", "\\"))):
+                continue
+            return base(t)
+    return exe
+
+
 def _find_server_processes(rows: list[tuple[int, int, str]], self_pid: int) -> list[dict[str, Any]]:
     """squad_mcp.py server processes other than self; orphan = its parent is gone (re-parented to init/launchd/systemd
     or missing from the table), i.e. the Claude session that started it has ended."""
@@ -3526,11 +3573,11 @@ def _find_server_processes(rows: list[tuple[int, int, str]], self_pid: int) -> l
     for pid, ppid, cmd in rows:
         if pid == self_pid or "squad_mcp.py" not in cmd or "--reap-orphans" in cmd or "--version" in cmd:
             continue
-        exe = cmd.split()[0] if cmd.split() else ""
-        if not re.search(r"python|py(\.exe)?$", os.path.basename(exe), re.I):
+        exe = _cmd_exe(cmd)
+        if not re.search(r"python|py(\.exe)?$", exe, re.I):
             continue   # e.g. a grep or an editor that mentions the file name
         parent = by_pid.get(ppid)
-        parent_exe = os.path.basename(parent.split()[0]) if parent and parent.split() else ""
+        parent_exe = _cmd_exe(parent) if parent else ""
         orphan = ppid in (0, 1) or parent is None or parent_exe in _REAPER_PARENTS
         found.append({"pid": pid, "ppid": ppid, "orphan": orphan, "children": [c for c, pp, _ in rows if pp == pid],
                       "cmd": cmd[:160]})

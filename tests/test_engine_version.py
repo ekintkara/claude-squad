@@ -143,6 +143,20 @@ class OrphanTests(unittest.TestCase):
         self.assertEqual(found[300]["children"], [700])
         self.assertNotIn(200, {p["pid"] for p in sm._find_server_processes(self.ROWS, self_pid=200)})
 
+    def test_quoted_and_env_interpreters_are_detected(self):
+        rows = [
+            (10, 999, '"C:\\Program Files\\Python312\\python.exe" server\\squad_mcp.py'),
+            (11, 999, "/usr/bin/env python3 /x/server/squad_mcp.py"),
+            (12, 999, "/usr/bin/env -S PYTHONUNBUFFERED=1 python3 /x/server/squad_mcp.py"),
+            (13, 999, "C:\\Windows\\py.exe -3 C:\\x\\squad_mcp.py"),
+            (14, 999, '"C:\\Program Files\\Vim\\gvim.exe" squad_mcp.py'),            # an editor, not a server
+        ]
+        found = {p["pid"] for p in sm._find_server_processes(rows, self_pid=1)}
+        self.assertEqual(found, {10, 11, 12, 13})
+        self.assertEqual(sm._cmd_exe('"C:\\Program Files\\Python312\\python.exe" a'), "python.exe")
+        self.assertEqual(sm._cmd_exe("/usr/bin/env python3 a"), "python3")
+        self.assertEqual(sm._cmd_exe(""), "")
+
     def test_parse_ps(self):
         rows = sm._parse_ps_rows("  12     1 /usr/bin/python3 a b\nbad line\n  13  12 sh -c x\n")
         self.assertEqual(rows, [(12, 1, "/usr/bin/python3 a b"), (13, 12, "sh -c x")])
