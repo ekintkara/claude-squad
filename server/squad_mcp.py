@@ -48,6 +48,34 @@ import providers  # type: ignore  # noqa: E402
 import codex_pool  # type: ignore  # noqa: E402
 
 
+def _compute_server_sha() -> str:
+    """Code version of THIS process, fixed at start: the git HEAD of the orchestrator checkout (+"-dirty" when
+    server/*.py has uncommitted edits), or "h-<content hash of server/*.py>" when git is unavailable. Reported in the
+    MCP initialize serverInfo and in every dispatch / worker_start telemetry event, so a server that predates a fix
+    can be told apart from one that runs it."""
+    try:
+        head = subprocess.run(["git", "rev-parse", "--short=12", "HEAD"], cwd=str(ORCH_ROOT), capture_output=True,
+                              text=True, timeout=5)
+        if head.returncode == 0 and head.stdout.strip():
+            dirty = subprocess.run(["git", "status", "--porcelain", "--", "server"], cwd=str(ORCH_ROOT),
+                                   capture_output=True, text=True, timeout=5)
+            return head.stdout.strip() + ("-dirty" if dirty.returncode == 0 and dirty.stdout.strip() else "")
+    except (OSError, subprocess.SubprocessError):
+        pass
+    import hashlib
+    h = hashlib.sha256()
+    for p in sorted((ORCH_ROOT / "server").glob("*.py")):
+        try:
+            h.update(p.name.encode() + b"\0" + p.read_bytes())
+        except OSError:
+            continue
+    return "h-" + h.hexdigest()[:12]
+
+
+SERVER_SHA = _compute_server_sha()
+SERVER_VERSION = "1.0.0"
+
+
 def _lead_name() -> str:
     return os.environ.get("SQUAD_ACTIVE_PERSONA", "").strip() or "squad-dispatcher"
 
@@ -698,6 +726,134 @@ def _note_glm_ok() -> None:
         _GLM_TIMEOUTS = 0
 
 
+# ---------------------------------------------------------------------------
+# Silence watchdog: a worker that shows no sign of life for SQUAD_WORKER_SILENCE_SEC is killed and reported as
+# "stalled" instead of burning its whole timeout. Signs of life: a stdout/stderr line, growth of a watched log file
+# (agy --log-file), or CPU time spent by the worker's process group (a silent `dotnet test` run is busy, not stalled).
+# Measured (agy logs, 10 healthy runs of 5-15 min): the longest gap between agy log lines was 162 s. agy and claude
+# print their JSON answer only at the end, so both get a 300 s floor when the env var is not set. A hung CLI blocked
+# on a dead socket spends ~0 CPU; one that streams a model reply or runs a build spends more than the threshold.
+# Windows has no cheap process-group CPU probe: there the watchdog is off unless SQUAD_WORKER_SILENCE_SEC is set.
+# ---------------------------------------------------------------------------
+WORKER_SILENCE_DEFAULT_SEC = 180.0
+AGY_SILENCE_FLOOR_SEC = 300.0
+_CPU_ACTIVE_DELTA_SEC = 0.05  # process-group CPU growth between two probes that counts as "working" (Linux ps: 1 s steps)
+STALL_EXIT = 124              # a stalled worker is reported like a timeout (exit 124) plus "stalled": True
+
+
+def _silence_limit(cmd: list[str]) -> float:
+    raw = (os.environ.get("SQUAD_WORKER_SILENCE_SEC") or "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    if os.name == "nt":
+        return 0.0
+    quiet_until_done = _worker_kind(cmd) in ("agy", "claude")
+    return max(WORKER_SILENCE_DEFAULT_SEC, AGY_SILENCE_FLOOR_SEC) if quiet_until_done else WORKER_SILENCE_DEFAULT_SEC
+
+
+def _watch_files(cmd: list[str]) -> list[str]:
+    return [cmd[cmd.index("--log-file") + 1]] if "--log-file" in cmd and cmd.index("--log-file") + 1 < len(cmd) else []
+
+
+def _parse_cputime(s: str) -> float:
+    """ps TIME column: [DD-][HH:]MM:SS[.cc] (Linux has whole seconds, macOS hundredths)."""
+    days = 0
+    if "-" in s:
+        d, s = s.split("-", 1)
+        days = int(d or 0)
+    total = 0.0
+    for part in s.split(":"):
+        total = total * 60 + float(part or 0)
+    return days * 86400 + total
+
+
+def _group_cpu_sec(pgid: int) -> float | None:
+    """Total CPU seconds of every process in a process group (POSIX, via ps). None = cannot tell."""
+    if os.name == "nt":
+        return None
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pgid=,time="], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    total, seen = 0.0, False
+    for ln in out.stdout.splitlines():
+        parts = ln.split()
+        if len(parts) != 2:
+            continue
+        try:
+            if int(parts[0]) != pgid:
+                continue
+            total += _parse_cputime(parts[1])
+            seen = True
+        except ValueError:
+            continue
+    return total if seen else None
+
+
+class _Activity:
+    def __init__(self) -> None:
+        self.last = time.time()
+
+    def touch(self) -> None:
+        self.last = time.time()
+
+
+def _wait_worker(proc: "subprocess.Popen[str]", timeout_sec: float, activity: _Activity, silence_sec: float,
+                 watch_files: list[str] | None = None) -> str:
+    """Wait for a worker: "exited" | "timeout" | "stalled" (no sign of life for silence_sec)."""
+    if silence_sec <= 0 or silence_sec >= timeout_sec:
+        try:
+            proc.wait(timeout=timeout_sec)
+            return "exited"
+        except subprocess.TimeoutExpired:
+            return "timeout"
+    deadline = time.time() + timeout_sec
+    poll = max(0.05, min(5.0, silence_sec / 6))
+    cpu_every = max(poll, min(30.0, silence_sec / 4))
+    seen_files: dict[str, tuple[int, float]] = {}
+    last_cpu: float | None = None
+    next_cpu = 0.0
+    while True:
+        rem = deadline - time.time()
+        if rem <= 0:
+            return "timeout"
+        try:
+            proc.wait(timeout=min(poll, rem))
+            return "exited"
+        except subprocess.TimeoutExpired:
+            pass
+        now = time.time()
+        for f in watch_files or []:
+            try:
+                st = os.stat(f)
+            except OSError:
+                continue
+            sig = (st.st_size, st.st_mtime)
+            if f in seen_files and seen_files[f] != sig:
+                activity.touch()
+            seen_files[f] = sig
+        if now >= next_cpu:
+            next_cpu = now + cpu_every
+            cpu = _group_cpu_sec(proc.pid)
+            if cpu is not None:
+                if last_cpu is not None and cpu - last_cpu >= _CPU_ACTIVE_DELTA_SEC:
+                    activity.touch()
+                last_cpu = cpu
+        if time.time() - activity.last > silence_sec:
+            return "stalled"
+
+
+def _stalled_result(stdout: str, silence_sec: float, started: float, label: str = "Worker") -> dict[str, Any]:
+    return {"returncode": STALL_EXIT, "stalled": True, "stdout": stdout,
+            "stderr": f"{label} stalled: no output, log growth or CPU activity for {int(silence_sec)}s; killed.",
+            "duration_sec": round(time.time() - started, 2)}
+
+
 def _kill_group(proc: "subprocess.Popen[str]", grace: float = 3.0) -> None:
     """SIGTERM the whole process group, then SIGKILL what is still alive: grandchildren holding the pipes must die too."""
     _terminate_process_tree(proc)
@@ -918,9 +1074,12 @@ def run_worker_subprocess(
     timeout_sec: int = 900,
     extra_env: dict[str, str] | None = None,
     allow_claude_fallback: bool = True,
+    skip_primary: str = "",
 ) -> TupleResult:
     """Run one worker. GLM/Gemini quota, auth or rate-limit failures (remembered per provider) fall back to a Claude
-    worker with the same contract + guardrails, so work never stalls on a dead subscription."""
+    worker with the same contract + guardrails, so work never stalls on a dead subscription.
+    skip_primary="<why>": do not run cmd's own engine at all, go straight to the next tier (Codex accounts, then Claude);
+    used by the slice retry ladder after the primary engine timed out / stalled / crashed."""
     kind = _worker_kind(cmd)
     prov = _KIND_PROVIDER.get(kind)
     head, full = _assignment_snippet(cmd)
@@ -995,6 +1154,11 @@ def run_worker_subprocess(
         res_fb["failover_reason"] = why
         return res_fb
 
+    if skip_primary:   # retry ladder: the primary engine already failed this slice -> start at the next tier
+        fb = fallback("retry", skip_primary) if prov else None
+        return fb if fb is not None else {"returncode": 1, "stdout": "", "stderr": f"no fallback engine available ({skip_primary})",
+                                          "duration_sec": 0.0, "no_engine": True}
+
     if prov:
         down = providers.is_down(prov)
         if down:  # known-dead provider: skip it entirely (no wasted call, no waiting)
@@ -1004,7 +1168,7 @@ def run_worker_subprocess(
 
     telemetry.emit_event(
         "worker_start", sender="squad-mcp", recipient=persona, repo=str(cwd), task_slug=task_slug,
-        model=model or kind, status="working", headline=head, payload={"prompt": full},
+        model=model or kind, status="working", headline=head, payload={"prompt": full, "server_sha": SERVER_SHA},
     )
     res = _run_worker_subprocess_impl(cmd, cwd, persona, task_slug, timeout_sec, extra_env)
     reason, secs, detail = providers.classify(kind, int(res.get("returncode") or 0), res.get("stdout") or "", res.get("stderr") or "") if (prov or kind == "codex") else ("", 0, "")
@@ -1017,6 +1181,8 @@ def run_worker_subprocess(
         headline=(f"{prov or kind} {reason}: " if reason else "") + f"exit={res.get('returncode')} in {res.get('duration_sec')}s",
         payload={"stdout_tail": (res.get("stdout") or "")[-1500:], "stderr_tail": (res.get("stderr") or "")[-600:]},
     )
+    if reason:
+        res["provider_reason"] = reason   # quota / auth / rate_limit: an infrastructure failure for the retry ladder
     if reason and prov:
         providers.mark_down(prov, reason, secs, detail)
         fb = fallback(reason, detail)
@@ -1063,11 +1229,14 @@ def _run_worker_subprocess_impl(
         slog.write(f"--- worker start {time.strftime('%H:%M:%S')} persona={persona} timeout={timeout_sec}s", "")
     out_chunks: list[str] = []
     err_chunks: list[str] = []
+    activity = _Activity()
+    silence = _silence_limit(cmd)
 
     def _pump(stream, chunks: list[str], prefix: str) -> None:
         try:
             for line in stream:
                 chunks.append(line)
+                activity.touch()
                 if slog is not None:
                     slog.write(line, prefix)
         except (OSError, ValueError):
@@ -1077,15 +1246,18 @@ def _run_worker_subprocess_impl(
     t_err = threading.Thread(target=_pump, args=(proc.stderr, err_chunks, "[stderr] "), daemon=True)
     t_out.start()
     t_err.start()
-    try:
-        proc.wait(timeout=timeout_sec)
-    except subprocess.TimeoutExpired:
+    outcome = _wait_worker(proc, timeout_sec, activity, silence, _watch_files(cmd))
+    if outcome != "exited":
         _kill_group(proc)
         t_out.join(timeout=5)   # a grandchild may still hold the pipe: never wait for it
         t_err.join(timeout=5)
+        _close_pipes(proc)
+        if outcome == "stalled":
+            if slog is not None:
+                slog.write(f"--- worker stalled: no sign of life for {int(silence)}s, killed")
+            return _stalled_result("".join(out_chunks), silence, started)
         if slog is not None:
             slog.write(f"--- worker timed out after {timeout_sec}s")
-        _close_pipes(proc)
         return {"returncode": 124, "stdout": "".join(out_chunks), "stderr": f"Worker timed out after {timeout_sec}s.",
                 "duration_sec": round(time.time() - started, 2)}
     t_out.join(timeout=5)
@@ -1144,7 +1316,7 @@ def run_opencode_with_gemini_failover(
         return res
     telemetry.emit_event(
         "worker_start", sender="squad-mcp", recipient=persona, repo=str(cwd), task_slug=task_slug,
-        model=model, status="working", headline=head, payload={"prompt": full},
+        model=model, status="working", headline=head, payload={"prompt": full, "server_sha": SERVER_SHA},
     )
     res = _run_opencode_with_gemini_failover_impl(
         opencode_cmd, gemini_fallback_cmd, cwd, persona, task_slug, opencode_extra_env, fallback_model, timeout_sec
@@ -1154,12 +1326,22 @@ def run_opencode_with_gemini_failover(
             "failover", sender=persona, recipient=persona, repo=str(cwd), task_slug=task_slug,
             model=fallback_model, status="warn", headline=str(res.get("glm_failover_reason") or res.get("failover_reason", "GLM unavailable -> Gemini")),
         )
-    telemetry.emit_event(
-        "worker_end", sender=persona, recipient="squad-mcp", repo=str(cwd), task_slug=task_slug,
-        model=res.get("actual_model", model), status="ok" if res.get("returncode") == 0 else "fail",
-        headline=f"exit={res.get('returncode')} in {res.get('duration_sec')}s",
-        payload={"stdout_tail": (res.get("stdout") or "")[-1500:], "stderr_tail": (res.get("stderr") or "")[-600:]},
-    )
+    if res.get("failover_used"):
+        # The Gemini (or Codex / Claude) run reported its own worker_start + worker_end already. Re-emitting its
+        # result here logged the same slice twice (identical worker_end rows); this event closes the GLM attempt.
+        telemetry.emit_event(
+            "worker_end", sender=persona, recipient="squad-mcp", repo=str(cwd), task_slug=task_slug,
+            model=model, status="fail",
+            headline=str(res.get("glm_failover_reason") or res.get("failover_reason") or "GLM unavailable -> failover")[:300],
+            payload={"failover_to": res.get("actual_model", "")},
+        )
+    else:
+        telemetry.emit_event(
+            "worker_end", sender=persona, recipient="squad-mcp", repo=str(cwd), task_slug=task_slug,
+            model=res.get("actual_model", model), status="ok" if res.get("returncode") == 0 else "fail",
+            headline=f"exit={res.get('returncode')} in {res.get('duration_sec')}s",
+            payload={"stdout_tail": (res.get("stdout") or "")[-1500:], "stderr_tail": (res.get("stderr") or "")[-600:]},
+        )
     if not res.get("failover_used"):  # the Gemini fallback run already reported its own usage
         _emit_worker_usage(res, opencode_cmd, persona, cwd, task_slug, model)
     return res
@@ -1221,10 +1403,14 @@ def _run_opencode_with_gemini_failover_impl(
     if slog is not None:
         slog.write(f"--- opencode worker start {time.strftime('%H:%M:%S')} persona={persona} timeout={timeout_sec}s")
 
+    activity = _Activity()
+    silence = _silence_limit(cmd_with_logs)
+
     def _read_stdout() -> None:
         assert proc.stdout is not None
         for line in proc.stdout:
             stdout_chunks.append(line)
+            activity.touch()
             if slog is not None:
                 slog.write(line)
 
@@ -1233,6 +1419,7 @@ def _run_opencode_with_gemini_failover_impl(
         assert proc.stderr is not None
         for line in proc.stderr:
             stderr_chunks.append(line)
+            activity.touch()
             if slog is not None:
                 slog.write(line, "[stderr] ")
             if "rate limit reached" in line.lower() or "429" in line:
@@ -1247,21 +1434,26 @@ def _run_opencode_with_gemini_failover_impl(
     t_out.start()
     t_err.start()
 
-    try:
-        proc.wait(timeout=timeout_sec)
-    except subprocess.TimeoutExpired:
+    outcome = _wait_worker(proc, timeout_sec, activity, silence)
+    if outcome != "exited":
         _kill_group(proc)
         t_out.join(timeout=2)
         t_err.join(timeout=2)
-        if slog is not None:
-            slog.write(f"--- opencode worker timed out after {timeout_sec}s")
-        res_to = {
-            "returncode": 124,
-            "stdout": "".join(stdout_chunks),
-            "stderr": f"OpenCode worker timed out after {timeout_sec}s.",
-            "duration_sec": round(time.time() - started, 2),
-            "failover_used": False,
-        }
+        _close_pipes(proc)
+        if outcome == "stalled":
+            if slog is not None:
+                slog.write(f"--- opencode worker stalled: no sign of life for {int(silence)}s, killed")
+            res_to = {**_stalled_result("".join(stdout_chunks), silence, started, "OpenCode worker"), "failover_used": False}
+        else:
+            if slog is not None:
+                slog.write(f"--- opencode worker timed out after {timeout_sec}s")
+            res_to = {
+                "returncode": 124,
+                "stdout": "".join(stdout_chunks),
+                "stderr": f"OpenCode worker timed out after {timeout_sec}s.",
+                "duration_sec": round(time.time() - started, 2),
+                "failover_used": False,
+            }
         hint = _note_glm_timeout(cwd, persona, task_slug, timeout_sec)
         if hint:
             res_to["routing_hint"] = hint
@@ -1269,6 +1461,7 @@ def _run_opencode_with_gemini_failover_impl(
 
     t_out.join(timeout=2)
     t_err.join(timeout=2)
+    _close_pipes(proc)
 
     oc_stdout, oc_stderr = "".join(stdout_chunks), "".join(stderr_chunks)
     if proc.returncode == 0 and not rate_limited_abort.is_set():
@@ -1331,7 +1524,7 @@ def _disk_state(work_dir: pathlib.Path, allowed_paths: list[str]) -> dict[str, s
     """What a failed worker left on disk, limited to its own allowed_paths: `git status --short` + `git diff --stat`."""
     if not (work_dir / ".git").exists():
         return {"git_status": "", "git_diff_stat": "", "note": "not a git repository"}
-    spec = [f":(glob){p.replace(chr(92), '/').lstrip('/')}" if "*" in p else p.replace(chr(92), "/") for p in allowed_paths]
+    spec = _pathspec(allowed_paths)
     out: dict[str, str] = {}
     for key, cmd in (("git_status", ["git", "status", "--short", "-uall"]), ("git_diff_stat", ["git", "diff", "--stat"])):
         try:
@@ -1340,6 +1533,210 @@ def _disk_state(work_dir: pathlib.Path, allowed_paths: list[str]) -> dict[str, s
         except Exception as exc:   # never let diagnostics break the result
             out[key] = f"unavailable: {type(exc).__name__}"
     return out
+
+
+def _pathspec(allowed_paths: list[str]) -> list[str]:
+    return [f":(glob){p.replace(chr(92), '/').lstrip('/')}" if "*" in p else p.replace(chr(92), "/") for p in allowed_paths]
+
+
+# ---------------------------------------------------------------------------
+# Slice budget (G6): one size rule, enforced here instead of in prompt prose.
+# ---------------------------------------------------------------------------
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+
+
+def _slice_limits() -> tuple[int, int]:
+    """(max files of any slice, max files of a GLM slice)."""
+    return max(1, _env_int("SQUAD_SLICE_MAX_FILES", 6)), max(1, _env_int("SQUAD_SLICE_MAX_FILES_GLM", 4))
+
+
+def _slice_file_count(spec: dict[str, Any]) -> int:
+    """Files a slice plans to touch: its planned_files when given, else its allowed_paths entries (a glob counts once)."""
+    return max(len(spec.get("planned_files") or []), len(spec.get("allowed_paths") or []))
+
+
+def _choose_engine(idx: int, spec: dict[str, Any]) -> str:
+    persona = str(spec.get("persona") or "").strip()
+    pref = str(spec.get("engine") or "auto").lower()
+    if persona in ("ui-specialist", "repo-cartographer"):
+        return "gemini"
+    if pref in ("glm", "gemini"):
+        return pref
+    return "glm" if idx % 2 == 0 else "gemini"   # spread concurrent slices across both subscriptions
+
+
+def _check_slice_sizes(slices: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str], dict[int, str]]:
+    """Returns (oversized slices, notes, engine per slice index). An auto-routed slice that is too big for GLM but fits
+    the general limit is routed to Gemini instead of being rejected."""
+    max_any, max_glm = _slice_limits()
+    bad: list[dict[str, Any]] = []
+    notes: list[str] = []
+    engines: dict[int, str] = {}
+    for i, s in enumerate(slices):
+        n = _slice_file_count(s)
+        eng = _choose_engine(i, s)
+        pref = str(s.get("engine") or "auto").lower()
+        if eng == "glm" and n > max_glm and n <= max_any and pref != "glm":
+            eng = "gemini"
+            notes.append(f"slice '{_clean_slice_id(s)}' has {n} files (> GLM limit {max_glm}): routed to gemini")
+        engines[i] = eng
+        limit = max_glm if eng == "glm" else max_any
+        if n > limit:
+            bad.append({"slice_id": _clean_slice_id(s), "n_files": n, "limit": limit, "engine": eng})
+    return bad, notes, engines
+
+
+# ---------------------------------------------------------------------------
+# Default slice timeout from measured durations (G6c).
+# ---------------------------------------------------------------------------
+TIMEOUT_FLOOR_SEC, TIMEOUT_CEIL_SEC = 600, 1500
+_P95_CACHE: dict[str, tuple[float, int | None]] = {}
+_P95_LOCK = threading.Lock()
+_ENGINE_MODEL_LIKE = {"glm": "%glm%", "gemini": "gemini%"}
+
+
+def _metrics_db_path() -> pathlib.Path:
+    return pathlib.Path(telemetry.TELEMETRY_DIR) / "metrics.db"
+
+
+def _engine_p95_timeout(engine: str) -> int | None:
+    """2 x p95 duration of successful worker runs of this engine over the last 30 days (metrics.db), bounded to
+    600..1500 s. None when there are fewer than 5 samples or the ledger cannot be read."""
+    like = _ENGINE_MODEL_LIKE.get(engine)
+    if not like:
+        return None
+    with _P95_LOCK:
+        hit = _P95_CACHE.get(engine)
+        if hit and time.time() - hit[0] < 600:
+            return hit[1]
+    value: int | None = None
+    db = _metrics_db_path()
+    if db.is_file():
+        try:
+            import sqlite3
+            con = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=2)
+            try:
+                rows = [float(r[0]) for r in con.execute(
+                    "SELECT duration_s FROM runs WHERE kind='worker' AND status='ok' AND duration_s > 0 AND model LIKE ? "
+                    "AND start_ts > ? ORDER BY duration_s", (like, time.time() - 30 * 86400))]
+            finally:
+                con.close()
+            if len(rows) >= 5:
+                p95 = rows[max(0, -(-95 * len(rows) // 100) - 1)]   # nearest-rank
+                value = int(min(TIMEOUT_CEIL_SEC, max(TIMEOUT_FLOOR_SEC, 2 * p95)))
+        except Exception:
+            value = None
+    with _P95_LOCK:
+        _P95_CACHE[engine] = (time.time(), value)
+    return value
+
+
+def _slice_timeout(spec: dict[str, Any], engine: str) -> tuple[int, str]:
+    """(timeout, source). Explicit timeout_sec > SQUAD_SLICE_TIMEOUT_SEC > 2 x p95 of the engine > built-in default."""
+    raw = spec.get("timeout_sec")
+    if raw:
+        try:
+            return max(60, int(raw)), "slice"
+        except (TypeError, ValueError):
+            pass
+    if (os.environ.get("SQUAD_SLICE_TIMEOUT_SEC") or "").strip():
+        return max(60, SLICE_TIMEOUT_DEFAULT_SEC), "env"
+    p = _engine_p95_timeout(engine)
+    if p:
+        return p, "p95x2"
+    return max(60, SLICE_TIMEOUT_DEFAULT_SEC), "default"
+
+
+# ---------------------------------------------------------------------------
+# Resume (G6d) and retry ladder (G8).
+# ---------------------------------------------------------------------------
+
+def _resume_context(base_repo: pathlib.Path, slug: str, prev_id: str, work_dir: pathlib.Path,
+                    allowed_paths: list[str], max_chars: int = 6000, previous: dict[str, Any] | None = None) -> str:
+    """What an earlier attempt of this slice left behind: its result record (02-slice-<prev_id>.json, or `previous`
+    for an in-call retry) + the current diff of the slice's paths."""
+    prev_clean = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(prev_id).strip())
+    rec: dict[str, Any] = dict(previous or {})
+    f = base_repo / ".ai" / "specs" / slug / f"02-slice-{prev_clean}.json"
+    if previous is None and f.is_file():
+        try:
+            rec = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            rec = {}
+    out = rec.get("output") if isinstance(rec.get("output"), dict) else {}
+    status = str(rec.get("status") or out.get("status") or "unknown")
+    summary = _clean(out.get("summary") or rec.get("error") or "", 600)
+    diff = ""
+    if (work_dir / ".git").exists():
+        spec = _pathspec(allowed_paths)
+        try:
+            st = subprocess.run(["git", "status", "--short", "-uall", "--"] + spec, cwd=str(work_dir), text=True,
+                                capture_output=True, timeout=30).stdout
+            df = subprocess.run(["git", "diff", "--"] + spec, cwd=str(work_dir), text=True,
+                                capture_output=True, timeout=30).stdout
+            diff = (st + "\n" + df).strip()
+        except Exception:
+            diff = ""
+    if len(diff) > max_chars:
+        diff = diff[:max_chars] + f"\n... [diff truncated at {max_chars} chars; read the files themselves]"
+    return (f"RESUME OF SLICE `{prev_clean}`: an earlier attempt ended with status '{status}'. Its partial work is ALREADY ON "
+            "DISK. Do not start over and do not revert it: read the current files, finish what is missing, then verify.\n"
+            f"Earlier attempt summary: {summary or '(none)'}\n"
+            f"Current state of your allowed_paths (git status + diff):\n```\n{diff or '(no changes on disk)'}\n```\n")
+
+
+_CRASH_EXIT_CODES = {134, 137, 139}
+
+
+def _infra_failure(res: dict[str, Any]) -> str:
+    """Why a worker result is an infrastructure failure worth one automatic retry on another engine ('' = not one)."""
+    rc = int(res.get("returncode") or 0)
+    if rc == 0 or res.get("no_engine"):
+        return ""
+    if "deadline reached before this worker could start" in str(res.get("stderr") or ""):
+        return ""
+    if res.get("stalled"):
+        return "stalled"
+    if rc == 124:
+        return "timeout"
+    if res.get("provider_reason"):
+        return f"provider {res['provider_reason']}"
+    if rc < 0 or rc in _CRASH_EXIT_CODES:
+        return f"cli crashed (exit {rc})"
+    if not str(res.get("stdout") or "").strip():
+        return f"cli failed without output (exit {rc})"
+    return ""
+
+
+def _engine_of(model: str) -> str:
+    m = (model or "").lower()
+    if "glm" in m:
+        return "glm"
+    if m.startswith("gemini"):
+        return "gemini"
+    if m.startswith("codex"):
+        return "codex"
+    if m.startswith("claude"):
+        return "claude"
+    return m or "?"
+
+
+def _retry_enabled() -> bool:
+    return (os.environ.get("SQUAD_INFRA_RETRY", "1").strip() or "1") not in ("0", "false", "no", "off")
+
+
+def _slice_status(res: dict[str, Any], parsed: Any) -> str:
+    rc = int(res.get("returncode") or 0)
+    if rc != 0:
+        return "stalled" if res.get("stalled") else ("timeout" if rc == 124 else "failed")
+    if isinstance(parsed, dict) and parsed.get("status"):
+        return str(parsed["status"])[:40]
+    return "done"
 
 
 def _run_single_slice(
@@ -1355,12 +1752,8 @@ def _run_single_slice(
     allowed_paths = slice_spec.get("allowed_paths") or []
     forbidden_paths = slice_spec.get("forbidden_paths") or []
     instruction = slice_spec["instruction"]
-    engine_pref = (slice_spec.get("engine") or "auto").lower()
-    try:
-        slice_timeout = int(slice_spec.get("timeout_sec") or SLICE_TIMEOUT_DEFAULT_SEC)
-    except (TypeError, ValueError):
-        slice_timeout = SLICE_TIMEOUT_DEFAULT_SEC
-    slice_timeout = max(60, slice_timeout)   # the wave deadline (_cap_timeout) is the hard upper limit
+    chosen_engine = str(slice_spec.get("_engine") or "") or _choose_engine(idx, slice_spec)
+    slice_timeout, timeout_source = _slice_timeout(slice_spec, chosen_engine)   # the wave deadline (_cap_timeout) is the hard upper limit
     spec_dir = base_repo / ".ai" / "specs" / slug
     spec_dir.mkdir(parents=True, exist_ok=True)
     slog = _SliceLog(spec_dir / f"{slice_id}.log")
@@ -1400,89 +1793,147 @@ def _run_single_slice(
         encoding="utf-8",
     )
 
-    # Smart Dual-Subscription Load Balancing:
-    # Spread concurrent slices across GLM 5.4 (Z.ai) and Gemini 4 (Gemini Pro) so neither hits concurrency walls!
-    if persona in ("ui-specialist", "repo-cartographer"):
-        chosen_engine = "gemini"
-    elif engine_pref in ("glm", "gemini"):
-        chosen_engine = engine_pref
-    else:
-        # Even-indexed slices -> GLM 5.4 (with Gemini failover), Odd-indexed slices -> Gemini 4 directly!
-        chosen_engine = "glm" if (idx % 2 == 0) else "gemini"
-
     schema_file = "qa-report.schema.json" if persona == "qa-engineer" else "impl-result.schema.json"
     schema_path = str(SCHEMAS_DIR / schema_file)
     schema_text = (SCHEMAS_DIR / schema_file).read_text(encoding="utf-8")
-
-    slice_assignment = (
-        f"PARALLEL SLICE `{slice_id}` OF TASK `{slug}`.\n"
-        f"Sibling agents are editing other files concurrently — stay strictly inside `allowed_paths`.\n"
-        f"{instruction}"
-    )
-    prompt_opencode = _build_cached_worker_prompt(
-        work_dir, slice_dir / "01-plan.md", allowed_paths, forbidden_paths, slice_assignment, inline_schema_json=schema_text
-    )
-    prompt_gemini = _build_cached_worker_prompt(
-        work_dir, slice_dir / "01-plan.md", allowed_paths, forbidden_paths, slice_assignment, inline_schema_json=None
-    )
-
-    before = git_changed_paths(work_dir)
     complexity = slice_spec.get("complexity") or "standard"
     gemini_model = resolve_gemini_model(persona, complexity, slice_spec.get("gemini_model"))
     glm_model = slice_spec.get("glm_model") or "zai-coding-plan/glm-5.4"
 
-    gemini_cmd = [
-        AGY_BIN,
-        "--agent", persona,
-        "--model", gemini_model,
-        "--dangerously-skip-permissions",
-        "--output-format", "json",
-        "--json-schema", schema_path,
-        "-p", prompt_gemini,
-    ]
+    def build_cmds(resume_text: str) -> tuple[list[str], list[str]]:
+        slice_assignment = (
+            f"PARALLEL SLICE `{slice_id}` OF TASK `{slug}`.\n"
+            f"Sibling agents are editing other files concurrently — stay strictly inside `allowed_paths`.\n"
+            f"{resume_text}{instruction}"
+        )
+        prompt_opencode = _build_cached_worker_prompt(
+            work_dir, slice_dir / "01-plan.md", allowed_paths, forbidden_paths, slice_assignment, inline_schema_json=schema_text
+        )
+        prompt_gemini = _build_cached_worker_prompt(
+            work_dir, slice_dir / "01-plan.md", allowed_paths, forbidden_paths, slice_assignment, inline_schema_json=None
+        )
+        g_cmd = [
+            AGY_BIN,
+            "--agent", persona,
+            "--model", gemini_model,
+            "--dangerously-skip-permissions",
+            "--output-format", "json",
+            "--json-schema", schema_path,
+            "--log-file", str(spec_dir / f"{slice_id}.agy.log"),   # its growth is a sign of life for the silence watchdog
+            "-p", prompt_gemini,
+        ]
+        o_cmd = [
+            OPENCODE_BIN, "run",
+            "--format", "json",  # JSONL events: carries token counts (step_finish) for usage tracking
+            "--standalone",
+            "--agent", persona,
+            "--model", glm_model,
+            "--auto",
+            "--archived",
+            "--title", f"squad:{slug}:{slice_id}",
+            prompt_opencode,
+        ]
+        return g_cmd, o_cmd
+
+    before = git_changed_paths(work_dir)
+    resume_text = ""
+    if slice_spec.get("resume_from"):
+        resume_text = _resume_context(base_repo, slug, str(slice_spec["resume_from"]), work_dir, allowed_paths)
+    gemini_cmd, opencode_cmd = build_cmds(resume_text)
+    opencode_mcp_override = json.dumps(
+        {
+            "mcp": {
+                "Playwright": {"enabled": bool(slice_spec.get("run_e2e", False))},
+                "sequentialthinking": {"enabled": complexity != "fast"},
+                "sonarqube": {"enabled": False},
+                "azure": {"enabled": False},
+                "postman": {"enabled": False},
+                "yargi-mcp": {"enabled": False},
+                "hindsight": {"enabled": False},
+            }
+        }
+    )
+
+    def run_primary() -> dict[str, Any]:
+        if chosen_engine == "gemini":
+            r = run_worker_subprocess(gemini_cmd, work_dir, persona=persona, task_slug=slice_slug, timeout_sec=slice_timeout)
+            r.setdefault("actual_model", gemini_model)
+            return r
+        r = run_opencode_with_gemini_failover(
+            opencode_cmd=opencode_cmd,
+            gemini_fallback_cmd=gemini_cmd,
+            cwd=work_dir,
+            persona=persona,
+            task_slug=slice_slug,
+            opencode_extra_env={"OPENCODE_CONFIG_CONTENT": opencode_mcp_override},
+            fallback_model=gemini_model,
+            timeout_sec=slice_timeout,
+        )
+        r.setdefault("actual_model", glm_model)
+        return r
+
+    def run_retry(prev_model: str, why: str) -> tuple[dict[str, Any] | None, str]:
+        """One more attempt on the next engine of the chain (glm -> gemini -> codex -> claude), same contract, told
+        what the failed attempt left on disk. None = no engine left / no time left."""
+        prev_engine = _engine_of(prev_model)
+        if prev_engine == "claude":
+            return None, ""
+        rem = _remaining_sec()
+        if rem is not None and rem < _env_int("SQUAD_RETRY_MIN_SEC", 240):
+            return None, ""
+        r_gemini, _ = build_cmds(_resume_context(base_repo, slug, slice_id, work_dir, allowed_paths,
+                                                 previous={"status": f"{why} on {prev_model}",
+                                                           "error": "killed before it could report; see the disk state below"}))
+        if prev_engine == "glm" and not providers.is_down("gemini"):
+            nxt = "gemini"
+            telemetry.emit_event("failover", sender=persona, recipient=persona, repo=str(work_dir), task_slug=slice_slug,
+                                 model=gemini_model, status="warn", headline=f"retry ladder: {prev_model} {why} -> {gemini_model}"[:300])
+            r = run_worker_subprocess(r_gemini, work_dir, persona=persona, task_slug=slice_slug, timeout_sec=slice_timeout)
+            r.setdefault("actual_model", gemini_model)
+            return r, nxt
+        if prev_engine == "codex":
+            built = _claude_fallback_cmd(r_gemini)
+            if built is None:
+                return None, ""
+            ccmd = built[0]
+            cmodel = ccmd[ccmd.index("--model") + 1]
+            telemetry.emit_event("failover", sender=persona, recipient=persona, repo=str(work_dir), task_slug=slice_slug,
+                                 model=f"claude-{cmodel}", status="warn", headline=f"retry ladder: {prev_model} {why} -> Claude {cmodel}"[:300])
+            r = run_worker_subprocess(ccmd, work_dir, persona, slice_slug, slice_timeout, {"SQUAD_WORKER": "1"}, allow_claude_fallback=False)
+            r.setdefault("actual_model", f"claude-{cmodel}")
+            return r, "claude"
+        r = run_worker_subprocess(r_gemini, work_dir, persona=persona, task_slug=slice_slug, timeout_sec=slice_timeout,
+                                  skip_primary=f"{prev_model} {why}")
+        if r.get("no_engine"):
+            return None, ""
+        return r, _engine_of(str(r.get("actual_model") or ""))
 
     try:
-        if chosen_engine == "gemini":
-            res = run_worker_subprocess(gemini_cmd, work_dir, persona=persona, task_slug=slice_slug, timeout_sec=slice_timeout)
-            effective_model = res.get("actual_model", gemini_model)
-            failover_used = bool(res.get("failover_used"))
-        else:
-            opencode_mcp_override = json.dumps(
-                {
-                    "mcp": {
-                        "Playwright": {"enabled": bool(slice_spec.get("run_e2e", False))},
-                        "sequentialthinking": {"enabled": complexity != "fast"},
-                        "sonarqube": {"enabled": False},
-                        "azure": {"enabled": False},
-                        "postman": {"enabled": False},
-                        "yargi-mcp": {"enabled": False},
-                        "hindsight": {"enabled": False},
-                    }
-                }
-            )
-            opencode_cmd = [
-                OPENCODE_BIN, "run",
-                "--format", "json",  # JSONL events: carries token counts (step_finish) for usage tracking
-                "--standalone",
-                "--agent", persona,
-                "--model", glm_model,
-                "--auto",
-                "--archived",
-                "--title", f"squad:{slug}:{slice_id}",
-                prompt_opencode,
-            ]
-            res = run_opencode_with_gemini_failover(
-                opencode_cmd=opencode_cmd,
-                gemini_fallback_cmd=gemini_cmd,
-                cwd=work_dir,
-                persona=persona,
-                task_slug=slice_slug,
-                opencode_extra_env={"OPENCODE_CONFIG_CONTENT": opencode_mcp_override},
-                fallback_model=gemini_model,
-                timeout_sec=slice_timeout,
-            )
-            effective_model = res.get("actual_model", glm_model)
-            failover_used = bool(res.get("failover_used"))
+        attempts: list[dict[str, Any]] = []
+        try:
+            res = run_primary()
+        except OSError as exc:   # the engine's CLI is missing / not executable: a crash for the retry ladder
+            res = {"returncode": 127, "stdout": "", "stderr": f"{type(exc).__name__}: {exc}", "duration_sec": 0.0,
+                   "actual_model": gemini_model if chosen_engine == "gemini" else glm_model}
+        attempts.append({"engine": chosen_engine, "model": res.get("actual_model"), "rc": res.get("returncode"),
+                         "status": _slice_status(res, None), "duration_sec": res.get("duration_sec"),
+                         "failover_used": bool(res.get("failover_used"))})
+        why = _infra_failure(res)
+        if why and _retry_enabled():
+            attempts[-1]["reason"] = why
+            try:
+                retry, nxt = run_retry(str(res.get("actual_model") or ""), why)
+            except OSError:
+                retry, nxt = None, ""
+            if retry is not None:
+                attempts.append({"engine": nxt, "model": retry.get("actual_model"), "rc": retry.get("returncode"),
+                                 "status": _slice_status(retry, None), "duration_sec": retry.get("duration_sec"),
+                                 "failover_used": bool(retry.get("failover_used")), "retry_of": why})
+                retry["duration_sec"] = round(float(res.get("duration_sec") or 0) + float(retry.get("duration_sec") or 0), 2)
+                retry["failover_used"] = True
+                res = retry
+        effective_model = str(res.get("actual_model") or (gemini_model if chosen_engine == "gemini" else glm_model))
+        failover_used = bool(res.get("failover_used"))
 
         # evaluated NOW (not at submit time): waves that started after this one still count as siblings
         sib_now = sibling_allowed() if callable(sibling_allowed) else sibling_allowed
@@ -1522,28 +1973,40 @@ def _run_single_slice(
             rc = int(res.get("returncode") or 0)
             stdout_tail = (res.get("stdout") or "")[-1500:]
             stderr_tail = (res.get("stderr") or "")[-600:]
-            parsed = {"status": "timeout" if rc == 124 else "failed", "summary": stderr_tail or f"worker exited with code {rc}",
+            kind = _slice_status(res, None)
+            parsed = {"status": kind, "summary": stderr_tail or f"worker exited with code {rc}",
                       "stdout_tail": stdout_tail}
-            error = f"worker {'timed out' if rc == 124 else 'failed'} (exit {rc}): {stderr_tail[-300:]}".strip()
+            error = f"worker {'stalled' if kind == 'stalled' else 'timed out' if rc == 124 else 'failed'} (exit {rc}): {stderr_tail[-300:]}".strip()
         else:
             parsed = extract_json_object(res["stdout"])
+        status = _slice_status(res, parsed)
         out_record = {
             "slice_id": slice_id,
             "persona": persona,
             "engine_selected": chosen_engine,
             "model": effective_model,
+            "status": status,
             "failover_used": failover_used,
             "duration_sec": res["duration_sec"],
             "returncode": res["returncode"],
+            "timeout_sec": slice_timeout,
+            "timeout_source": timeout_source,
+            "attempts": attempts,
+            "changed_files": touched_in_slice,   # from git, never from the worker's own claim
             "touched_files": touched_in_slice,
             "foreign_touched": foreign,
             "scope_violations_reverted": violations,
             "output": parsed,
             "log_file": f".ai/specs/{slug}/{slice_id}.log",
         }
+        if slice_spec.get("resume_from"):
+            out_record["resumed_from"] = str(slice_spec["resume_from"])
         if error:
             out_record["error"] = error
             out_record["disk_state"] = disk_state
+            if touched_in_slice or (disk_state or {}).get("git_status", "").strip():
+                out_record["resume_hint"] = (f"Partial work is on disk (disk_state). Re-dispatch with slices[].resume_from='{slice_id}' "
+                                             "(same allowed_paths, the remaining scope only) to continue from it instead of starting over.")
         if res.get("routing_hint"):
             out_record["routing_hint"] = res["routing_hint"]
         _emit_result(persona, base_repo, slug, effective_model, parsed if isinstance(parsed, dict) else {}, failover_used)
@@ -1602,21 +2065,36 @@ def tool_dispatch_parallel_wave(args: dict[str, Any]) -> dict[str, Any]:
     task_dir.mkdir(parents=True, exist_ok=True)
     _set_board_repo(slug, repo_root)
 
-    slices: list[dict[str, Any]] = args["slices"]
+    slices = [dict(s) for s in args["slices"]]   # private copies: the engine decision is stored on them
 
-    # Pre-flight check: verify exact file paths aren't duplicated across two concurrent slices
-    seen_exact: dict[str, str] = {}
-    for s in slices:
-        sid = s["slice_id"]
-        for pat in s.get("allowed_paths") or []:
-            if "*" not in pat:
-                norm = pat.lstrip("./")
-                if norm in seen_exact:
-                    return {
-                        "status": "error",
-                        "error": f"Parallel slice collision: exact file '{norm}' is claimed by both '{seen_exact[norm]}' and '{sid}'. Keep parallel slices disjoint!",
-                    }
-                seen_exact[norm] = sid
+    # Slice budget: too many files per slice is the main cause of worker timeouts. Reject before any worker runs
+    # (SQUAD_SLICE_SIZE_POLICY=warn: run anyway and flag it).
+    oversized, size_notes, engines = _check_slice_sizes(slices)
+    for i, s in enumerate(slices):
+        s["_engine"] = engines[i]
+    size_policy = (os.environ.get("SQUAD_SLICE_SIZE_POLICY") or "reject").strip().lower()
+    if oversized and size_policy != "warn":
+        max_any, max_glm = _slice_limits()
+        return {"status": "error", "error_code": "slice_too_large", "task_slug": slug, "oversized_slices": oversized,
+                "error": (f"{len(oversized)} slice(s) exceed the slice budget (max {max_any} files per slice, {max_glm} on GLM; "
+                          "counted from planned_files or allowed_paths). Nothing was started. Split each listed slice into "
+                          "smaller slices (or later waves) and dispatch again.")}
+
+    use_worktree = bool(args.get("isolate_worktrees", False))
+    if use_worktree:
+        # Isolated worktrees copy results back to the shared tree: two slices owning the same exact file would race
+        seen_exact: dict[str, str] = {}
+        for s in slices:
+            sid = s["slice_id"]
+            for pat in s.get("allowed_paths") or []:
+                if "*" not in pat:
+                    norm = pat.lstrip("./")
+                    if norm in seen_exact:
+                        return {
+                            "status": "error",
+                            "error": f"Parallel slice collision: exact file '{norm}' is claimed by both '{seen_exact[norm]}' and '{sid}'. Keep parallel slices disjoint!",
+                        }
+                    seen_exact[norm] = sid
 
     parent_dl = getattr(_DL, "deadline", None)
     base_t = getattr(_DL, "received", None) or time.time()
@@ -1653,11 +2131,72 @@ def tool_dispatch_parallel_wave(args: dict[str, Any]) -> dict[str, Any]:
             )
         elif not (task_dir / "01-plan.md").is_file():
             return {"status": "error", "error": f"Missing .ai/specs/{slug}/01-plan.md. Pass plan_markdown or call init_task_contract first."}
-        return _run_wave(args, repo_root, slug, task_dir, slices, wave_dl, key)
+        notes = list(size_notes)
+        if oversized:   # policy "warn"
+            notes += [f"slice '{o['slice_id']}' has {o['n_files']} files (limit {o['limit']} on {o['engine']}): split it next time"
+                      for o in oversized]
+        return _run_wave({**args, "_notes": notes}, repo_root, slug, task_dir, slices, wave_dl, key)
     finally:
         with _ACTIVE_GUARD:
             _ACTIVE_WAVES.pop(key, None)
         lock.release()
+
+
+def _norm_glob(p: str) -> str:
+    p = str(p).replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p.lstrip("/")
+
+
+def _has_wild(p: str) -> bool:
+    return any(c in p for c in "*?[")
+
+
+def _glob_overlap(a: str, b: str) -> bool:
+    """Could some path match both allowed_paths patterns? Conservative: True unless provably disjoint (different
+    literal directory prefix, or incompatible literal suffix such as *.cs vs *.ts)."""
+    a, b = _norm_glob(a), _norm_glob(b)
+    if not _has_wild(a) and not _has_wild(b):
+        ad, bd = a.rstrip("/"), b.rstrip("/")
+        return ad == bd or ad.startswith(bd + "/") or bd.startswith(ad + "/")
+    if not _has_wild(a):
+        return guardrail.glob_matches(a, [b])
+    if not _has_wild(b):
+        return guardrail.glob_matches(b, [a])
+
+    def prefix(p: str) -> str:
+        return p[:min(p.index(c) for c in "*?[" if c in p)]
+
+    def suffix(p: str) -> str:
+        return p[max(p.rindex(c) for c in "*?]" if c in p) + 1:]
+
+    pa, pb = prefix(a), prefix(b)
+    if not (pa.startswith(pb) or pb.startswith(pa)):
+        return False
+    sa, sb = suffix(a), suffix(b)
+    return sa.endswith(sb) or sb.endswith(sa)
+
+
+def _overlap_groups(slices: list[dict[str, Any]]) -> list[list[int]]:
+    """Connected components of slices whose allowed_paths overlap (slice order kept inside a component)."""
+    parent = list(range(len(slices)))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    paths = [s.get("allowed_paths") or [] for s in slices]
+    for i in range(len(slices)):
+        for j in range(i + 1, len(slices)):
+            if find(i) != find(j) and any(_glob_overlap(x, y) for x in paths[i] for y in paths[j]):
+                parent[find(j)] = find(i)
+    groups: dict[int, list[int]] = {}
+    for i in range(len(slices)):
+        groups.setdefault(find(i), []).append(i)
+    return sorted(groups.values(), key=lambda g: g[0])
 
 
 def _run_wave(args: dict[str, Any], repo_root: pathlib.Path, slug: str, task_dir: pathlib.Path,
@@ -1684,7 +2223,7 @@ def _run_wave(args: dict[str, Any], repo_root: pathlib.Path, slug: str, task_dir
                 "state": state, "task_slug": slug, "pid": os.getpid(), "started_at": round(wall_start, 3),
                 "updated_at": round(time.time(), 3), "deadline_at": round(wave_dl.at, 3),
                 "slices": [_clean_slice_id(sp) for sp in slices],
-                "done": [r["slice_id"] for r in results], **extra})
+                "done": [r["slice_id"] for r in list(results)], **extra})
         except OSError:
             pass
 
@@ -1703,23 +2242,32 @@ def _run_wave(args: dict[str, Any], repo_root: pathlib.Path, slug: str, task_dir
                 "output": {"status": "failed", "summary": f"{type(exc).__name__}: {exc}"[:600]},
                 "error": f"{type(exc).__name__}: {exc}"}
 
+    # Slices sharing one worktree must own disjoint paths: overlapping ones run one after another (never rejected),
+    # disjoint groups still run in parallel.
+    groups = [[i] for i in range(len(slices))] if use_worktree else _overlap_groups(slices)
+    seq_groups = [[_clean_slice_id(slices[i]) for i in g] for g in groups if len(g) > 1]
+    res_lock = threading.Lock()
+
+    def _run_group(group: list[int]) -> None:
+        for i in group:
+            spec = slices[i]
+            try:  # one crashed slice must not lose the results of the others
+                r = _with_deadline(_run_single_slice, wave_dl)(i, spec, repo_root, slug, use_worktree,
+                                                               (lambda i=i: _siblings(i)) if not use_worktree else None)
+            except Exception as exc:
+                r = _failed(spec, exc)
+            with res_lock:
+                results.append(r)
+
     crashed: BaseException | None = None
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futs = {
-                pool.submit(_with_deadline(_run_single_slice, wave_dl), idx, s, repo_root, slug, use_worktree,
-                            (lambda i=idx: _siblings(i)) if not use_worktree else None): s
-                for idx, s in enumerate(slices)
-            }
-            pending = set(futs)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(len(groups), max_workers))) as pool:
+            pending = {pool.submit(_run_group, g) for g in groups}
             while pending:
                 done, pending = concurrent.futures.wait(pending, timeout=WAVE_HEARTBEAT_SEC,
                                                         return_when=concurrent.futures.FIRST_COMPLETED)
                 for fut in done:
-                    try:  # one crashed slice must not lose the results of the others
-                        results.append(fut.result())
-                    except Exception as exc:
-                        results.append(_failed(futs[fut], exc))
+                    fut.result()
                 _status("running")
     except BaseException as exc:   # noqa: BLE001 - whatever happened, the result file below must still be written
         crashed = exc
@@ -1751,6 +2299,20 @@ def _run_wave(args: dict[str, Any], repo_root: pathlib.Path, slug: str, task_dir
     hints = sorted({r["routing_hint"] for r in results if r.get("routing_hint")})
     if hints:
         wave_summary["routing_hint"] = " ".join(hints)
+    stalled = [r["slice_id"] for r in results if r.get("status") == "stalled"]
+    if stalled:
+        wave_summary["stalled_slices"] = stalled
+    retried = [r["slice_id"] for r in results if len(r.get("attempts") or []) > 1]
+    if retried:
+        wave_summary["retried_slices"] = retried
+    notes = list(args.get("_notes") or [])
+    if seq_groups:
+        wave_summary["sequential_groups"] = seq_groups
+        notes += [f"slices {', '.join(g)} have overlapping allowed_paths in one worktree: ran them one after another, not in parallel"
+                  for g in seq_groups]
+    if notes:
+        wave_summary["notes"] = notes
+    wave_summary["server_sha"] = SERVER_SHA
     try:
         _write_json_atomic(result_path, wave_summary)
     finally:
@@ -1794,6 +2356,57 @@ def tool_wave_result(args: dict[str, Any]) -> dict[str, Any]:
         except (OSError, ValueError) as exc:
             return {"status": "error", "task_slug": slug, "error": f"{WAVE_RESULT_FILE} unreadable: {exc}"}
     return {"status": "none", "task_slug": slug, "hint": "No wave has been dispatched for this task_slug (or its result was removed)."}
+
+
+# ---------------------------------------------------------------------------
+# Compact wave view (G19): what the lead gets back by default. The full record stays in 02-parallel-wave.json and
+# behind wave_result {detail: true}.
+# ---------------------------------------------------------------------------
+_COMPACT_TOOLS = ("dispatch_parallel_wave", "wave_result")
+
+
+def _compact_slice(r: dict[str, Any]) -> dict[str, Any]:
+    out = r.get("output") if isinstance(r.get("output"), dict) else {}
+    viol = r.get("scope_violations_reverted") or []
+    changed = r.get("changed_files")
+    if changed is None:
+        changed = r.get("touched_files") or []
+    status = r.get("status") or out.get("status") or ("ok" if r.get("returncode") == 0 else "failed")
+    c: dict[str, Any] = {
+        "id": r.get("slice_id"),
+        "rc": r.get("returncode"),
+        "status": status,
+        "engine": r.get("engine_selected") or "",
+        "model": r.get("model") or "",
+        "attempts": max(1, len(r.get("attempts") or [])),
+        "changed_files": list(changed),
+        "n_touched": len(changed) + len(r.get("foreign_touched") or []),
+        "summary": _clean(out.get("summary"), 200),
+        "violations": {"count": len(viol), "sample": [_clean(v, 160) for v in viol[:3]]},
+    }
+    if r.get("error"):
+        c["error"] = _clean(r["error"], 200)
+    if r.get("resume_hint"):
+        c["resume_from"] = r.get("slice_id")
+    return c
+
+
+def _compact_wave_view(data: Any) -> Any:
+    if not isinstance(data, dict):
+        return data
+    out = dict(data)
+    slug = out.get("task_slug") or ""
+    touched = False
+    for key in ("results", "finished_slices"):
+        if isinstance(out.get(key), list):
+            out[key] = [_compact_slice(r) if isinstance(r, dict) else r for r in out[key]]
+            touched = True
+    if touched:
+        out.pop("sequential_equivalent_sec", None)
+        out.pop("speedup_factor", None)
+        out["detail"] = (f"compact view; full per-slice records (output, disk_state, violations, verification): "
+                         f"wave_result {{task_slug: '{slug}', detail: true}} or .ai/specs/{slug}/{WAVE_RESULT_FILE}")
+    return out
 
 
 def tool_enrich_context_directory(args: dict[str, Any]) -> dict[str, Any]:
@@ -2367,7 +2980,7 @@ TOOLS_SPEC = [
     },
     {
         "name": "dispatch_parallel_wave",
-        "description": "PRIMARY HIGH-SPEED EXECUTION TOOL: Launches multiple disjoint persona slices (Backend, Frontend, Contract/Unit Tests, Docs) SIMULTANEOUSLY in parallel across GLM 5.4 (Z.ai) and Gemini 4 (Gemini Pro), cutting wall-clock time by 2x-4x.",
+        "description": "PRIMARY HIGH-SPEED EXECUTION TOOL: Launches multiple disjoint persona slices (Backend, Frontend, Contract/Unit Tests, Docs) SIMULTANEOUSLY in parallel across GLM 5.4 (Z.ai) and Gemini 4 (Gemini Pro), cutting wall-clock time by 2x-4x. Slices over the size budget are rejected (split them). Slices whose allowed_paths overlap run one after another. A slice that times out, stalls or hits a dead provider is retried once on the next engine automatically. Returns a compact per-slice view (detail=true for full records).",
         "inputSchema": {
             "type": "object",
             "required": ["workspace_dir", "task_slug", "slices"],
@@ -2378,6 +2991,7 @@ TOOLS_SPEC = [
                 "forbidden_paths": {"type": "array", "items": {"type": "string"}},
                 "wave_timeout_sec": {"type": "integer", "default": 1200, "description": "Hard wall-clock cap for the whole wave, counted from when the request was read (max 1700); workers still running are killed and reported as status 'timeout' (exit 124) so the call always returns before the client's own 1800 s timeout. The result is always saved to .ai/specs/<slug>/02-parallel-wave.json (read it with wave_result)."},
                 "isolate_worktrees": {"type": "boolean", "default": False, "description": "Set true when parallel slices run concurrent compiler builds that lock shared obj/target folders."},
+                "detail": {"type": "boolean", "default": False, "description": "Return the full per-slice records instead of the compact view (they are always in 02-parallel-wave.json)."},
                 "slices": {
                     "type": "array",
                     "items": {
@@ -2398,7 +3012,9 @@ TOOLS_SPEC = [
                             },
                             "gemini_model": {"type": "string", "description": "Optional explicit override; omit to use persona x complexity matrix."},
                             "run_e2e": {"type": "boolean", "default": False},
-                            "timeout_sec": {"type": "integer", "default": 1200, "description": "Per-worker timeout for this slice (min 60); the wave deadline is the hard cap. Keep slices small enough to finish well inside it. Worker output is streamed to .ai/specs/<slug>/<slice_id>.log."},
+                            "timeout_sec": {"type": "integer", "description": "Per-worker timeout for this slice (min 60); the wave deadline is the hard cap. Omit it: the default is 2x the engine's measured p95 duration (600-1500 s). Worker output is streamed to .ai/specs/<slug>/<slice_id>.log; a worker with no sign of life for SQUAD_WORKER_SILENCE_SEC is killed as 'stalled'."},
+                            "planned_files": {"type": "array", "items": {"type": "string"}, "description": "Files this slice expects to touch. With allowed_paths it is counted against the slice budget (max 6 files, 4 on GLM): bigger slices are rejected, split them."},
+                            "resume_from": {"type": "string", "description": "slice_id of an earlier attempt that timed out / stalled: the worker gets that attempt's result and the current diff of its paths and continues instead of starting over."},
                         },
                     },
                 },
@@ -2411,7 +3027,8 @@ TOOLS_SPEC = [
         "inputSchema": {
             "type": "object",
             "required": ["workspace_dir", "task_slug"],
-            "properties": {"workspace_dir": {"type": "string"}, "task_slug": {"type": "string"}},
+            "properties": {"workspace_dir": {"type": "string"}, "task_slug": {"type": "string"},
+                           "detail": {"type": "boolean", "default": False, "description": "Full per-slice records instead of the compact view."}},
         },
     },
     {
@@ -2611,7 +3228,8 @@ def handle_rpc(msg: dict[str, Any], received_ts: float | None = None, deadline: 
             "result": {
                 "protocolVersion": client_proto,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "squad-orchestrator", "version": "1.0.0"},
+                # build metadata carries the code version: a client (or launch_squad.py) can compare it with HEAD
+                "serverInfo": {"name": "squad-orchestrator", "version": f"{SERVER_VERSION}+{SERVER_SHA}"},
             },
         }
 
@@ -2638,16 +3256,23 @@ def handle_rpc(msg: dict[str, Any], received_ts: float | None = None, deadline: 
         if time.time() - received > CLIENT_IDLE_LIMIT_SEC:
             return {"jsonrpc": "2.0", "id": req_id,
                     "error": {"code": -32000, "message": f"Request waited {int(time.time() - received)}s in the server queue (client limit {CLIENT_IDLE_LIMIT_SEC}s): not started. Retry it."}}
+        if name in _WORKER_TOOLS and _stale_policy() == "fail" and _is_stale():
+            return {"jsonrpc": "2.0", "id": req_id,
+                    "result": {"content": [{"type": "text", "text": json.dumps({"status": "error", "error_code": "stale_server",
+                                                                                "server_sha": SERVER_SHA, "error": _STALE_FAIL_MSG})}],
+                               "isError": True}}
         try:
             telemetry.emit_event(
                 "dispatch", sender=_lead_name(), recipient="squad-mcp",
                 repo=str(arguments.get("workspace_dir", "")), task_slug=str(arguments.get("task_slug", "")),
                 status="working", headline=f"{name}",
-                payload={k: v for k, v in arguments.items() if k not in ("plan_markdown", "instructions")},
+                payload={**{k: v for k, v in arguments.items() if k not in ("plan_markdown", "instructions")}, "server_sha": SERVER_SHA},
             )
             _set_deadline(dl)
             _DL.received = received
             data = handler(arguments)
+            if name in _COMPACT_TOOLS and not arguments.get("detail"):
+                data = _compact_wave_view(data)
             if isinstance(data, dict):
                 note = _budget_note(str(arguments.get("task_slug", "")))
                 if note:
@@ -2737,10 +3362,26 @@ _STALE_NOTICE = ("WARNING: this squad-orchestrator server started before its cod
                  "(fixes, timeouts, scope rules). Restart the squad session / MCP server before trusting results.")
 
 
+_STALE_FAIL_MSG = ("This squad-orchestrator server process started before its code on disk changed, so it would run OLD code. "
+                   "New work is refused (SQUAD_STALE_POLICY=fail). Restart the squad session (or the squad-orchestrator MCP "
+                   "server) and dispatch again; `python3 server/squad_mcp.py --reap-orphans` lists leftover server processes.")
+# tools that start workers: these are refused by a stale server under SQUAD_STALE_POLICY=fail (reads stay allowed)
+_WORKER_TOOLS = ("dispatch_parallel_wave", "delegate_implementer", "delegate_ui_specialist", "delegate_qa",
+                 "bootstrap_project_context", "enrich_context_directory", "submit_idle_task")
+
+
+def _stale_policy() -> str:
+    return "fail" if (os.environ.get("SQUAD_STALE_POLICY") or "warn").strip().lower() == "fail" else "warn"
+
+
+def _is_stale() -> bool:
+    return _source_mtime() > _STARTED_AT + 1
+
+
 def _flag_stale(resp: dict[str, Any]) -> None:
     """Append a visible notice to a tool result when server/*.py changed after this process started."""
     try:
-        if _source_mtime() <= _STARTED_AT + 1:
+        if not _is_stale():
             return
         content = (resp.get("result") or {}).get("content")
         if isinstance(content, list):
@@ -2799,5 +3440,106 @@ def serve_stdio(stdin=None, stdout=None) -> None:
         pool.shutdown(wait=True)   # client closed stdin: running calls finish normally under their own deadlines (one-shot callers rely on it)
 
 
-if __name__ == "__main__":
+# ---------------------------------------------------------------------------
+# CLI: --version / --reap-orphans [--yes]
+# ---------------------------------------------------------------------------
+_REAPER_PARENTS = ("launchd", "init", "systemd")
+
+
+def _process_table() -> list[tuple[int, int, str]]:
+    """(pid, ppid, command line) of every process; best effort on Windows (PowerShell CIM)."""
+    if os.name == "nt":
+        try:
+            ps = subprocess.run(["powershell", "-NoProfile", "-Command",
+                                 "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress"],
+                                capture_output=True, text=True, timeout=60)
+            data = json.loads(ps.stdout or "[]")
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return []
+        data = [data] if isinstance(data, dict) else data
+        return [(int(d.get("ProcessId") or 0), int(d.get("ParentProcessId") or 0), str(d.get("CommandLine") or "")) for d in data]
+    try:
+        ps = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,command="], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return _parse_ps_rows(ps.stdout)
+
+
+def _parse_ps_rows(text: str) -> list[tuple[int, int, str]]:
+    rows = []
+    for ln in text.splitlines():
+        parts = ln.strip().split(None, 2)
+        if len(parts) < 3:
+            continue
+        try:
+            rows.append((int(parts[0]), int(parts[1]), parts[2]))
+        except ValueError:
+            continue
+    return rows
+
+
+def _find_server_processes(rows: list[tuple[int, int, str]], self_pid: int) -> list[dict[str, Any]]:
+    """squad_mcp.py server processes other than self; orphan = its parent is gone (re-parented to init/launchd/systemd
+    or missing from the table), i.e. the Claude session that started it has ended."""
+    by_pid = {pid: cmd for pid, _, cmd in rows}
+    found = []
+    for pid, ppid, cmd in rows:
+        if pid == self_pid or "squad_mcp.py" not in cmd or "--reap-orphans" in cmd or "--version" in cmd:
+            continue
+        exe = cmd.split()[0] if cmd.split() else ""
+        if not re.search(r"python|py(\.exe)?$", os.path.basename(exe), re.I):
+            continue   # e.g. a grep or an editor that mentions the file name
+        parent = by_pid.get(ppid)
+        parent_exe = os.path.basename(parent.split()[0]) if parent and parent.split() else ""
+        orphan = ppid in (0, 1) or parent is None or parent_exe in _REAPER_PARENTS
+        found.append({"pid": pid, "ppid": ppid, "orphan": orphan, "children": [c for c, pp, _ in rows if pp == pid],
+                      "cmd": cmd[:160]})
+    return found
+
+
+def _kill_pid_tree(pid: int, children: list[int]) -> None:
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, check=False)
+        return
+    for c in children:   # workers run in their own process group (start_new_session): end those groups too
+        try:
+            os.killpg(c, signal.SIGTERM)
+        except OSError:
+            pass
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+
+
+def reap_orphans(yes: bool = False, out=None) -> int:
+    out = out or sys.stdout
+    procs = _find_server_processes(_process_table(), os.getpid())
+    orphans = [p for p in procs if p["orphan"]]
+    out.write(f"squad_mcp.py processes: {len(procs)} running, {len(orphans)} orphaned (parent session gone)\n")
+    for p in procs:
+        out.write(f"  pid {p['pid']:>7}  ppid {p['ppid']:>7}  {'ORPHAN' if p['orphan'] else 'live  '}  workers {len(p['children'])}  {p['cmd']}\n")
+    if not orphans:
+        return 0
+    if not yes:
+        out.write("Nothing killed. Re-run with --reap-orphans --yes to stop the orphaned servers (and their workers).\n")
+        return 0
+    for p in orphans:
+        _kill_pid_tree(p["pid"], p["children"])
+        out.write(f"  stopped pid {p['pid']}\n")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if "--version" in argv:
+        print(f"squad-orchestrator {SERVER_VERSION}+{SERVER_SHA}")
+        return 0
+    if "--reap-orphans" in argv:
+        return reap_orphans(yes="--yes" in argv)
     serve_stdio()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
