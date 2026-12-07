@@ -244,15 +244,57 @@ class GuardrailTests(unittest.TestCase):
             self.assertEqual(self._bash(cmd, "adversarial-reviewer"), {}, cmd)
 
     def test_architect_denial_message_and_scratch_dir(self):
-        denied = run_hook({"tool_name": "Write", "tool_input": {"file_path": "/tmp/plan.md", "content": "x"}, "cwd": str(self.repo)},
+        denied = run_hook({"tool_name": "Write", "tool_input": {"file_path": "src/app.py", "content": "x"}, "cwd": str(self.repo)},
                           {"SQUAD_ACTIVE_PERSONA": "oracle-architect"})
-        self.assertIn("dispatcher persists it via @doc-writer", denied["hookSpecificOutput"]["permissionDecisionReason"])
+        reason = denied["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("thoughts/plans/**", reason)
+        self.assertIn("return only its path", reason)
+        self.assertNotIn("doc-writer", reason)  # the old advice (relay the whole plan as text) bloated the lead
+        self.assertEqual(run_hook({"tool_name": "Write", "tool_input": {"file_path": "/tmp/plan.md", "content": "x"}, "cwd": str(self.repo)},
+                                  {"SQUAD_ACTIVE_PERSONA": "oracle-architect"}), {})  # temp files are fine for the planners
         scratch = os.path.join(tempfile.gettempdir(), "squad-scratch-abc", "n.md")
         for persona in ("oracle-architect", "adversarial-reviewer", "researcher"):
             self.assertEqual(run_hook({"tool_name": "Write", "tool_input": {"file_path": scratch, "content": "x"}, "cwd": str(self.repo)},
                                       {"SQUAD_ACTIVE_PERSONA": persona}), {}, persona)
             self.assertEqual(self._bash(f"echo x > {scratch}", persona), {}, persona)
             self.assertEqual(self._bash(f"touch {scratch}", persona), {}, persona)
+
+    # ---- delivery-lane bypasses found when reviewing commit 0947e82
+    def _deny(self, cmd, persona="squad-dispatcher"):
+        return self._bash(cmd, persona).get("hookSpecificOutput", {}).get("permissionDecision") == "deny"
+
+    def test_delivery_lane_bypasses_are_closed(self):
+        for cmd in (
+            "az repos pr create -s main -t develop --title t",            # short alias of --source-branch
+            "az repos pr update --id 5 --auto true",                      # abbreviation of --auto-complete
+            "az repos pr update --id 5 --bypass true",                    # abbreviation of --bypass-policy
+            "az repos pr reviewer add --id 5 --reviewers x",              # 'add' was not a write verb
+            "az repos pr work-item add --id 5 --work-items 1",
+            "az devops invoke --area git --resource pullRequests --http-method PATCH --in-file f.json",
+            "az rest --method patch --url https://dev.azure.com/o/p/_apis/git/pullrequests/5",
+            "az rest --url https://dev.azure.com/o/p/_apis/x --body '{}'",  # --body defaults to POST
+            "$(which az) repos pr update --id 5 --status completed",     # az as the tail of a substitution
+            "\"$(command -v az)\" repos pr update --id 5 --status completed",
+            "git -c remote.origin.mirror=true push origin feature/x",     # inline config turns the push into a mirror
+            "git -c core.hooksPath=/dev/null push origin feature/x",     # hook bypass without --no-verify
+            "git -c alias.p=push p origin main",                          # inline alias hides the push
+            "git config alias.ship 'push origin main'",
+            "git push --receive-pack=evil origin feature/x",
+        ):
+            self.assertTrue(self._deny(cmd), cmd)
+        for cmd in ("az repos pr create -s feature/ab-1 -t develop --title t", "az devops invoke --area git --resource repositories",
+                    "az rest --url https://dev.azure.com/o/_apis/projects", "az extension add --name azure-devops",
+                    "az pipelines runs list --top 5", "git config --get alias.st", "git push -u origin feature/ab-1",
+                    "az account show --query name -o tsv 2>&1 | head -2; cat nuget.config"):
+            self.assertFalse(self._deny(cmd), cmd)
+        for cmd in ("az repos pr reviewer add --id 5 --reviewers x", "az rest --method post --url https://x"):  # also for workers
+            self.assertTrue(self._deny(cmd, "core-implementer"), cmd)
+
+    def test_text_mentions_of_infra_mutation_are_not_blocked(self):
+        tf = "terraform " + "apply"
+        self.assertFalse(self._deny(f'grep -n -i -E "alerts|{tf}|stack" docs/infrastructure.md | head -30', "researcher"))
+        for cmd in (tf, f"cd infra && {tf} -auto-approve", f'bash -c "{tf}"', f'echo "$({tf})"', f"sh -c 'terraform destroy'", f'eval "{tf}"'):
+            self.assertTrue(self._deny(cmd, "core-implementer"), cmd)
 
 
 if __name__ == "__main__":

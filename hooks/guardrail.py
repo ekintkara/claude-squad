@@ -56,7 +56,7 @@ SKIP_TEST_REGEX = re.compile(
 # Claude subagents the dispatcher can delegate to (agent_type in the hook payload selects their rules)
 SQUAD_SUBAGENT_PERSONAS = {
     "architect-lead", "oracle-architect", "adversarial-reviewer",
-    "researcher", "debugger", "browser-tester", "doc-writer", "devops-engineer",
+    "researcher", "debugger", "browser-tester", "doc-writer", "devops-engineer", "plan-checker",
 }
 
 BACKEND_EXTENSIONS_BLOCKED_FOR_UI = {
@@ -64,7 +64,11 @@ BACKEND_EXTENSIONS_BLOCKED_FOR_UI = {
 }
 
 
-AZ_WRITE_VERBS = {"delete", "create", "update", "set", "purge", "set-vote"}
+AZ_WRITE_VERBS = {"delete", "create", "update", "set", "purge", "set-vote",
+                  # verbs that change state too: `az repos pr reviewer add`, `az pipelines release ... approve`, `az vm start`
+                  "add", "remove", "run", "start", "stop", "restart", "approve", "reject", "queue", "abandon", "reactivate",
+                  "deploy", "import", "assign", "complete", "redeploy", "swap", "invoke"}
+_AZ_LOCAL_GROUPS = {"extension"}  # `az extension add` installs a CLI extension locally; it changes no cloud resource
 AZ_READ_VERBS = {"show", "list", "get-access-token"}
 _SHELL_WRAPPERS = {"bash", "sh", "zsh", "dash", "eval"}
 
@@ -73,22 +77,56 @@ DELIVERY_PERSONAS = {"squad-dispatcher"}
 FEATURE_BRANCH_RE = re.compile(r"^(?:refs/heads/)?(?:feature|feat|bugfix|fix|chore|task|squad)/[\w.\-/]+$")
 _PR_UNSAFE_FLAGS = ("--auto-complete", "--bypass-policy", "--bypass-policy-reason", "--delete-source-branch", "--squash",
                     "--merge-commit-message", "--transition-work-items", "--status")
-_PUSH_UNSAFE_FLAGS = {"--force", "--delete", "--all", "--mirror", "--tags", "--prune", "--no-verify", "--follow-tags"}
+_PUSH_UNSAFE_FLAGS = {"--force", "--delete", "--all", "--mirror", "--tags", "--prune", "--no-verify", "--follow-tags",
+                      "--receive-pack", "--exec", "--branches"}
+_PR_SHORT_VALUE_FLAGS = {"-s": "--source-branch", "-t": "--target-branch"}
 
-_AZ_ANYWHERE = re.compile(r"(?<![\w./-])az(?:\.cmd|\.exe)?[ \t]+([^;&|`)}\n]*)")
+# `az` anywhere, also as the tail of `$(which az)` / `"$(command -v az)"` (closing paren / quote before the arguments)
+_AZ_ANYWHERE = re.compile(r"(?<![\w./-])az(?:\.cmd|\.exe)?[\"')`]*[ \t]+([^;&|`)}\n]*)")
+
+
+def _az_values(raw: list[str]) -> dict[str, str]:
+    """--name value / --name=value / -s value (short PR aliases mapped to their long names); the LAST occurrence wins."""
+    values: dict[str, str] = {}
+    for i, r in enumerate(raw):
+        if r.startswith("--") and "=" in r:
+            values[r.split("=", 1)[0]] = r.split("=", 1)[1]
+        elif r.startswith("-") and i + 1 < len(raw) and not raw[i + 1].startswith("-"):
+            values[_PR_SHORT_VALUE_FLAGS.get(r, r)] = raw[i + 1]
+    return values
+
+
+def _unsafe_flag(flag: str, unsafe: tuple[str, ...]) -> bool:
+    """Exact match, or an abbreviation of an unsafe long option (argparse-style prefixes such as --auto, --bypass)."""
+    return flag in unsafe or (flag.startswith("--") and len(flag) >= 4 and any(u.startswith(flag) for u in unsafe))
+
+
+def _az_is_write(words: list[str], raw: list[str]) -> bool:
+    if words[:1] and words[0] in _AZ_LOCAL_GROUPS:
+        return False
+    vals = _az_values(raw)
+    if words[:1] == ["rest"]:  # generic REST call: a write unless it is a GET (with --body the default method is POST)
+        method = (vals.get("--method") or vals.get("-m") or "").strip("'\"").lower()
+        return (bool(method) and method != "get") or (not method and any(r.split("=", 1)[0] in ("--body", "-b") for r in raw))
+    if words[:2] == ["devops", "invoke"]:
+        method = (vals.get("--http-method") or "GET").strip("'\"").upper()
+        return method != "GET"
+    if _az_triggers_pipeline(words):
+        return True
+    for w in words:
+        if w in AZ_READ_VERBS:
+            return False
+        if w in AZ_WRITE_VERBS:
+            return True
+    return False
 
 
 def _az_delivery_ok(words: list[str], raw: list[str]) -> bool:
     """`az repos pr create|update` and `az pipelines run` on a feature branch, without merge/approve/bypass switches."""
     flags = [r.split("=", 1)[0] for r in raw if r.startswith("-")]
-    values = {}
-    for i, r in enumerate(raw):
-        if r.startswith("--") and "=" in r:
-            values[r.split("=", 1)[0]] = r.split("=", 1)[1]
-        elif r.startswith("--") and i + 1 < len(raw) and not raw[i + 1].startswith("-"):
-            values[r] = raw[i + 1]
+    values = _az_values(raw)
     if words[:3] in (["repos", "pr", "create"], ["repos", "pr", "update"]):
-        if any(f in _PR_UNSAFE_FLAGS for f in flags):
+        if any(_unsafe_flag(f, _PR_UNSAFE_FLAGS) for f in flags):
             return False
         src = values.get("--source-branch")
         return src is None or bool(FEATURE_BRANCH_RE.match(src.strip("'\"")))
@@ -120,26 +158,16 @@ def az_write_violation(command: str, _depth: int = 0, allow_delivery: bool = Fal
         words = persona_rules._non_flags(args)[:4]
         if allow_delivery and _az_delivery_ok(words, args):
             continue
-        if _az_triggers_pipeline(words):
+        if _az_is_write(words, args):
             return True
-        for w in words:
-            if w in AZ_READ_VERBS:
-                break
-            if w in AZ_WRITE_VERBS:
-                return True
     # Fallback: `az` anywhere (after xargs, `then`, `{ }`, backticks, $( )...): judge the words that follow it up to the next separator.
     for m in _AZ_ANYWHERE.finditer(command):
         raw = [w.strip("'\"") for w in m.group(1).split()]
         words = [w for w in raw if not w.startswith("-")][:4]
         if allow_delivery and _az_delivery_ok(words, raw):
             continue
-        if _az_triggers_pipeline(words):
+        if _az_is_write(words, raw):
             return True
-        for w in words:
-            if w in AZ_READ_VERBS:
-                break
-            if w in AZ_WRITE_VERBS:
-                return True
     return False
 
 
@@ -151,10 +179,17 @@ def push_violation(command: str, allow_feature: bool) -> str:
         cmd, args = persona_rules._first_command(seg)
         if cmd != "git":
             continue
+        inline_cfg = [args[i + 1] for i, a in enumerate(args[:-1]) if a == "-c"] + [a for a in args if a.startswith("--config-env")]
+        if any(c.lower().startswith("alias.") for c in inline_cfg):
+            return "Inline git aliases (git -c alias.x=...) are blocked; run the git command directly."
         args = persona_rules.git_args(args)
         pos = persona_rules._non_flags(args)
+        if pos[:1] == ["config"] and any(p.lower().startswith("alias.") for p in pos[1:]) and not ({"--get", "--list", "-l", "--get-all", "--get-regexp"} & set(args)):
+            return "Defining git aliases is blocked (an alias can hide a push)."
         if not pos or pos[0] != "push":
             continue
+        if inline_cfg:
+            return "'git -c <config> push' is blocked: inline config can turn a push into a mirror push or skip hooks."
         parsed += 1
         if not allow_feature:
             return "Only the squad-dispatcher may push, and only feature branches; implementers and reviewers never push."
@@ -178,12 +213,46 @@ def push_violation(command: str, allow_feature: bool) -> str:
     return ""
 
 
+# Rules judged on the command WITHOUT its quoted literals: `grep -n "<pattern>" docs/x.md` only searches text.
+# A quoted string that runs code ("$(...)", backticks, or the script of bash -c / sh -c / eval) is kept.
+_TEXT_ONLY_RULES = {DEFAULT_FORBIDDEN_BASH[3][0]}
+_QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
+
+
+def _quoted_text_removed(command: str) -> str:
+    def _keep(m: "re.Match[str]") -> str:
+        body = m.group(0)
+        before = command[:m.start()].rstrip()
+        runs_code = "$(" in body or "`" in body or re.search(r"(?:\b(?:bash|sh|zsh|dash)\s+(?:-\w+\s+)*-\w*c|\beval)$", before)
+        return body if runs_code else "''"
+    return _QUOTED.sub(_keep, command)
+
+
 def find_repo_root(start_dir: str) -> pathlib.Path:
     cur = pathlib.Path(start_dir).resolve()
     for candidate in [cur, *cur.parents]:
         if (candidate / ".git").exists() or (candidate / ".ai").exists():
             return candidate
     return cur
+
+
+def _planner_rel(abs_path: str, repo_root: pathlib.Path) -> str:
+    """Repo-relative form of `abs_path` for the planner rules: relative to the session's repo, else to the repository
+    (or sibling worktree) that contains it, else the absolute path itself (temp files, other folders)."""
+    p = pathlib.Path(abs_path)
+    try:
+        return p.relative_to(repo_root).as_posix()
+    except ValueError:
+        pass
+    for cand in p.parents:
+        if cand.parent == cand:
+            break
+        if (cand / ".git").exists():
+            try:
+                return p.relative_to(cand).as_posix()
+            except ValueError:
+                break
+    return p.as_posix()
 
 
 def glob_matches(rel_path: str, patterns: list[str]) -> bool:
@@ -301,8 +370,10 @@ def evaluate_tool_call(
 
     target_raw = extract_target_path(args)
     rel_path: Optional[str] = None
+    target_abs = ""
     if target_raw:
         abs_target = (pathlib.Path(cwd) / target_raw).resolve() if not os.path.isabs(target_raw) else pathlib.Path(target_raw).resolve()
+        target_abs = str(abs_target)
         try:
             rel_path = abs_target.relative_to(repo_root).as_posix()
         except ValueError:
@@ -325,7 +396,7 @@ def evaluate_tool_call(
             return False, ("GUARDRAIL BLOCKED: Mutating Azure CLI commands are blocked by negative constraints"
                            + (" (PR create/update without merge/approve/bypass flags and 'pipelines run --branch <feature>' are allowed)." if delivery else "."))
         for rx, msg in DEFAULT_FORBIDDEN_BASH:
-            if re.search(rx, cmd):
+            if re.search(rx, _quoted_text_removed(cmd) if rx in _TEXT_ONLY_RULES else cmd):
                 return False, f"GUARDRAIL BLOCKED: {msg}"
         for custom_rx in tech_map.get("forbidden_bash_patterns", []):
             if re.search(custom_rx, cmd):
@@ -345,6 +416,16 @@ def evaluate_tool_call(
             why = persona_rules.bash_violation(active_persona, cmd, _as_rule_path)
             if why:
                 return False, f"GUARDRAIL BLOCKED: Persona '{active_persona}': {why}."
+        if active_persona in persona_rules.PLANNERS:
+            def _judge(abs_path: str) -> Tuple[bool, str]:
+                if persona_rules._scratch_ok(abs_path):
+                    return True, ""
+                real = str(pathlib.Path(abs_path).resolve())
+                return persona_rules.planner_write_allowed(active_persona, _planner_rel(real, repo_root))
+
+            why = persona_rules.planner_bash_violation(active_persona, cmd, str(pathlib.Path(cwd or os.getcwd()).resolve()), _judge)
+            if why:
+                return False, f"GUARDRAIL BLOCKED: Persona '{active_persona}': {why}"
 
     # 3. File write/edit guardrails
     if t_lower in WRITE_TOOLS and rel_path:
@@ -358,13 +439,10 @@ def evaluate_tool_call(
             return True, ""
 
         # Role-based separation when a Squad persona is active
-        if active_persona in ("architect-lead", "oracle-architect"):
-            if not glob_matches(rel_path, [".ai/**", "docs/adr/**", "docs/specs/**"]):
-                return (
-                    False,
-                    f"GUARDRAIL BLOCKED: '{active_persona}' (Opus 5.5) may only write under .ai/**, docs/adr/** and docs/specs/** (attempted '{rel_path}'). "
-                    "Return the plan as your final answer; the dispatcher persists it via @doc-writer. Code goes to implementers.",
-                )
+        if active_persona in persona_rules.PLANNERS:
+            ok, why = persona_rules.planner_write_allowed(active_persona, _planner_rel(target_abs, repo_root))
+            if not ok:
+                return False, f"GUARDRAIL BLOCKED: {why}"
 
         elif active_persona == "squad-dispatcher":
             if not glob_matches(rel_path, [".ai/**", "docs/**"]):
@@ -469,6 +547,108 @@ def _emit_tool_event(tool_name: str, args: dict[str, Any], allowed: bool, reason
         pass
 
 
+# --------------------------------------------------------------------------- soft guard: AskUserQuestion after a failure
+ASK_TOOLS = {"askuserquestion"}
+ASK_GUARD_TAIL_BYTES = 512 * 1024
+_DISK_CHECK_RX = re.compile(r"\bgit\s+(?:-C\s+\S+\s+|-c\s+\S+\s+)*(?:status|diff)\b")
+ASK_REMINDER = (
+    "SQUAD REMINDER: a worker/wave failed or timed out since you last looked at the disk. Before asking the user, check "
+    "what actually landed: call mcp__squad-orchestrator__wave_result for that wave and/or run `git status --short` (and "
+    "`git diff --stat`) in its worktree. Failed workers often left usable or even complete changes; infrastructure errors "
+    "(timeouts, auth, quota) are yours to retry (smaller slice, other engine) - ask the user only about real product decisions, "
+    "and park only the blocked item, not the whole queue."
+)
+
+
+def _events_file() -> pathlib.Path:
+    base = os.environ.get("SQUAD_TELEMETRY_DIR") or str(pathlib.Path.home() / ".claude" / "squad-telemetry")
+    return pathlib.Path(base) / "events.jsonl"
+
+
+def _tail_events(path: pathlib.Path, max_bytes: int = ASK_GUARD_TAIL_BYTES) -> list[dict[str, Any]]:
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - max_bytes))
+            data = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return []
+    lines = data.splitlines()
+    if len(data.encode("utf-8", errors="replace")) >= max_bytes and lines:
+        lines = lines[1:]  # first line is probably cut in half
+    out: list[dict[str, Any]] = []
+    for ln in lines:
+        try:
+            ev = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(ev, dict):
+            out.append(ev)
+    return out
+
+
+def _is_failure_event(ev: dict[str, Any]) -> bool:
+    typ, status = ev.get("type"), ev.get("status")
+    head = str(ev.get("headline") or "")
+    if typ == "worker_end" and status in ("fail", "timeout", "error"):
+        return True
+    if typ == "tool_done" and status == "fail" and head.startswith("mcp__squad-orchestrator__"):
+        return True
+    if typ == "chat":  # background MCP task notification delivered to the lead
+        text = head + " " + str((ev.get("payload") or {}).get("text") or "")
+        return ("<task-notification>" in text and "MCP task" in text
+                and ("<status>failed</status>" in text or "<status>timeout</status>" in text))
+    return False
+
+
+def _is_disk_check(ev: dict[str, Any]) -> bool:
+    if ev.get("type") != "tool_use":
+        return False
+    head = str(ev.get("headline") or "")
+    if head.startswith(("mcp__squad-orchestrator__wave_result", "mcp__squad-orchestrator__collect_review_bundle")):
+        return True
+    return head.startswith(("Bash:", "run_command:")) and bool(_DISK_CHECK_RX.search(head))
+
+
+def ask_user_reminder(session_id: str, now: Optional[float] = None, events: Optional[list[dict[str, Any]]] = None) -> str:
+    """Soft guard (never a deny): the lead is about to ask the user right after a worker failure/timeout and has not
+    looked at the disk (wave_result / git status / git diff) since. Returns the reminder text, or ''."""
+    if os.environ.get("SQUAD_ASK_GUARD", "1") == "0":
+        return ""
+    import time as _time
+
+    now = _time.time() if now is None else now
+    try:
+        window = float(os.environ.get("SQUAD_ASK_GUARD_WINDOW_S", "3600"))
+    except ValueError:
+        window = 3600.0
+    evs = _tail_events(_events_file()) if events is None else events
+    last_fail = last_check = 0.0
+    pending: dict[str, float] = {}  # task -> ts of a worker failure the server has not retried (failover/retry restarts it)
+    for ev in evs:
+        sess = str(ev.get("session") or "")
+        if session_id and sess and sess != session_id:
+            continue  # another lead's conversation (worker events carry no session and always count)
+        try:
+            ts = float(ev.get("ts") or 0)
+        except (TypeError, ValueError):
+            continue
+        task = str(ev.get("task") or "")
+        if ev.get("type") == "worker_start" or (ev.get("type") == "worker_end" and ev.get("status") == "ok"):
+            pending.pop(task, None)
+        elif ev.get("type") == "worker_end" and _is_failure_event(ev):
+            pending[task] = ts
+        elif _is_failure_event(ev):
+            last_fail = max(last_fail, ts)
+        elif _is_disk_check(ev):
+            last_check = max(last_check, ts)
+    last_fail = max([last_fail, *pending.values()])
+    if last_fail and last_fail > last_check and now - last_fail <= window:
+        return ASK_REMINDER
+    return ""
+
+
 def _is_external_session(payload: dict) -> bool:
     try:
         import session_scope  # type: ignore
@@ -520,6 +700,12 @@ def main() -> int:
     # Claude Code PreToolUse
     tool_name = payload.get("tool_name", "")
     args = payload.get("tool_input") or {}
+    if str(tool_name).lower() in ASK_TOOLS:
+        lead = not str(payload.get("agent_type") or "").strip() and os.environ.get("SQUAD_ACTIVE_PERSONA")
+        note = ask_user_reminder(str(payload.get("session_id") or "")) if lead else ""
+        if note:
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": note}}))
+        return 0
     allowed, reason = evaluate_tool_call(tool_name, args, cwd)
     # Newer Claude Code versions may include "agent_type" for sub-agent calls; absent => inherited persona.
     _emit_tool_event(tool_name, args, allowed, reason, cwd, str(payload.get("agent_type") or ""), str(payload.get("tool_use_id") or ""), str(payload.get("session_id") or ""), str(payload.get("agent_id") or ""))

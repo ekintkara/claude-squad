@@ -148,7 +148,7 @@ class ShellRuleTests(unittest.TestCase):
         self.assertEqual(self.v("core-implementer", "rm -rf build && echo x > a"), "")
 
 
-class GuardrailEndToEndTests(unittest.TestCase):
+class _HookCase(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.TemporaryDirectory()
         self.addCleanup(self.d.cleanup)
@@ -169,6 +169,9 @@ class GuardrailEndToEndTests(unittest.TestCase):
 
     def w(self, rel, content="x"):
         return {"file_path": str(self.repo / rel), "content": content}
+
+
+class GuardrailEndToEndTests(_HookCase):
 
     def test_write_tool_rules_apply_per_subagent(self):
         self.assertEqual(self.decide("researcher", "Write", **self.w("docs/a.md")), "deny")
@@ -192,6 +195,180 @@ class GuardrailEndToEndTests(unittest.TestCase):
 
     def test_dispatcher_keeps_45_line_limit(self):
         self.assertEqual(self.decide(None, "Write", **self.w("src/big.py", "\n".join("l" for _ in range(60)))), "deny")
+
+    # ---- G5: the thinking agents write their own plan files (no more plan-as-text relays through the lead)
+    def test_planners_write_plans_specs_adrs_never_code(self):
+        for persona in ("architect-lead", "oracle-architect"):
+            for rel in ("thoughts/plans/2026-01-01-1-x.md", "thoughts/plans/2026-01-01-1-x.handoff.md", "thoughts/shared/notes.md",
+                        ".ai/specs/t/01-plan.md", "docs/specs/s.md", "docs/adr/0001-x.md"):
+                self.assertEqual(self.decide(persona, "Write", **self.w(rel)), "allow", f"{persona} {rel}")
+                self.assertEqual(self.decide(persona, "Edit", file_path=str(self.repo / rel), new_string="x"), "allow", f"{persona} {rel}")
+            for rel in ("src/app.py", "tests/test_a.py", "thoughts/x.md", "docs/guide.md", "README.md", "package.json"):
+                self.assertEqual(self.decide(persona, "Write", **self.w(rel)), "deny", f"{persona} {rel}")
+
+    def test_planner_plan_in_sibling_worktree(self):
+        wt = Path(self.d.name) / "repo-wt-1"
+        (wt / ".git").mkdir(parents=True)  # a linked worktree has a .git file; a dir is equivalent for the marker
+        self.assertEqual(self.decide("oracle-architect", "Write", file_path=str(wt / "thoughts/plans/p.md"), content="x"), "allow")
+        self.assertEqual(self.decide("oracle-architect", "Write", file_path=str(wt / "src/app.py"), content="x"), "deny")
+        self.assertEqual(self.decide("oracle-architect", "Write", file_path="/usr/local/squad-test-loose.md", content="x"), "deny")
+
+    def test_planner_shell_writes_follow_the_same_rule(self):
+        for persona in ("architect-lead", "oracle-architect"):
+            for cmd in ("echo x > src/app.py", "cat > tests/t.py <<'EOF'\nx\nEOF", "tee -a src/a.py < f", "cp /tmp/a.cs src/a.cs",
+                        "sed -i 's/a/b/' src/a.py", "perl -pi -e 's/a/b/' src/a.py", "git checkout -- src", "git commit -m x",
+                        "git stash", "cd src && echo x > a.py", "bash -c 'echo x > src/a.py'", "curl -sSL -o src/x.bin https://x",
+                        "npm install left-pad", "rm -rf build"):
+                self.assertEqual(self.decide(persona, "Bash", command=cmd), "deny", f"{persona}: {cmd}")
+            for cmd in ("git status --short", "git log --oneline -5", "git diff --stat", "ls src | head", "pytest -q > /dev/null 2>&1",
+                        "echo plan > thoughts/plans/p.md", "mkdir -p .ai/specs/t thoughts/plans", "cat a > .ai/notes/x.md",
+                        "mkdir -p /tmp/probe1 && cd /tmp/probe1 && curl -sSL -o puc.bin https://x && unzip -o puc.bin",
+                        "cd /tmp && echo x > out.txt", "python3 -c 'print(1)' 2>&1 | tail -3", "sed -n 1,20p src/a.py"):
+                self.assertEqual(self.decide(persona, "Bash", command=cmd), "allow", f"{persona}: {cmd}")
+
+    def test_plan_checker_edits_plan_files_only(self):
+        self.assertIn("plan-checker", __import__("guardrail").SQUAD_SUBAGENT_PERSONAS)
+        self.assertEqual(self.decide("plan-checker", "Edit", file_path=str(self.repo / "thoughts/plans/p.md"), new_string="x"), "allow")
+        for rel in ("thoughts/shared/x.md", ".ai/specs/t/01-plan.md", "src/a.py", "docs/adr/1.md"):
+            self.assertEqual(self.decide("plan-checker", "Write", **self.w(rel)), "deny", rel)
+        self.assertEqual(self.decide("plan-checker", "Bash", command="git log -3"), "allow")
+        for cmd in ("echo x > src/a.py", "git commit -m x", "rm thoughts/plans/p.md", "cp a b"):
+            self.assertEqual(self.decide("plan-checker", "Bash", command=cmd), "deny", cmd)
+
+
+# ---- contract: what an agent definition says it may write must be allowed by the guardrail --------------------------
+# Convention (machine-readable, in the agent's YAML frontmatter):
+#     writes:
+#       - thoughts/plans/**
+#       - .ai/**
+# Each entry is a repo-relative glob. The test turns every glob into a concrete sample path and asks the real hook
+# whether that persona may Write it. Agents without a `writes:` list are checked against EXPECTED_WRITES only.
+EXPECTED_WRITES = {
+    "architect-lead": [".ai/**", "docs/specs/**", "docs/adr/**", "thoughts/plans/**", "thoughts/shared/**"],
+    "oracle-architect": [".ai/**", "docs/specs/**", "docs/adr/**", "thoughts/plans/**", "thoughts/shared/**"],
+    "plan-checker": ["thoughts/plans/**"],
+    "adversarial-reviewer": [".ai/specs/**"],
+    "debugger": [".ai/notes/**"],
+    "browser-tester": [".ai/notes/**", ".playwright-cli/**"],
+    "doc-writer": ["docs/**", "thoughts/**", ".ai/notes/**"],
+    "devops-engineer": [".github/**", "infra/**", "pipelines/**"],
+    "researcher": [],
+}
+
+
+def sample_path(glob: str) -> str:
+    g = glob.replace("\\", "/").strip().strip("'\"")
+    g = g.replace("**/", "sub/").replace("/**", "/sub/x.md").replace("**", "sub/x.md")
+    g = g.replace("*", "sample")
+    return g if "." in g.rsplit("/", 1)[-1] else g.rstrip("/") + "/x.md"
+
+
+def declared_writes(md: Path) -> "list[str] | None":
+    meta = profiles.parse_agent_md(md)
+    w = meta.get("writes")
+    if w is None:
+        return None
+    return [w] if isinstance(w, str) and w else list(w or [])
+
+
+class WritesContractTests(_HookCase):
+    def test_sample_path(self):
+        self.assertEqual(sample_path("thoughts/plans/**"), "thoughts/plans/sub/x.md")
+        self.assertEqual(sample_path(".ai/specs/*/01-plan.md"), ".ai/specs/sample/01-plan.md")
+        self.assertEqual(sample_path("docs/adr/"), "docs/adr/x.md")
+
+    def _assert_allowed(self, persona, globs, origin):
+        for g in globs:
+            rel = sample_path(g)
+            self.assertEqual(self.decide(persona, "Write", **self.w(rel)), "allow", f"{origin}: {persona} may write {g} ({rel})")
+
+    def test_expected_writes_are_allowed(self):
+        for persona, globs in EXPECTED_WRITES.items():
+            self._assert_allowed(persona, globs, "EXPECTED_WRITES")
+        self.assertEqual(self.decide("researcher", "Write", **self.w(".ai/notes/n.md")), "deny")
+
+    def test_agent_frontmatter_writes_are_allowed(self):
+        found = 0
+        for md in sorted((ROOT / "claude-agents").glob("*.md")):
+            globs = declared_writes(md)
+            if globs is None:
+                continue
+            found += 1
+            persona = profiles.parse_agent_md(md)["name"]
+            if persona == "squad-dispatcher":
+                continue  # the lead's own rules are size-based, not path-based
+            self._assert_allowed(persona, globs, md.name)
+        # optional extra prompt folders (e.g. a private delivery skill) with the same frontmatter convention
+        for d in filter(None, os.environ.get("SQUAD_CONTRACT_PROMPT_DIRS", "").split(os.pathsep)):
+            for md in sorted(Path(d).expanduser().glob("**/*.md")):
+                meta = profiles.parse_agent_md(md)
+                if meta.get("writes") is not None and meta.get("agent"):
+                    self._assert_allowed(meta["agent"], declared_writes(md) or [], str(md))
+        self.assertGreaterEqual(found, 0)
+
+
+# ---- G8: soft reminder when the lead asks the user right after a worker failure ---------------------------------------
+class AskUserSoftGuardTests(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.TemporaryDirectory()
+        self.addCleanup(self.d.cleanup)
+        self.tel = Path(self.d.name) / "tel"
+        self.tel.mkdir()
+        self.env = os.environ.copy()
+        self.env.update({"SQUAD_ACTIVE_PERSONA": "squad-dispatcher", "SQUAD_TELEMETRY_DISABLED": "1", "SQUAD_TELEMETRY_DIR": str(self.tel)})
+        for k in ("SQUAD_LAUNCH_PID", "SQUAD_WORKER", "SQUAD_ASK_GUARD"):
+            self.env.pop(k, None)
+        import time
+        self.now = time.time()
+
+    def events(self, *evs):
+        with open(self.tel / "events.jsonl", "w", encoding="utf-8") as f:
+            for e in evs:
+                f.write(json.dumps(e) + "\n")
+
+    def ask(self, agent_type=None, session="S1"):
+        pl = {"hook_event_name": "PreToolUse", "session_id": session, "cwd": self.d.name, "tool_name": "AskUserQuestion",
+              "tool_input": {"questions": [{"question": "retry?"}]}}
+        if agent_type:
+            pl["agent_type"] = agent_type
+        out = subprocess.run([sys.executable, GUARD], input=json.dumps(pl), text=True, capture_output=True, env=self.env, check=True).stdout.strip()
+        return json.loads(out) if out else {}
+
+    def fail(self, dt, task="t1"):
+        return {"ts": self.now - dt, "type": "worker_end", "status": "fail", "task": task, "session": "", "headline": "exit=124 in 900s"}
+
+    def test_reminds_after_unchecked_failure_never_denies(self):
+        self.events(self.fail(60))
+        out = self.ask()
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("wave_result", ctx)
+        self.assertIn("git status", ctx)
+        self.assertNotIn("permissionDecision", out["hookSpecificOutput"])
+
+    def test_mcp_task_failure_notification_counts(self):
+        self.events({"ts": self.now - 30, "type": "chat", "status": "info", "session": "S1", "headline": "<task-notification>",
+                     "payload": {"text": "<task-notification><status>failed</status><summary>MCP task k1 (squad...)</summary>"}})
+        self.assertIn("additionalContext", self.ask().get("hookSpecificOutput", {}))
+
+    def test_quiet_after_disk_check_or_retry_or_elsewhere(self):
+        for check in ("Bash: cd ../wt && git status --short | head", "Bash: git -C ../wt diff --stat",
+                      "mcp__squad-orchestrator__wave_result: w1"):
+            self.events(self.fail(120), {"ts": self.now - 60, "type": "tool_use", "status": "ok", "session": "S1", "headline": check})
+            self.assertEqual(self.ask(), {}, check)
+        self.events(self.fail(120), {"ts": self.now - 100, "type": "worker_start", "task": "t1", "session": ""})  # server retried it
+        self.assertEqual(self.ask(), {})
+        self.events(self.fail(7200))  # stale (outside the 1 h window)
+        self.assertEqual(self.ask(), {})
+        self.events({"ts": self.now - 30, "type": "chat", "status": "info", "session": "S2", "headline": "x",
+                     "payload": {"text": "<task-notification><status>failed</status><summary>MCP task k</summary>"}})
+        self.assertEqual(self.ask(), {})  # another lead's conversation
+        self.events(self.fail(60))
+        self.assertEqual(self.ask(agent_type="oracle-architect"), {})  # subagents are not the lead
+        self.env["SQUAD_ASK_GUARD"] = "0"
+        self.assertEqual(self.ask(), {})
+        self.env.pop("SQUAD_ACTIVE_PERSONA")
+        self.env.pop("SQUAD_ASK_GUARD")
+        self.assertEqual(self.ask(), {})  # not a squad session
 
 
 if __name__ == "__main__":

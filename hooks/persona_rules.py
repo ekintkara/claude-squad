@@ -19,8 +19,15 @@ import shlex
 import tempfile
 from typing import Callable, Optional
 
-RESTRICTED = {"researcher", "debugger", "browser-tester", "doc-writer", "devops-engineer"}
+RESTRICTED = {"researcher", "debugger", "browser-tester", "doc-writer", "devops-engineer", "plan-checker"}
 READ_ONLY_SHELL = RESTRICTED | {"adversarial-reviewer"}
+
+# Opus-class thinking agents: they write their own plans/specs/ADRs (returning a whole plan as text bloats the lead),
+# never code or tests. Judged by planner_write_allowed() for the Write tool and planner_bash_violation() for the shell.
+PLAN_DOCS = [".ai/**", "docs/specs/**", "docs/adr/**", "thoughts/plans/**", "thoughts/shared/**"]
+PLANNER_WRITES = {"architect-lead": PLAN_DOCS, "oracle-architect": PLAN_DOCS}
+PLANNERS = set(PLANNER_WRITES)
+PLAN_CHECKER_WRITES = ["thoughts/plans/**"]
 
 # Never writable by the specialists (guardrail configuration, agent/skill definitions, VCS internals, dependencies)
 SENSITIVE_DENY = [
@@ -126,7 +133,28 @@ def write_allowed(persona: str, rel_path: str) -> tuple[bool, str]:
     if persona == "devops-engineer":
         ok = glob_any(rel, NOTES + INFRA_ALLOW)
         return ok, "" if ok else "'devops-engineer' may only change infrastructure/pipeline files; application code goes to an implementer"
+    if persona == "plan-checker":
+        ok = glob_any(rel, PLAN_CHECKER_WRITES)
+        return ok, "" if ok else "'plan-checker' may only edit plan files under thoughts/plans/**"
     return True, ""
+
+
+def planner_write_allowed(persona: str, rel_path: str) -> tuple[bool, str]:
+    """architect-lead / oracle-architect: plans, specs, ADRs and handoff notes (PLAN_DOCS) plus temp files outside any
+    repository. `rel_path` is repo-relative, or absolute when it is not inside a repository."""
+    globs = PLANNER_WRITES.get(persona)
+    if globs is None:
+        return True, ""
+    rel = rel_path.replace("\\", "/")
+    if not _inside_repo(rel):
+        p = os.path.normpath(rel).replace("\\", "/")
+        if any(p.startswith(r + "/") for r in _temp_roots()) and "squad-wt-" not in p:
+            return True, ""
+    elif glob_any(rel, globs):
+        return True, ""
+    return False, (f"'{persona}' (Opus) may only write plans, specs and ADRs under {', '.join(globs)} or temp files "
+                   f"(attempted '{rel}'). Write your plan file there and return only its path, the KARAR line and open "
+                   "questions; code and tests go to implementers.")
 
 
 # --------------------------------------------------------------------------- shell
@@ -282,4 +310,139 @@ def _devops_violation(cmd: str, args: list[str], pos: list[str]) -> str:
         return "mutating gh command - the user must run it"
     if cmd == "az" and (verbs & AZ_MUT):
         return "mutating az command - the user must run it"
+    return ""
+
+
+# --------------------------------------------------------------------------- planner shell
+# The planners keep a working shell (probe data in /tmp, run tests, read git) but its WRITES must land where their Write
+# tool may write: otherwise `cat > src/x.cs <<EOF` walks around the path rule. Every write target is resolved against
+# the directory the command is in at that point (`cd` is followed) and judged by `judge(abs_path) -> (ok, reason)`.
+PLANNER_GIT_DENY = {"commit", "push", "checkout", "switch", "reset", "restore", "apply", "am", "revert", "cherry-pick", "pull",
+                    "merge", "rebase", "clean", "stash", "rm", "mv"}
+_PLANNER_ALL_ARGS = {"tee", "touch", "mkdir", "truncate", "shred", "rm", "rmdir"}
+_PLANNER_LAST_ARG = {"cp", "mv", "ln", "install", "rsync"}
+_SHELLS = {"bash", "sh", "zsh", "dash"}
+
+
+def _value_after(args: list[str], names: tuple[str, ...]) -> Optional[str]:
+    for i, a in enumerate(args):
+        for n in names:
+            if a == n and i + 1 < len(args):
+                return args[i + 1]
+            if n.startswith("--") and a.startswith(n + "="):
+                return a.split("=", 1)[1]
+            if not n.startswith("--") and a.startswith(n) and len(a) > len(n):  # -ofile / -C dir glued
+                return a[len(n):]
+    return None
+
+
+def _strip_redirects(args: list[str]) -> list[str]:
+    out, skip = [], False
+    for a in args:
+        if skip:
+            skip = False
+            continue
+        if re.fullmatch(r"\d*>>?|&>>?|>\||<|<<<|\d*<", a):
+            skip = True
+            continue
+        if re.fullmatch(r"\d*>&|&?\d+", a):
+            continue
+        out.append(a)
+    return out
+
+
+def planner_bash_violation(persona: str, command: str, cwd: str, judge: Callable[[str], tuple[bool, str]], _depth: int = 0) -> str:
+    """'' when every file the command writes is allowed for the planner, else a short reason. Paths that still contain a
+    shell variable after expansion are not judged (documented limit, like interpreter one-liners)."""
+    if persona not in PLANNERS or _depth > 2:
+        return ""
+    base = cwd
+
+    def _abs(p: str) -> Optional[str]:
+        q = os.path.expandvars(os.path.expanduser(p))
+        if "$" in q or "`" in q:
+            return None
+        return os.path.normpath(q if os.path.isabs(q) else os.path.join(base, q))
+
+    def _check(cmd: str, p: str) -> str:
+        if p in ("/dev/null", "/dev/stdout", "/dev/stderr", "-") or p.startswith("/dev/fd/"):
+            return ""
+        ap = _abs(p)
+        if ap is None:
+            return ""
+        ok, msg = judge(ap)
+        return "" if ok else f"'{cmd}' writes '{p}': {msg}"
+
+    for seg in _segments(_tokens(command)):
+        cmd, raw_args = _first_command(seg)
+        if not cmd:
+            continue
+        for t in _redirect_targets(seg):
+            why = _check(cmd or "redirect", t)
+            if why:
+                return why
+        args = _strip_redirects(raw_args)
+        pos = _non_flags(args)
+        if cmd in ("cd", "pushd"):
+            target = _abs(pos[0]) if pos else os.path.expanduser("~")
+            if target:
+                base = target
+            continue
+        if cmd in _SHELLS or cmd == "eval":
+            for a in args:
+                if not a.startswith("-"):
+                    why = planner_bash_violation(persona, a, base, judge, _depth + 1)
+                    if why:
+                        return why
+            continue
+        targets: list[str] = []
+        if cmd == "mkdir":  # a directory is fine when files inside it would be (mkdir -p thoughts/plans)
+            targets = [os.path.join(p, "_") for p in pos]
+        elif cmd in _PLANNER_ALL_ARGS:
+            targets = pos
+        elif cmd in _PLANNER_LAST_ARG:
+            t = _value_after(args, ("-t", "--target-directory"))
+            targets = [t] if t else pos[-1:] if len(pos) >= 2 else []
+        elif cmd in ("sed", "perl", "awk", "gawk", "ruby") and any(re.match(r"^-[A-Za-z]*i", f) or f.startswith("--in-place") for f in args if f.startswith("-")):
+            files, skip, has_script_flag = [], False, False
+            for a in args:
+                if skip:
+                    skip = False
+                elif a in ("-e", "-f", "--expression", "--file") or re.fullmatch(r"-[A-Za-z]*[ef]", a):
+                    skip = has_script_flag = True
+                elif a.startswith(("--expression=", "--file=")):
+                    has_script_flag = True
+                elif not a.startswith("-"):
+                    files.append(a)
+            targets = files if has_script_flag else files[1:]
+        elif cmd == "curl":
+            t = _value_after(args, ("-o", "--output"))
+            if t:
+                targets = [t]
+            elif any(f in ("-O", "--remote-name", "--remote-name-all") or re.fullmatch(r"-[a-zA-Z]*O[a-zA-Z]*", f) for f in args):
+                targets = [os.path.join(base, "_download")]
+        elif cmd == "wget":
+            t = _value_after(args, ("-O", "--output-document")) or _value_after(args, ("-P", "--directory-prefix"))
+            targets = [t] if t else [os.path.join(base, "_download")]
+        elif cmd == "unzip" and "-l" not in args and "-Z" not in args:
+            d = _value_after(args, ("-d",))
+            targets = [os.path.join(d, "_x") if d else os.path.join(base, "_x")]
+        elif cmd in ("tar", "bsdtar", "gtar") and (any(re.match(r"^-?[A-Za-z]*x", a) for a in args[:1]) or "--extract" in args):
+            d = _value_after(args, ("-C", "--directory"))
+            targets = [os.path.join(d, "_x") if d else os.path.join(base, "_x")]
+        elif cmd == "patch":
+            targets = [os.path.join(base, "_patched")]
+        elif cmd == "git":
+            gargs = git_args(args)
+            gpos = _non_flags(gargs)
+            sub = gpos[0] if gpos else ""
+            if sub in PLANNER_GIT_DENY:
+                return f"'git {sub}' changes the working tree or history; implementers and the dispatcher do that"
+            continue
+        elif cmd in PKG_MANAGERS and pos and pos[0] in PKG_MUTATING:
+            targets = [os.path.join(base, "_deps")]
+        for t in targets:
+            why = _check(cmd, t)
+            if why:
+                return why
     return ""
