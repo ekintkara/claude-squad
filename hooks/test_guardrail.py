@@ -296,6 +296,32 @@ class GuardrailTests(unittest.TestCase):
         for cmd in (tf, f"cd infra && {tf} -auto-approve", f'bash -c "{tf}"', f'echo "$({tf})"', f"sh -c 'terraform destroy'", f'eval "{tf}"'):
             self.assertTrue(self._deny(cmd, "core-implementer"), cmd)
 
+    def test_quoted_code_runners_keep_their_quotes(self):
+        """Only pure text consumers (grep, echo, git commit -m ...) lose their quoted literals; every other runner keeps them."""
+        tf = "terraform " + "apply"
+        for cmd in (f"ssh host '{tf}'", f"python3 -c \"import os; os.system('{tf}')\"", f"node -e \"require('child_process').execSync('{tf}')\"",
+                    f"cmd /c \"{tf}\"", f"pwsh -Command \"{tf}\"", f"docker exec -it c sh -c '{tf}'", f"echo '{tf}' | sh",
+                    f"grep -l x f | xargs -I{{}} sh -c '{tf}'", f"env X=1 bash -c '{tf}'", f"x=$(echo '{tf}'); $x"):
+            self.assertTrue(self._deny(cmd, "core-implementer"), cmd)
+        for cmd in (f"grep -rn '{tf}' docs", f"rg -n \"{tf}\" .", f"git commit -m 'docs: explain {tf}'", f"git log --grep '{tf}'",
+                    f"printf '%s\\n' '{tf}' > notes.txt"):
+            self.assertFalse(self._deny(cmd, "core-implementer"), cmd)
+
+    def test_az_mentioned_in_text_literals_is_not_a_command(self):
+        for cmd in ('echo "use az to add it"', 'grep -rn "az repos pr reviewer add" docs',
+                    'git commit -m "docs: az repos pr reviewer add needs a feature branch"'):
+            self.assertFalse(self._deny(cmd, "core-implementer"), cmd)
+        for cmd in ("bash -c 'az group delete -n x'", 'echo "$(az group delete -n x)"', "ssh h 'az group delete -n x'"):
+            self.assertTrue(self._deny(cmd, "core-implementer"), cmd)
+
+    def test_git_alias_config_only_from_global_options(self):
+        for cmd in ("git --config-env=alias.x=VAR x origin main", "git --config-env alias.x=VAR x origin main",
+                    "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0=push git x origin main",
+                    "export GIT_CONFIG_KEY_0='alias.x'; git x", "git -C . -c alias.p=push p origin main"):
+            self.assertTrue(self._deny(cmd), cmd)
+        for cmd in ("git grep -c alias.foo", "git grep -n 'alias.x' -- docs", "git -c color.ui=never log -3"):
+            self.assertFalse(self._deny(cmd), cmd)
+
 
 if __name__ == "__main__":
     unittest.main()

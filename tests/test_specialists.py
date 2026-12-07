@@ -226,6 +226,42 @@ class GuardrailEndToEndTests(_HookCase):
                         "cd /tmp && echo x > out.txt", "python3 -c 'print(1)' 2>&1 | tail -3", "sed -n 1,20p src/a.py"):
                 self.assertEqual(self.decide(persona, "Bash", command=cmd), "allow", f"{persona}: {cmd}")
 
+    def test_planner_heredocs_and_here_strings(self):
+        """Only the heredoc BODY is data: the rest of the opening line and everything after the terminator is judged."""
+        for persona in ("architect-lead", "oracle-architect"):
+            for cmd in ("cat <<EOF > src/a.cs\nx\nEOF", "cat <<'EOF' >src/a.cs\nx\nEOF", "cat <<-EOF > src/b\n\tx\n\tEOF",
+                        "cat <<<x; git commit -am x", "cat <<EOF\nx\nEOF\necho y > src/a.cs", "cat <<A <<B\n1\nA\n2\nB\necho > src/z",
+                        "bash <<'EOF'\necho y > src/a.cs\nEOF", "echo \"a<<Z\"\necho y > src/a.cs"):
+                self.assertEqual(self.decide(persona, "Bash", command=cmd), "deny", f"{persona}: {cmd!r}")
+            for cmd in ("cat <<EOF > thoughts/plans/p.md\necho x > src/a.cs\ngit commit -am x\nEOF",
+                        "cat > .ai/specs/t/01-plan.md <<'EOF'\nnpm install x && cp a src/b\nEOF\ngit status --short"):
+                self.assertEqual(self.decide(persona, "Bash", command=cmd), "allow", f"{persona}: {cmd!r}")
+        for persona in ("plan-checker", "debugger", "adversarial-reviewer", "researcher"):
+            for cmd in ("cat <<<x > src/a.cs", "cat <<EOF > src/a.cs\nx\nEOF", "cat <<EOF\nx\nEOF\necho y > src/a.cs",
+                        "bash -c 'echo x > src/a.cs'", "sh <<'EOF'\necho x > src/a.cs\nEOF"):
+                self.assertEqual(self.decide(persona, "Bash", command=cmd), "deny", f"{persona}: {cmd!r}")
+
+    def test_planner_copy_into_directory_null_devices_cd_back(self):
+        (self.repo / "thoughts" / "plans").mkdir(parents=True)
+        for cmd in ("cp a thoughts/plans/", "mv x thoughts/plans", "cp -t thoughts/plans a b", "echo x > NUL", "ls 2>nul",
+                    "cd /tmp && cd src && cd - && echo x > out.txt", "git stash list", "git stash show -p stash@{0}",
+                    "git apply --check p.diff"):
+            self.assertEqual(self.decide("architect-lead", "Bash", command=cmd), "allow", cmd)
+        for cmd in ("cp a src/", "mv x src", "cp -t src a", "cd src && cd /tmp && cd - && echo x > a.cs", "git stash", "git stash pop",
+                    "git apply p.diff"):
+            self.assertEqual(self.decide("architect-lead", "Bash", command=cmd), "deny", cmd)
+        self.assertEqual(self.decide("researcher", "Bash", command="git stash list"), "allow")
+        self.assertEqual(self.decide("researcher", "Bash", command="echo x > NUL"), "allow")
+
+    def test_opus_lead_keeps_its_shell(self):
+        """--opus mode runs the LEAD as architect-lead (no agent_type): the planner shell rule is for the subagent only."""
+        self.env["SQUAD_ACTIVE_PERSONA"] = "architect-lead"
+        for cmd in ("git commit -m x", "git stash", "git pull --ff-only", "git checkout -b feature/x", "npm install",
+                    "echo x > src/a.py", "cat <<EOF > src/a.cs\nx\nEOF"):
+            self.assertEqual(self.decide(None, "Bash", command=cmd), "allow", cmd)
+        self.assertEqual(self.decide("architect-lead", "Bash", command="git commit -m x"), "deny")  # the same persona as a subagent
+        self.assertEqual(self.decide(None, "Bash", command="git push origin main"), "deny")      # push rules are unchanged
+
     def test_plan_checker_edits_plan_files_only(self):
         self.assertIn("plan-checker", __import__("guardrail").SQUAD_SUBAGENT_PERSONAS)
         self.assertEqual(self.decide("plan-checker", "Edit", file_path=str(self.repo / "thoughts/plans/p.md"), new_string="x"), "allow")
@@ -334,11 +370,11 @@ class AskUserSoftGuardTests(unittest.TestCase):
         out = subprocess.run([sys.executable, GUARD], input=json.dumps(pl), text=True, capture_output=True, env=self.env, check=True).stdout.strip()
         return json.loads(out) if out else {}
 
-    def fail(self, dt, task="t1"):
+    def wfail(self, dt, task="t1"):
         return {"ts": self.now - dt, "type": "worker_end", "status": "fail", "task": task, "session": "", "headline": "exit=124 in 900s"}
 
     def test_reminds_after_unchecked_failure_never_denies(self):
-        self.events(self.fail(60))
+        self.events(self.wfail(60))
         out = self.ask()
         ctx = out["hookSpecificOutput"]["additionalContext"]
         self.assertIn("wave_result", ctx)
@@ -353,22 +389,38 @@ class AskUserSoftGuardTests(unittest.TestCase):
     def test_quiet_after_disk_check_or_retry_or_elsewhere(self):
         for check in ("Bash: cd ../wt && git status --short | head", "Bash: git -C ../wt diff --stat",
                       "mcp__squad-orchestrator__wave_result: w1"):
-            self.events(self.fail(120), {"ts": self.now - 60, "type": "tool_use", "status": "ok", "session": "S1", "headline": check})
+            self.events(self.wfail(120), {"ts": self.now - 60, "type": "tool_use", "status": "ok", "session": "S1", "from": "squad-dispatcher",
+                                          "headline": check})
             self.assertEqual(self.ask(), {}, check)
-        self.events(self.fail(120), {"ts": self.now - 100, "type": "worker_start", "task": "t1", "session": ""})  # server retried it
+        self.events(self.wfail(120), {"ts": self.now - 100, "type": "worker_start", "task": "t1", "session": ""})  # server retried it
         self.assertEqual(self.ask(), {})
-        self.events(self.fail(7200))  # stale (outside the 1 h window)
+        self.events(self.wfail(7200))  # stale (outside the 1 h window)
         self.assertEqual(self.ask(), {})
         self.events({"ts": self.now - 30, "type": "chat", "status": "info", "session": "S2", "headline": "x",
                      "payload": {"text": "<task-notification><status>failed</status><summary>MCP task k</summary>"}})
         self.assertEqual(self.ask(), {})  # another lead's conversation
-        self.events(self.fail(60))
+        self.events(self.wfail(60))
         self.assertEqual(self.ask(agent_type="oracle-architect"), {})  # subagents are not the lead
         self.env["SQUAD_ASK_GUARD"] = "0"
         self.assertEqual(self.ask(), {})
         self.env.pop("SQUAD_ACTIVE_PERSONA")
         self.env.pop("SQUAD_ASK_GUARD")
         self.assertEqual(self.ask(), {})  # not a squad session
+
+    def test_only_the_leads_own_disk_checks_count(self):
+        """A sibling worker's or a reviewer's `git status` after the failure does not mean the LEAD looked."""
+        for other in ({"type": "tool_use", "from": "ui-specialist", "session": "", "headline": "run_command: git status --short"},
+                      {"type": "tool_use", "from": "core-implementer", "session": "", "headline": "run_command: git diff --stat"},
+                      {"type": "tool_use", "from": "adversarial-reviewer", "session": "S1", "headline": "Bash: git diff main"},
+                      {"type": "tool_use", "from": "squad-dispatcher", "session": "S2", "headline": "Bash: git status"},
+                      {"type": "tool_use", "from": "squad-dispatcher", "session": "", "headline": "Bash: git status"}):
+            self.events(self.wfail(120), dict(other, ts=self.now - 60, status="ok"))
+            self.assertIn("additionalContext", self.ask().get("hookSpecificOutput", {}), other)
+        # the --opus lead (architect-lead) looking counts, and so does a finished wave_result call
+        for mine in ({"type": "tool_use", "from": "architect-lead", "session": "S1", "headline": "Bash: git status --short"},
+                     {"type": "tool_done", "from": "squad-dispatcher", "session": "S1", "headline": "mcp__squad-orchestrator__wave_result"}):
+            self.events(self.wfail(120), dict(mine, ts=self.now - 60, status="ok"))
+            self.assertEqual(self.ask(), {}, mine)
 
 
 if __name__ == "__main__":

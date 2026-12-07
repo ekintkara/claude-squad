@@ -164,6 +164,7 @@ PKG_MUTATING = {"install", "i", "add", "ci", "remove", "rm", "uninstall", "updat
 GIT_MUTATING = {"commit", "push", "checkout", "switch", "reset", "restore", "apply", "am", "revert", "cherry-pick", "pull", "merge",
                 "rebase", "clean", "stash", "bisect", "rm", "mv", "add", "gc", "prune"}
 GIT_WORKTREE_MUTATING = {"add", "remove", "prune", "move", "lock", "unlock", "repair"}  # `git worktree list` is read-only
+_SHELLS = {"bash", "sh", "zsh", "dash"}
 WRAPPERS = {"sudo", "env", "nohup", "time", "command", "exec", "nice", "xargs", "timeout"}
 KUBE_MUT = {"delete", "apply", "replace", "patch", "scale", "rollout", "drain", "cordon", "uncordon", "taint", "label", "annotate", "edit", "create", "set", "cp", "exec"}
 DOCKER_MUT = {"rm", "rmi", "stop", "kill", "prune", "push", "run", "system", "volume", "network", "exec", "restart"}
@@ -172,8 +173,88 @@ AZ_MUT = {"create", "delete", "update", "set", "purge", "restart", "start", "sto
           "scale", "import", "export", "move", "regenerate", "reset", "approve", "redeploy", "cancel", "run"}
 
 
+_HEREDOC_OP = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|\\?([A-Za-z0-9_.\-]+))")
+
+
+def _unquoted_mask(text: str, state: str = "") -> tuple[list[bool], str]:
+    """Per character: True when it is outside '...' / "..." quotes. `state` carries an open quote across lines."""
+    mask, q, esc = [], state, False
+    for ch in text:
+        if esc:
+            mask.append(False)
+            esc = False
+            continue
+        if q == "'":
+            mask.append(False)
+            if ch == "'":
+                q = ""
+        elif q == '"':
+            mask.append(False)
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                q = ""
+        else:
+            if ch == "\\":
+                esc = True
+                mask.append(False)
+            elif ch in "'\"":
+                q = ch
+                mask.append(False)
+            else:
+                mask.append(True)
+    return mask, q
+
+
+def split_heredocs(command: str) -> tuple[str, list[tuple[str, str]]]:
+    """(command without heredoc BODIES, [(line_that_opened_it, body), ...]). The `<<WORD` operator is dropped but the rest
+    of its line is kept (`cat <<EOF > src/a.cs` still shows the redirect) and so are the lines after the terminator.
+    `<<<word` (here-string) is a single token and stays; `<<` inside quotes is text."""
+    lines = command.split("\n")
+    out: list[str] = []
+    bodies: list[tuple[str, str]] = []
+    quote = ""
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        mask, next_quote = _unquoted_mask(line, quote)
+        terms: list[str] = []
+        pieces, last = [], 0
+        for m in _HEREDOC_OP.finditer(line):
+            st = m.start()
+            if not mask[st] or (st > 0 and line[st - 1] == "<"):
+                continue  # quoted text, or the tail of a here-string <<<
+            terms.append(next(g for g in (m.group(2), m.group(3), m.group(4)) if g is not None))
+            pieces.append(line[last:st] + " ")
+            last = m.end()
+        kept = "".join(pieces) + line[last:]
+        quote = next_quote
+        out.append(kept)
+        i += 1
+        for word in terms:
+            body: list[str] = []
+            while i < len(lines) and lines[i].strip() != word:
+                body.append(lines[i])
+                i += 1
+            i += 1  # the terminator line itself
+            bodies.append((kept, "\n".join(body)))
+    return "\n".join(out), bodies
+
+
+def shell_heredoc_scripts(command: str) -> list[str]:
+    """Heredoc bodies fed to a shell as its script (`bash <<EOF ... EOF`, `sh -s <<'X'`): those are commands."""
+    out = []
+    for opener, body in split_heredocs(command)[1]:
+        for seg in _segments(_tokens(opener)):
+            cmd, args = _first_command(seg)
+            if (cmd in ("bash", "sh", "zsh", "dash") and "-c" not in args) or cmd in ("eval", "source", "."):
+                out.append(body)
+                break
+    return out
+
+
 def _tokens(command: str) -> list[str]:
-    cmd = command.split("<<", 1)[0]  # heredoc bodies are scripts, not commands (documented limit)
+    cmd = split_heredocs(command)[0]  # heredoc bodies are data (or a shell script: see shell_heredoc_scripts)
     cmd = cmd.replace("\n", " ; ")
     try:
         lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
@@ -201,7 +282,13 @@ def _redirect_targets(tokens: list[str]) -> list[str]:
             out.append(tokens[i + 1])
         elif re.fullmatch(r"\d*>&", t):  # fd duplication (2>&1): not a file
             continue
-    return [x for x in out if x not in ("/dev/null", "&1", "&2") and not re.fullmatch(r"&?\d+", x) and x not in (">", ">>")]
+    return [x for x in out if not is_null_device(x) and x not in ("&1", "&2") and not re.fullmatch(r"&?\d+", x) and x not in (">", ">>")]
+
+
+def is_null_device(p: str) -> bool:
+    """/dev/null and friends, plus the Windows devices (NUL, CON) Git Bash / cmd users redirect to."""
+    return (p in ("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty", "-") or p.startswith("/dev/fd/")
+            or p.rstrip(":").upper() in ("NUL", "CON"))
 
 
 def _first_command(seg: list[str]) -> tuple[str, list[str]]:
@@ -226,7 +313,7 @@ def git_args(args: list[str]) -> list[str]:
     out: list[str] = []
     i = 0
     while i < len(args):
-        if args[i] in ("-C", "-c", "--git-dir", "--work-tree", "--namespace") and i + 1 < len(args):
+        if args[i] in ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env") and i + 1 < len(args):
             i += 2
             continue
         if args[i].startswith(("--git-dir=", "--work-tree=", "--namespace=")):
@@ -241,13 +328,26 @@ def _non_flags(args: list[str]) -> list[str]:
     return [a for a in args if not a.startswith("-")]
 
 
-def bash_violation(persona: str, command: str, resolve: Optional[Callable[[str], str]] = None) -> str:
+def _read_only_git(sub: str, pos: list[str], flags: list[str]) -> bool:
+    """Read-only forms of otherwise mutating git subcommands (`git stash list`, `git apply --check`)."""
+    if sub == "stash":
+        return (pos[1:2] or [""])[0] in ("list", "show")
+    if sub == "apply":
+        return bool({"--check", "--stat", "--numstat", "--summary"} & set(flags)) and "--apply" not in flags and "--index" not in flags
+    return False
+
+
+def bash_violation(persona: str, command: str, resolve: Optional[Callable[[str], str]] = None, _depth: int = 0) -> str:
     """'' when the command is acceptable for the persona, else a short reason. `resolve` maps a path as written in the
     command (relative to cwd or absolute) to the repo-relative / absolute form write_allowed() expects."""
-    if persona not in READ_ONLY_SHELL:
+    if persona not in READ_ONLY_SHELL or _depth > 2:
         return ""
     resolve = resolve or (lambda p: p)
     tokens = _tokens(command)
+    for script in shell_heredoc_scripts(command):  # bash <<EOF ... EOF runs its body
+        why = bash_violation(persona, script, resolve, _depth + 1)
+        if why:
+            return why
 
     for target in _redirect_targets(tokens):
         if _scratch_ok(resolve(target)):
@@ -259,6 +359,13 @@ def bash_violation(persona: str, command: str, resolve: Optional[Callable[[str],
     for seg in _segments(tokens):
         cmd, args = _first_command(seg)
         if not cmd:
+            continue
+        if cmd in _SHELLS or cmd == "eval":  # bash -c '<script>' / eval '<script>': judge the script too
+            for a in args:
+                if not a.startswith("-"):
+                    why = bash_violation(persona, a, resolve, _depth + 1)
+                    if why:
+                        return why
             continue
         if cmd == "git":  # skip git's global options so `git -C . commit` is judged like `git commit`
             args = git_args(args)
@@ -284,7 +391,7 @@ def bash_violation(persona: str, command: str, resolve: Optional[Callable[[str],
             return f"'git worktree {pos[1]}' changes repository state"
         if cmd == "git" and sub == "branch" and (pos[1:] or any(f in ("-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy", "-f", "--force", "--set-upstream-to", "-u", "--unset-upstream") for f in flags)):
             return "'git branch' with a name or write flag changes repository state"
-        if cmd == "git" and sub in GIT_MUTATING:
+        if cmd == "git" and sub in GIT_MUTATING and not _read_only_git(sub, pos, flags):
             return f"'git {sub}' changes repository state"
         if cmd in PKG_MANAGERS and sub in PKG_MUTATING:
             return f"'{cmd} {sub}' installs or changes dependencies"
@@ -321,7 +428,6 @@ PLANNER_GIT_DENY = {"commit", "push", "checkout", "switch", "reset", "restore", 
                     "merge", "rebase", "clean", "stash", "rm", "mv"}
 _PLANNER_ALL_ARGS = {"tee", "touch", "mkdir", "truncate", "shred", "rm", "rmdir"}
 _PLANNER_LAST_ARG = {"cp", "mv", "ln", "install", "rsync"}
-_SHELLS = {"bash", "sh", "zsh", "dash"}
 
 
 def _value_after(args: list[str], names: tuple[str, ...]) -> Optional[str]:
@@ -357,6 +463,11 @@ def planner_bash_violation(persona: str, command: str, cwd: str, judge: Callable
     if persona not in PLANNERS or _depth > 2:
         return ""
     base = cwd
+    prev_base: Optional[str] = None
+    for script in shell_heredoc_scripts(command):  # bash <<EOF ... EOF runs its body
+        why = planner_bash_violation(persona, script, cwd, judge, _depth + 1)
+        if why:
+            return why
 
     def _abs(p: str) -> Optional[str]:
         q = os.path.expandvars(os.path.expanduser(p))
@@ -365,7 +476,7 @@ def planner_bash_violation(persona: str, command: str, cwd: str, judge: Callable
         return os.path.normpath(q if os.path.isabs(q) else os.path.join(base, q))
 
     def _check(cmd: str, p: str) -> str:
-        if p in ("/dev/null", "/dev/stdout", "/dev/stderr", "-") or p.startswith("/dev/fd/"):
+        if is_null_device(p):
             return ""
         ap = _abs(p)
         if ap is None:
@@ -384,9 +495,13 @@ def planner_bash_violation(persona: str, command: str, cwd: str, judge: Callable
         args = _strip_redirects(raw_args)
         pos = _non_flags(args)
         if cmd in ("cd", "pushd"):
+            if "-" in args:  # back to the previous directory: known only if this command changed it before
+                if prev_base is not None:
+                    base, prev_base = prev_base, base
+                continue
             target = _abs(pos[0]) if pos else os.path.expanduser("~")
             if target:
-                base = target
+                base, prev_base = target, base
             continue
         if cmd in _SHELLS or cmd == "eval":
             for a in args:
@@ -402,7 +517,13 @@ def planner_bash_violation(persona: str, command: str, cwd: str, judge: Callable
             targets = pos
         elif cmd in _PLANNER_LAST_ARG:
             t = _value_after(args, ("-t", "--target-directory"))
-            targets = [t] if t else pos[-1:] if len(pos) >= 2 else []
+            if t:  # a target directory: judge a file inside it (cp a thoughts/plans/)
+                targets = [os.path.join(t, "_")]
+            elif len(pos) >= 2:
+                last = pos[-1]
+                ap = _abs(last)
+                into_dir = last.endswith(("/", "\\")) or (ap is not None and os.path.isdir(ap))
+                targets = [os.path.join(last, "_") if into_dir else last]
         elif cmd in ("sed", "perl", "awk", "gawk", "ruby") and any(re.match(r"^-[A-Za-z]*i", f) or f.startswith("--in-place") for f in args if f.startswith("-")):
             files, skip, has_script_flag = [], False, False
             for a in args:
@@ -436,7 +557,7 @@ def planner_bash_violation(persona: str, command: str, cwd: str, judge: Callable
             gargs = git_args(args)
             gpos = _non_flags(gargs)
             sub = gpos[0] if gpos else ""
-            if sub in PLANNER_GIT_DENY:
+            if sub in PLANNER_GIT_DENY and not _read_only_git(sub, gpos, [a for a in gargs if a.startswith("-")]):
                 return f"'git {sub}' changes the working tree or history; implementers and the dispatcher do that"
             continue
         elif cmd in PKG_MANAGERS and pos and pos[0] in PKG_MUTATING:

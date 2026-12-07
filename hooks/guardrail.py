@@ -38,11 +38,12 @@ SECRET_BASENAME_PATTERNS = [
 ]
 ALLOWED_ENV_EXAMPLES = {".env.example", ".env.sample", ".env.template", ".env.test.example"}
 
+TERRAFORM_RX = r"\bterraform\s+(apply|destroy)\b"
 DEFAULT_FORBIDDEN_BASH = [
     (r"\bgit\s+reset\s+--hard\b", "'git reset --hard' is blocked to prevent destructive work loss."),
     (r"\brm\s+-rf\s+(/(\s|$)|~|\$HOME|\.\.?(\s|/|$)|src\b|tests?\b)", "Destructive 'rm -rf' on critical paths is blocked."),
     (r"\b(Remove-Item|ri|del|rd|rmdir)\b.*(-Recurse|/s).*(\bsrc\b|\btests?\b|[A-Za-z]:\\$)", "Destructive Windows recursive delete on critical paths is blocked."),
-    (r"\bterraform\s+(apply|destroy)\b", "Infrastructure mutation ('terraform apply/destroy') requires manual execution."),
+    (TERRAFORM_RX, "Infrastructure mutation ('terraform apply/destroy') requires manual execution."),
 ]
 
 SKIP_TEST_REGEX = re.compile(
@@ -161,7 +162,8 @@ def az_write_violation(command: str, _depth: int = 0, allow_delivery: bool = Fal
         if _az_is_write(words, args):
             return True
     # Fallback: `az` anywhere (after xargs, `then`, `{ }`, backticks, $( )...): judge the words that follow it up to the next separator.
-    for m in _AZ_ANYWHERE.finditer(command):
+    # Quoted literals of pure text consumers (grep "az ... add" docs, echo, git commit -m) are not commands.
+    for m in _AZ_ANYWHERE.finditer(_quoted_text_removed(command)):
         raw = [w.strip("'\"") for w in m.group(1).split()]
         words = [w for w in raw if not w.startswith("-")][:4]
         if allow_delivery and _az_delivery_ok(words, raw):
@@ -171,17 +173,45 @@ def az_write_violation(command: str, _depth: int = 0, allow_delivery: bool = Fal
     return False
 
 
+def _git_global_config(args: list[str]) -> list[str]:
+    """Config NAMES set by git's global options before the subcommand: `-c name=value`, `--config-env=name=ENV` and
+    `--config-env name=ENV`. Options after the subcommand (`git grep -c alias.x`) are not config."""
+    names: list[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-c", "--config-env") and i + 1 < len(args):
+            names.append(args[i + 1].split("=", 1)[0])
+            i += 2
+        elif a.startswith("--config-env="):
+            names.append(a[len("--config-env="):].split("=", 1)[0])
+            i += 1
+        elif a in ("-C", "--git-dir", "--work-tree", "--namespace", "--exec-path") and i + 1 < len(args):
+            i += 2
+        elif a.startswith("-"):
+            i += 1
+        else:
+            break  # the subcommand
+    return names
+
+
+# GIT_CONFIG_COUNT / GIT_CONFIG_KEY_<n>=alias.x (and GIT_CONFIG_PARAMETERS) define config, aliases included, from the env
+_GIT_ENV_ALIAS = re.compile(r"\bGIT_CONFIG_(?:KEY_\d+|PARAMETERS)\s*=\s*[\"']*[^\s;&|]*\balias\.", re.IGNORECASE)
+
+
 def push_violation(command: str, allow_feature: bool) -> str:
     """'' when `command` has no git push, or only pushes that `allow_feature` permits (explicit remote + feature-branch
     refspec, no force/delete/mirror/all/tags/no-verify). Otherwise the reason."""
+    if _GIT_ENV_ALIAS.search(command):
+        return "Git aliases defined through GIT_CONFIG_KEY_<n>/GIT_CONFIG_PARAMETERS are blocked; run the git command directly."
     parsed = 0
     for seg in persona_rules._segments(persona_rules._tokens(command)):
         cmd, args = persona_rules._first_command(seg)
         if cmd != "git":
             continue
-        inline_cfg = [args[i + 1] for i, a in enumerate(args[:-1]) if a == "-c"] + [a for a in args if a.startswith("--config-env")]
+        inline_cfg = _git_global_config(args)
         if any(c.lower().startswith("alias.") for c in inline_cfg):
-            return "Inline git aliases (git -c alias.x=...) are blocked; run the git command directly."
+            return "Inline git aliases (git -c alias.x=... / --config-env=alias.x=...) are blocked; run the git command directly."
         args = persona_rules.git_args(args)
         pos = persona_rules._non_flags(args)
         if pos[:1] == ["config"] and any(p.lower().startswith("alias.") for p in pos[1:]) and not ({"--get", "--list", "-l", "--get-all", "--get-regexp"} & set(args)):
@@ -213,19 +243,51 @@ def push_violation(command: str, allow_feature: bool) -> str:
     return ""
 
 
-# Rules judged on the command WITHOUT its quoted literals: `grep -n "<pattern>" docs/x.md` only searches text.
-# A quoted string that runs code ("$(...)", backticks, or the script of bash -c / sh -c / eval) is kept.
-_TEXT_ONLY_RULES = {DEFAULT_FORBIDDEN_BASH[3][0]}
+# Rules judged on the command WITHOUT the quoted literals of pure text consumers: `grep -n "<pattern>" docs/x.md` only
+# searches text. Quotes handed to anything else (ssh, python -c, node -e, bash -c, xargs, cmd /c, pwsh -Command ...) are
+# kept, and so is any quote containing $( ) or backticks or a command that pipes into an interpreter.
+_TEXT_ONLY_RULES = {TERRAFORM_RX}
 _QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
+_TEXT_CONSUMERS = {"grep", "egrep", "fgrep", "rg", "ag", "ack", "echo", "printf"}
+_GIT_TEXT_SUBCOMMANDS = {"commit", "log", "grep", "show", "tag"}
+_PIPED_TO_INTERPRETER = re.compile(
+    r"\|\s*(?:sudo\s+)?(?:bash|sh|zsh|dash|ksh|eval|source|xargs|python\d*(?:\.\d+)?|node|perl|ruby|php|pwsh|powershell|cmd|ssh)\b")
 
 
 def _quoted_text_removed(command: str) -> str:
-    def _keep(m: "re.Match[str]") -> str:
-        body = m.group(0)
-        before = command[:m.start()].rstrip()
-        runs_code = "$(" in body or "`" in body or re.search(r"(?:\b(?:bash|sh|zsh|dash)\s+(?:-\w+\s+)*-\w*c|\beval)$", before)
-        return body if runs_code else "''"
-    return _QUOTED.sub(_keep, command)
+    if _PIPED_TO_INTERPRETER.search(command):
+        return command
+    spans = [m.span() for m in _QUOTED.finditer(command)]
+    masked = list(command)
+    for st, en in spans:
+        masked[st:en] = "Q" * (en - st)
+    flat = "".join(masked)
+
+    def _consumer(st: int) -> bool:
+        head = flat[:st]
+        cut = max(head.rfind(sep) for sep in (";", "&", "|", "\n", "{", "}"))
+        paren = [i for i in range(len(head)) if head[i] == "(" and (i == 0 or head[i - 1] != "$")]  # subshell, not $( )
+        cut = max([cut, *paren])
+        words = head[cut + 1:].split()
+        while words and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=[^$`]*", words[0]):
+            words.pop(0)  # VAR=value prefix (never one holding a substitution)
+        if not words:
+            return False
+        cmd = os.path.basename(words[0])
+        if cmd in _TEXT_CONSUMERS:
+            return True
+        if cmd == "git":
+            rest = [w for w in words[1:] if not w.startswith("-")]
+            return bool(rest) and rest[0] in _GIT_TEXT_SUBCOMMANDS and not any(w in ("-c", "--config-env") or w.startswith("--config-env=") for w in words[1:])
+        return False
+
+    out, last = [], 0
+    for st, en in spans:
+        body = command[st:en]
+        keep = "$(" in body or "`" in body or not _consumer(st)
+        out.append(command[last:st] + (body if keep else "''"))
+        last = en
+    return "".join(out) + command[last:]
 
 
 def find_repo_root(start_dir: str) -> pathlib.Path:
@@ -360,8 +422,10 @@ def evaluate_tool_call(
     args: dict[str, Any],
     cwd: str,
     persona: str = "",
+    planner_shell: bool = False,
 ) -> Tuple[bool, str]:
-    """Returns (allowed: bool, reason_if_blocked: str)."""
+    """Returns (allowed: bool, reason_if_blocked: str). `planner_shell`: the persona is an in-process planner SUBAGENT
+    (from the hook's agent_type), so its shell writes follow the plan-file rule; the --opus lead keeps its shell."""
     t_lower = tool_name.lower()
     repo_root = find_repo_root(cwd or os.getcwd())
     tech_map = load_json_safe(repo_root / ".ai" / "context" / "TECH_MAP.json")
@@ -416,7 +480,7 @@ def evaluate_tool_call(
             why = persona_rules.bash_violation(active_persona, cmd, _as_rule_path)
             if why:
                 return False, f"GUARDRAIL BLOCKED: Persona '{active_persona}': {why}."
-        if active_persona in persona_rules.PLANNERS:
+        if planner_shell and active_persona in persona_rules.PLANNERS:
             def _judge(abs_path: str) -> Tuple[bool, str]:
                 if persona_rules._scratch_ok(abs_path):
                     return True, ""
@@ -602,13 +666,20 @@ def _is_failure_event(ev: dict[str, Any]) -> bool:
     return False
 
 
-def _is_disk_check(ev: dict[str, Any]) -> bool:
-    if ev.get("type") != "tool_use":
+LEAD_PERSONAS = {"squad-dispatcher", "architect-lead"}  # who runs the lead conversation (architect-lead in --opus mode)
+
+
+def _is_disk_check(ev: dict[str, Any], session_id: str = "") -> bool:
+    """A look at the disk BY THE LEAD in this conversation. A sibling worker's or a reviewer's `git status` does not
+    count: the lead has not seen its output."""
+    if ev.get("type") not in ("tool_use", "tool_done") or str(ev.get("from") or "") not in LEAD_PERSONAS:
+        return False
+    if not session_id or str(ev.get("session") or "") != session_id:
         return False
     head = str(ev.get("headline") or "")
     if head.startswith(("mcp__squad-orchestrator__wave_result", "mcp__squad-orchestrator__collect_review_bundle")):
         return True
-    return head.startswith(("Bash:", "run_command:")) and bool(_DISK_CHECK_RX.search(head))
+    return ev.get("type") == "tool_use" and head.startswith(("Bash:", "run_command:")) and bool(_DISK_CHECK_RX.search(head))
 
 
 def ask_user_reminder(session_id: str, now: Optional[float] = None, events: Optional[list[dict[str, Any]]] = None) -> str:
@@ -629,7 +700,7 @@ def ask_user_reminder(session_id: str, now: Optional[float] = None, events: Opti
     for ev in evs:
         sess = str(ev.get("session") or "")
         if session_id and sess and sess != session_id:
-            continue  # another lead's conversation (worker events carry no session and always count)
+            continue  # another lead's conversation (worker failures carry no session and always count; disk checks never do)
         try:
             ts = float(ev.get("ts") or 0)
         except (TypeError, ValueError):
@@ -641,7 +712,7 @@ def ask_user_reminder(session_id: str, now: Optional[float] = None, events: Opti
             pending[task] = ts
         elif _is_failure_event(ev):
             last_fail = max(last_fail, ts)
-        elif _is_disk_check(ev):
+        elif _is_disk_check(ev, session_id):
             last_check = max(last_check, ts)
     last_fail = max([last_fail, *pending.values()])
     if last_fail and last_fail > last_check and now - last_fail <= window:
@@ -673,6 +744,7 @@ def main() -> int:
         return 0
 
     cwd = payload.get("cwd") or os.getcwd()
+    from_subagent = False
     if _is_external_session(payload):  # nested non-squad Claude session: no persona rules, no squad telemetry
         os.environ.pop("SQUAD_ACTIVE_PERSONA", None)
     else:
@@ -681,6 +753,7 @@ def main() -> int:
         sub = str(payload.get("agent_type") or "").strip().lower()
         if sub in SQUAD_SUBAGENT_PERSONAS and os.environ.get("SQUAD_ACTIVE_PERSONA"):
             os.environ["SQUAD_ACTIVE_PERSONA"] = sub
+            from_subagent = True
         elif sub and sub != "squad-dispatcher":  # e.g. general-purpose subagents inherit the lead's env but not its delivery lane
             os.environ["SQUAD_DELIVERY_DENIED"] = "1"
 
@@ -689,7 +762,7 @@ def main() -> int:
         tc = payload["toolCall"]
         tool_name = tc.get("name", "")
         args = tc.get("args") or {}
-        allowed, reason = evaluate_tool_call(tool_name, args, cwd)
+        allowed, reason = evaluate_tool_call(tool_name, args, cwd, planner_shell=from_subagent)
         _emit_tool_event(tool_name, args, allowed, reason, cwd)
         if allowed:
             print(json.dumps({"decision": "allow"}))
@@ -706,7 +779,7 @@ def main() -> int:
         if note:
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": note}}))
         return 0
-    allowed, reason = evaluate_tool_call(tool_name, args, cwd)
+    allowed, reason = evaluate_tool_call(tool_name, args, cwd, planner_shell=from_subagent)
     # Newer Claude Code versions may include "agent_type" for sub-agent calls; absent => inherited persona.
     _emit_tool_event(tool_name, args, allowed, reason, cwd, str(payload.get("agent_type") or ""), str(payload.get("tool_use_id") or ""), str(payload.get("session_id") or ""), str(payload.get("agent_id") or ""))
     if not allowed:
