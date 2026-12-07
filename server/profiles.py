@@ -6,9 +6,12 @@ Why: MCP tool schemas and skill descriptions are re-read on EVERY turn. A SonarQ
 that only the reviewer/architect need should not sit in the lead's context, and should not exist at all outside
 the projects that use it. Claude Code supports this natively:
   * subagent `mcpServers` (inline) connect only while that subagent runs, never enter the lead's context
-  * subagent `skills` preload full skill text into that subagent only
-  * session `skillOverrides` hide the skill descriptions from the lead (`name-only` keeps preloading working,
-    `user-invocable-only` hides completely but cannot be preloaded)
+  * subagent `skills` preload full skill text into that subagent only (costly: a big skill set is re-read on every
+    turn of that agent, e.g. 13 sonar-* skills ~27k tokens on a reviewer that mostly checks plans)
+  * `jit_skills` (squad field): NOT preloaded; the agent gets a one-line pointer naming them and loads one with the
+    Skill tool only when the task needs it (progressive disclosure). Prefer this for large sets.
+  * session `skillOverrides` hide the skill descriptions from the lead (`name-only` keeps preloading and on-demand
+    loading by name working, `user-invocable-only` hides completely but cannot be preloaded)
 
 Config (user level, never committed): ~/.claude/squad-profiles.json  (override path with SQUAD_PROFILES)
 {
@@ -16,9 +19,10 @@ Config (user level, never committed): ~/.claude/squad-profiles.json  (override p
     {"name": "my-group",
      "match": ["~/work/my-group", "~/work/my-group/*"],
      "agents": {
-        "adversarial-reviewer": {"mcp": ["sonarqube"], "skills": ["sonar-*"]},
-        "architect-lead":       {"mcp": ["azure"],     "skills": ["azure-*", "microsoft-foundry"]}
-     }}
+        "adversarial-reviewer": {"mcp": ["sonarqube"], "jit_skills": ["sonar-*"]},
+        "devops-engineer":      {"mcp": ["azure"],     "jit_skills": ["azure-*"], "note": "Load an azure-* skill only for that service."}
+     },
+     "hide_from_lead": ["sonar-*", "azure-*"]}
   ]
 }
 MCP names resolve to server definitions in ~/.claude.json and in `.mcp.json` files AT OR ABOVE the folder named in
@@ -35,8 +39,9 @@ import pathlib
 from typing import Any
 
 HOME = pathlib.Path.home()
-PERSONAS = ("squad-dispatcher", "architect-lead", "oracle-architect", "adversarial-reviewer",
+PERSONAS = ("squad-dispatcher", "architect-lead", "oracle-architect", "adversarial-reviewer", "plan-checker",
             "researcher", "debugger", "browser-tester", "doc-writer", "devops-engineer")
+JIT_POINTER_MAX = 12  # names listed in the pointer line; the rest is summarised by count
 
 
 def config_path() -> pathlib.Path:
@@ -123,8 +128,23 @@ def _match(names: list[str], patterns: list[str]) -> list[str]:
     return out
 
 
+def jit_pointer(names: list[str], note: str = "") -> str:
+    """One line appended to an agent's prompt: which skills exist on demand (not preloaded) and when to load them."""
+    if not names and not note:
+        return ""
+    parts: list[str] = []
+    if names:
+        shown = ", ".join(f"`{n}`" for n in names[:JIT_POINTER_MAX])
+        more = f" and {len(names) - JIT_POINTER_MAX} more" if len(names) > JIT_POINTER_MAX else ""
+        parts.append(f"Skills on demand (not preloaded): {shown}{more}. Load one with the Skill tool only when the current task needs it; never for plan checks or read-only questions.")
+    if note:
+        parts.append(" ".join(str(note).split())[:300])
+    return "\n\n## Project skills\n" + " ".join(parts) + "\n"
+
+
 def resolve(cwd: str) -> dict[str, Any] | None:
-    """-> {"profile", "agents": {persona: {"mcpServers": [{name: cfg}], "skills": [..]}}, "skill_overrides": {..}}"""
+    """-> {"profile", "agents": {persona: {"mcpServers": [{name: cfg}], "skills": [..], "jit_skills": [..], "note": str}},
+    "skill_overrides": {..}}"""
     found = _load_profile_with_root(cwd)
     if not found:
         return None
@@ -152,8 +172,11 @@ def resolve(cwd: str) -> dict[str, Any] | None:
             entry.setdefault("type", "stdio" if "command" in entry else entry.get("type", "http"))
             mcps.append({name: entry})
         sk = _match(skills_here, list(spec.get("skills", [])))
+        jit = [n for n in _match(skills_here, list(spec.get("jit_skills", []))) if n not in sk]
         assigned.update(sk)
-        agents[persona] = {"mcpServers": mcps, "skills": sk}
+        assigned.update(jit)  # name-only for the lead: the owning agent can still load them by name
+        note = spec.get("note") if isinstance(spec.get("note"), str) else ""
+        agents[persona] = {"mcpServers": mcps, "skills": sk, "jit_skills": jit, "note": note}
     hide = _match(skills_here, list(prof.get("hide_from_lead", []))) if "hide_from_lead" in prof else []
     overrides: dict[str, str] = {}
     for n in assigned:
@@ -195,13 +218,14 @@ def build_agents_json(resolved: dict[str, Any], agents_dir: pathlib.Path) -> dic
     """Session-only agent definitions (override the installed ones) for the personas the profile touches."""
     out: dict[str, Any] = {}
     for persona, extra in resolved["agents"].items():
-        if not extra["mcpServers"] and not extra["skills"]:
+        jit, note = extra.get("jit_skills") or [], extra.get("note") or ""
+        if not extra["mcpServers"] and not extra["skills"] and not jit and not note:
             continue
         f = agents_dir / f"{persona}.md"
         if not f.is_file():
             continue
         meta = parse_agent_md(f)
-        d: dict[str, Any] = {"description": meta.get("description", persona), "prompt": meta["prompt"]}
+        d: dict[str, Any] = {"description": meta.get("description", persona), "prompt": meta["prompt"] + jit_pointer(jit, note)}
         if meta.get("model"):
             d["model"] = meta["model"]
         for fld in ("disallowedTools", "tools"):  # never weaken a persona: if a restriction cannot be parsed, skip the override
@@ -233,7 +257,8 @@ if __name__ == "__main__":  # python3 server/profiles.py [cwd]  -> show what thi
     else:
         print(f"Profile '{res['profile']}' for {cwd}")
         for persona, a in res["agents"].items():
-            print(f"  {persona}: mcp={[list(m)[0] for m in a['mcpServers']]} skills={len(a['skills'])} {a['skills'][:6]}{'...' if len(a['skills']) > 6 else ''}")
+            print(f"  {persona}: mcp={[list(m)[0] for m in a['mcpServers']]} preloaded skills={len(a['skills'])} {a['skills'][:6]}{'...' if len(a['skills']) > 6 else ''}"
+                  f" on-demand={len(a.get('jit_skills') or [])}")
         print(f"  hidden/name-only skills for the lead: {len(res['skill_overrides'])}")
         for w in res["warnings"]:
             print(f"  WARNING: {w}")

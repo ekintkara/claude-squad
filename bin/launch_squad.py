@@ -30,8 +30,13 @@ Cross-platform Inverted-Pyramid launcher & Git auto-syncer for claude-squad (Win
 5. Token & context control:
    - Squad sessions compact early (default window 500k, trigger at 40% -> compact at ~200k) instead of drifting toward 1M:
      `--ctx-window 300k` / SQUAD_CTX_WINDOW / SQUAD_COMPACT_PCT to tune, `--no-ctx-limit` to keep your global setting.
-   - `claude-squad --lean` (or SQUAD_LEAN=1): opt-in; drops ALL global plugins (skills, hooks, MCP) + bundled skills for
-     this session only (-22% first-turn context; bench: -46% tokens on 2 tiny Tier-0 tasks, same pass rate).
+   - Lean is the DEFAULT for squad sessions (opt out: `--full` / `--no-lean` / SQUAD_LEAN=0): drops global PLUGINS
+     (their skills, hooks, MCP, agents) + bundled skills for this session only (-22% first-turn context; bench: -46%
+     tokens on 2 tiny Tier-0 tasks, same pass rate). Hooks in ~/.claude/settings.json and user-level skills stay.
+   - Away summary ("while you were away" recap) is OFF for squad sessions (CLAUDE_CODE_ENABLE_AWAY_SUMMARY=0;
+     SQUAD_AWAY_SUMMARY=1 keeps it): each recap re-read the whole context while nothing happened.
+   - Hindsight per-prompt injection is trimmed for squad sessions only (HINDSIGHT_AUTO_INJECT=pages,
+     HINDSIGHT_PAGE_SEARCH_LIMIT=3; SQUAD_HINDSIGHT_FULL=1 keeps your settings). Memory capture is untouched.
    - Project profiles (~/.claude/squad-profiles.json, see templates/): per-agent MCP servers + skills for matching
      folders only (e.g. SonarQube only for the reviewer, Azure only for the oracle, only inside one project group).
      Inline subagent MCP never enters the lead's context. `--no-profile` / SQUAD_NO_PROFILE=1 disables;
@@ -392,6 +397,82 @@ def apply_context_limits(window_arg: str | None, disable: bool) -> None:
     os.environ["SQUAD_COMPACT_AT"] = str(window * pct // 100)
 
 
+AWAY_SUMMARY_ENV = "CLAUDE_CODE_ENABLE_AWAY_SUMMARY"  # Claude Code: "0"/"false" disables the away recap (verified in the CLI bundle)
+# Hindsight coding-agent hook knobs (read from env as the lowest layer; ~/.hindsight/coding-agent.json wins):
+#  - autoInject "pages": inject the top matching pages once instead of a "reflect" call that often times out (15 s)
+#    and then falls back to a page dump anyway;
+#  - pageSearchLimit 3: at most 3 pages in that one injection (default is larger).
+# Capture (Stop hook / retain) is not affected by either knob.
+SQUAD_HINDSIGHT_ENV = {"HINDSIGHT_AUTO_INJECT": "pages", "HINDSIGHT_PAGE_SEARCH_LIMIT": "3"}
+_HINDSIGHT_FILE_KEYS = {"HINDSIGHT_AUTO_INJECT": ("autoInject", "autoReflect"), "HINDSIGHT_PAGE_SEARCH_LIMIT": ("pageSearchLimit",)}
+
+
+def lean_enabled(env: dict | None = None) -> bool:
+    """Lean is the default for squad sessions; SQUAD_LEAN=0 (or --full / --no-lean) opts out."""
+    env = os.environ if env is None else env
+    return str(env.get("SQUAD_LEAN", "1")).strip().lower() not in ("0", "false", "no", "off")
+
+
+def _hindsight_config_keys(env: dict) -> set:
+    path = env.get("HINDSIGHT_CONFIG") or str(HOME / ".hindsight" / "coding-agent.json")
+    try:
+        data = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return set()
+    keys = set(data) if isinstance(data, dict) else set()
+    sub = data.get("harnesses") if isinstance(data, dict) else None  # per-harness layers also beat env
+    if isinstance(sub, dict):
+        for v in sub.values():
+            if isinstance(v, dict):
+                keys |= set(v)
+    return keys
+
+
+def apply_squad_session_env(env: dict) -> list[str]:
+    """Squad-only process env (never touches global settings). Returns human-readable notes for the start banner."""
+    notes: list[str] = []
+    if env.get("SQUAD_AWAY_SUMMARY") != "1":
+        env.setdefault(AWAY_SUMMARY_ENV, "0")
+        if env.get(AWAY_SUMMARY_ENV) == "0":
+            notes.append("away summary: off (SQUAD_AWAY_SUMMARY=1 keeps it)")
+    if env.get("SQUAD_HINDSIGHT_FULL") != "1":
+        file_keys = _hindsight_config_keys(env)
+        applied, shadowed = [], []
+        for k, v in SQUAD_HINDSIGHT_ENV.items():
+            if any(fk in file_keys for fk in _HINDSIGHT_FILE_KEYS[k]):
+                shadowed.append(k)  # the config file wins over env: say so instead of pretending
+                continue
+            env.setdefault(k, v)
+            applied.append(f"{k}={env[k]}")
+        if applied:
+            notes.append("hindsight injection trimmed: " + ", ".join(applied) + " (capture unchanged; SQUAD_HINDSIGHT_FULL=1 keeps yours)")
+        if shadowed:
+            notes.append("hindsight: your coding-agent.json sets " + ", ".join(shadowed) + "; squad trim not applied for it")
+    return notes
+
+
+def session_overlay(lean: bool, keep_compaction: bool, plugins: dict | None = None) -> dict:
+    """Settings overlay for this squad session only."""
+    overlay: dict = {}
+    if os.environ.get("SQUAD_AWAY_SUMMARY") != "1":
+        overlay["awaySummaryEnabled"] = False
+    if keep_compaction:
+        # Item/phase boundaries are reset points: the dispatcher writes state to disk and ends the turn; idle compaction
+        # then shrinks the context before the prompt cache expires (no cold 300k rebuild on the next wake-up).
+        overlay["autoCompactEnabled"] = True
+        overlay["idleCompaction"] = True
+    if lean:
+        overlay.update(lean_settings_dict() if plugins is None else {"enabledPlugins": plugins, "disableBundledSkills": True})
+    return overlay
+
+
+def lean_summary(overlay: dict) -> str:
+    dropped = sorted(overlay.get("enabledPlugins") or {})
+    plug = ", ".join(dropped) if dropped else "none enabled"
+    return ("lean (default; --full or SQUAD_LEAN=0 to opt out): OFF for this session: plugins [" + plug + "] and bundled skills. "
+            "KEPT: hooks in ~/.claude/settings.json (e.g. memory, guardrail, telemetry), user-level skills, squad MCP servers.")
+
+
 def lean_settings_dict() -> dict:
     """Settings overlay that drops the always-loaded plugin/bundled skill listings (--lean).
 
@@ -458,7 +539,8 @@ def apply_profile(no_profile: bool) -> tuple[list[str], dict]:
     if agents:
         args += ["--agents", json.dumps(agents, ensure_ascii=False)]
     summary = ", ".join(
-        f"{p}: {'+'.join(list(m)[0] for m in a['mcpServers']) or '-'}/{len(a['skills'])} skills" for p, a in resolved["agents"].items()
+        f"{p}: {'+'.join(list(m)[0] for m in a['mcpServers']) or '-'}/{len(a['skills'])} preloaded, {len(a.get('jit_skills') or [])} on-demand skills"
+        for p, a in resolved["agents"].items()
     )
     print(f"[claude-squad] profile '{resolved['profile']}' -> {summary} (loaded only by those agents)")
     for w in resolved["warnings"]:
@@ -531,7 +613,7 @@ def main() -> int:
     ctx_window_arg: str | None = None
     no_ctx_limit = False
     no_profile = False
-    lean = os.environ.get("SQUAD_LEAN") == "1"  # opt-in: --lean or SQUAD_LEAN=1 (see README for the evidence and caveats)
+    lean = lean_enabled()  # default on; --full / --no-lean / SQUAD_LEAN=0 opt out (see README for the evidence and caveats)
     skip_next = False
     ui_mode = "auto"  # auto: attach-or-start; open: also re-open the page; off: --no-ui
     forwarded: list[str] = []
@@ -591,6 +673,8 @@ def main() -> int:
 
     os.environ["SQUAD_ACTIVE_PERSONA"] = persona
     apply_context_limits(ctx_window_arg, no_ctx_limit)
+    for note in apply_squad_session_env(os.environ):
+        print(f"[claude-squad] {note}")
     # Hooks tell the squad session apart from nested Claude sessions (started by skills/scripts from its Bash tool) by
     # PROCESS identity, not session id (/clear, /resume change the id inside the same process): see hooks/session_scope.py.
     # On POSIX execv keeps this pid as the claude pid; register_this_session() also records it in sessions/<pid>.json.
@@ -614,10 +698,11 @@ def main() -> int:
             print(f"[claude-squad] note: your forwarded {flag} is passed after the squad one and can replace the profile/lean overlay")
     profile_args, profile_settings = apply_profile(no_profile)
     cmd.extend(profile_args)
-    merged: dict = {}
+    merged: dict = session_overlay(lean, keep_compaction=not no_ctx_limit)
     if lean:
-        merged.update(lean_settings_dict())
-        print("[claude-squad] lean mode: global plugins (skills, hooks, MCP, agents) and bundled skills are OFF for this session only")
+        print(f"[claude-squad] {lean_summary(merged)}")
+    if not no_ctx_limit:
+        print(f"[claude-squad] compaction: auto at ~{int(os.environ.get('SQUAD_COMPACT_AT', '0')) // 1000}k, idle compaction on (item boundaries end the turn, state lives in hand-off files)")
     merged.update(profile_settings)
     if merged:
         cmd.extend(["--settings", session_settings_path(merged)])

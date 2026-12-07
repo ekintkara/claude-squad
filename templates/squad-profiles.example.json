@@ -4,8 +4,16 @@
       "name": "example-project-group",
       "match": ["~/path/to/group", "~/path/to/group/*"],
       "agents": {
-        "adversarial-reviewer": {"mcp": ["sonarqube"], "skills": ["sonar-*"]},
-        "architect-lead": {"mcp": ["azure"], "skills": ["azure-*"]}
+        "adversarial-reviewer": {
+          "mcp": ["sonarqube"],
+          "jit_skills": ["sonar-*"],
+          "note": "Sonar skills are for code review of a diff only: load the one you need just in time."
+        },
+        "devops-engineer": {
+          "mcp": ["azure"],
+          "jit_skills": ["azure-*"],
+          "note": "Load an Azure skill only for the service the task touches."
+        }
       },
       "hide_from_lead": ["sonar-*", "azure-*"]
     }
