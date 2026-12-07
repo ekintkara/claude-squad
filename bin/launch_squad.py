@@ -19,6 +19,7 @@ Cross-platform Inverted-Pyramid launcher & Git auto-syncer for claude-squad (Win
    - `claude-squad --with-azure`       : Include `azure` MCP server in session
    - `claude-squad --all-mcps`         : Disable strict MCP filtering
    - `claude-squad --no-auto-update`   : Skip startup git update check
+   - `claude-squad --ask-permissions`  : Keep Claude Code's permission prompts (default: --dangerously-skip-permissions; guardrail hooks still apply)
 
 4. Squad Mission Control (ONE shared live dashboard for all sessions, 127.0.0.1 only, 0 LLM tokens):
    - `claude-squad`                    : Attaches to the running dashboard, or starts it (detached) + opens the browser if none runs.
@@ -535,6 +536,9 @@ def main() -> int:
     skip_next = False
     ui_mode = "auto"  # auto: attach-or-start; open: also re-open the page; off: --no-ui
     forwarded: list[str] = []
+    # Squad sessions run unattended: skip Claude Code's permission prompts by default. The squad guardrail hooks
+    # (hooks/guardrail.py) still run on every tool call and stay the hard limit. --ask-permissions or SQUAD_ASK_PERMISSIONS=1 opts out.
+    ask_permissions = os.environ.get("SQUAD_ASK_PERMISSIONS") == "1"
 
     for i, arg in enumerate(raw_args):
         if skip_next:
@@ -570,6 +574,8 @@ def main() -> int:
             ui_mode = "open"
         elif arg == "--no-ui":
             ui_mode = "off"
+        elif arg == "--ask-permissions":
+            ask_permissions = True
         else:
             forwarded.append(arg)
 
@@ -623,6 +629,11 @@ def main() -> int:
         cmd.extend(["--settings", session_settings_path(merged)])
 
     cmd.extend(forwarded)
+    if not ask_permissions and not any(
+        a in ("--dangerously-skip-permissions", "--permission-mode", "--allow-dangerously-skip-permissions") or a.startswith("--permission-mode=")
+        for a in forwarded
+    ):
+        cmd.append("--dangerously-skip-permissions")
 
     if os.name == "nt":
         return subprocess.call(cmd)

@@ -31,6 +31,7 @@ cd /path/to/project
 claude-squad            # Varsayılan: Sonnet Ön Kapı + 3 Kademeli Triyaj (Opus kotasını korur!)
 claude-squad --opus     # Opsiyonel: Doğrudan tam Opus 5.5 Mimar oturumu
 claude-squad --opusplan # Opsiyonel: Plan modunda Opus, yürütmede Sonnet
+claude-squad --ask-permissions # Opsiyonel: izin sorularını geri açar (varsayılan: --dangerously-skip-permissions; guardrail hook'ları yine de çalışır)
 ```
 
 ### İstek Geldiğinde Nasıl Karar Verir?
