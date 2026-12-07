@@ -382,8 +382,9 @@ def _idle_bucket(ev: dict[str, Any], p: dict[str, Any], last_lead: dict[tuple[st
     agent = ev.get("from") or ""
     ts = float(ev.get("ts") or 0)
     key = (norm_path(ev.get("repo_path", "")), str(ev.get("session") or ""), agent)
-    prev = last_lead.get(key) if agent in LEADS else None
-    if agent in LEADS:
+    lead = agent in LEADS and not p.get("agent_id")  # a lead running as a subagent (dispatcher -> @architect-lead) is real work
+    prev = last_lead.get(key) if lead else None
+    if lead:
         last_lead[key] = ts
     if p.get("idle") == "away_summary":
         return "away_summary"

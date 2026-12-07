@@ -91,9 +91,10 @@ def is_sub_rec(agent_id: str, rec: dict) -> bool:
 
 def _is_away_summary(payload: dict, persona: str) -> bool:
     """Claude Code's idle recap ("away summary", system/away_summary in the transcript) runs as a forked agent of the
-    lead's OWN agent type: a SubagentStop whose agent_type is the lead itself. Real delegations never have that type."""
+    lead's OWN agent type: a SubagentStop whose agent_type equals the active persona. Another lead type (the dispatcher
+    delegating to @architect-lead) is a real delegation, never idle."""
     sub = str(payload.get("agent_type") or "")
-    return payload.get("hook_event_name") == "SubagentStop" and bool(sub) and (sub == persona or sub in LEADS)
+    return payload.get("hook_event_name") == "SubagentStop" and bool(sub) and sub == persona
 
 
 def _work_hint(meta: dict) -> tuple[str, str]:

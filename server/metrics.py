@@ -279,7 +279,9 @@ def classify_reason(text: str, exit_code: Optional[int] = None, timed_out: bool 
         return "timeout"
     if re.search(r"quota|rate[ _-]?limit|resource_exhausted|\b429\b|too many requests", t):
         return "quota"
-    if re.search(r"\bauth|unauthori[sz]ed|\b401\b|\b403\b|refresh token|not logged in|login required|invalid api key", t):
+    if re.search(r"\bauth(?:entication|orization)?\b(?:\s+(?:failed|error|required))?|unauthori[sz]ed|forbidden"
+                 r"|\b(?:http|status|code|error)[ :=]*40[13]\b|\b40[13] (?:unauthori[sz]ed|forbidden)"
+                 r"|refresh token|not logged in|login required|invalid api key", t):
         return "auth"
     if "stall" in t:
         return "stalled"
@@ -435,13 +437,18 @@ def _turn_for_usage(con: sqlite3.Connection, repo_path: str, session: str, ts: f
     return con.execute(q + " ORDER BY end_ts DESC LIMIT 1", args).fetchone()
 
 
-def _open_run(con: sqlite3.Connection, repo_path: str, agent: str, kind: Optional[str] = None, key: str = "", ts: float = 0.0) -> Optional[sqlite3.Row]:
+def _open_run(con: sqlite3.Connection, repo_path: str, agent: str, kind: Optional[str] = None, key: str = "", ts: float = 0.0,
+              unkeyed: bool = False) -> Optional[sqlite3.Row]:
+    """Newest open run of `agent`. `key` restricts to that run_key; `unkeyed` restricts to runs started without a key
+    (legacy starts), so a fallback can never pick a keyed sibling."""
     q = "SELECT * FROM runs WHERE repo_path=? AND agent=? AND end_ts IS NULL AND start_ts>=?"
     args: list[Any] = [repo_path, agent, (ts or time.time()) - STALE_RUN_S]
     if kind:
         q += " AND kind=?"
         args.append(kind)
-    if key:
+    if unkeyed:
+        q += " AND IFNULL(run_key,'')=''"
+    elif key:
         q += " AND run_key=?"
         args.append(key)
     return con.execute(q + " ORDER BY start_ts DESC LIMIT 1", args).fetchone()
@@ -453,7 +460,7 @@ def _run_for_usage(con: sqlite3.Connection, repo_path: str, agent: str, key: str
                         (key, agent, ts + 1, ts - 3 * STALE_RUN_S)).fetchone()
         if r:
             return r
-    r = _open_run(con, repo_path, agent, None, key, ts) or (_open_run(con, repo_path, agent, None, "", ts) if key else None)
+    r = _open_run(con, repo_path, agent, None, key, ts) or (_open_run(con, repo_path, agent, None, "", ts, unkeyed=True) if key else None)
     if r:
         return r
     return con.execute("SELECT * FROM runs WHERE repo_path=? AND agent=? AND end_ts IS NOT NULL AND end_ts>=? ORDER BY end_ts DESC LIMIT 1",
@@ -532,7 +539,7 @@ def _reduce(con: sqlite3.Connection, ev: dict[str, Any]) -> Optional[dict[str, A
                 # type (parallel spawns): that closed a sibling as ok and left the real run orphaned.
                 run = _open_run(con, rp, frm, "agent", key, ts) or con.execute(
                     "SELECT * FROM runs WHERE kind='agent' AND run_key=? AND status IN ('orphaned','interrupted') ORDER BY start_ts DESC LIMIT 1",
-                    (key,)).fetchone()
+                    (key,)).fetchone() or _open_run(con, rp, frm, "agent", "", ts, unkeyed=True)  # start ingested without agent_id
             else:
                 run = _open_run(con, rp, frm, "agent", "", ts)
             if run:
@@ -556,7 +563,7 @@ def _reduce(con: sqlite3.Connection, ev: dict[str, Any]) -> Optional[dict[str, A
         run = _open_run(con, rp, frm, "worker", key, ts)
         if not run and not (key and con.execute("SELECT 1 FROM runs WHERE kind='worker' AND agent=? AND run_key=? AND start_ts>=?",
                                                  (frm, key, ts - STALE_RUN_S)).fetchone()):
-            run = _open_run(con, rp, frm, "worker", "", ts)  # unkeyed legacy start only: never close a sibling slice's run
+            run = _open_run(con, rp, frm, "worker", "", ts, unkeyed=True)  # unkeyed legacy start only: never close a sibling slice's run
         if run:
             status, reason = worker_outcome(ev)
             con.execute("UPDATE runs SET model=COALESCE(NULLIF(?,''),model) WHERE id=?", (ev.get("model") or "", run["id"]))
@@ -723,9 +730,9 @@ def _idle_reason(con: sqlite3.Connection, repo: str, agent: str, session: str, t
     if payload.get("idle") == "away_summary":
         return "away_summary"
     cw = int(payload.get("cw") or 0)
-    if agent not in LEADS or cw < COLD_CACHE_MIN_CW:  # usage records aggregate a Stop's calls, so cr may dominate
+    if agent not in LEADS or payload.get("agent_id") or cw < COLD_CACHE_MIN_CW:  # a lead running as a subagent is real work  # usage records aggregate a Stop's calls, so cr may dominate
         return ""
-    row = con.execute("SELECT MAX(ts) FROM usage WHERE repo=? AND agent=? AND session=? AND ts<? AND ts>=?",
+    row = con.execute("SELECT MAX(ts) FROM usage WHERE repo=? AND agent=? AND session=? AND IFNULL(run_key,'')=IFNULL(task,'') AND ts<? AND ts>=?",
                       (repo, agent, session, ts, ts - 86400)).fetchone()
     prev = row[0] if row else None
     return "cold_cache" if prev is not None and ts - float(prev) > cache_ttl_s() else ""
@@ -807,25 +814,23 @@ def prune(days: int) -> int:
 # --------------------------------------------------------------------------- item outcomes + history repair (CLI)
 def record_outcome(kind: str, item: str, phase: str = "", ok: Optional[int] = None, value: float = 0.0, detail: str = "",
                    first_push: bool = False, repo: str = "", agent: str = "", task: str = "") -> bool:
-    """Write one item-level outcome straight into the ledger (no detail-log row: the dashboard does not need it).
-    Returns False when the kind/item is invalid or the ledger is unavailable."""
+    """Record one item-level outcome as an `outcome` event through telemetry.emit_event, so it lands in the ledger AND in
+    the detail log (a ledger rebuilt from the logs keeps it). Returns False when the kind/item is invalid, telemetry is
+    disabled or the ledger did not take the row."""
     if not re.fullmatch(r"[a-z][a-z0-9_]{1,31}", kind or "") or not item_of("", item):
         return False
-    repo = repo or os.getcwd()
-    ev = {"ts": round(time.time(), 3), "type": "outcome", "from": agent or os.environ.get("SQUAD_ACTIVE_PERSONA") or "cli", "to": "",
-          "repo": os.path.basename(_norm(repo)), "repo_path": repo, "task": task, "session": "", "status": "info", "headline": kind,
-          "item": item, "phase": phase,
-          "payload": {"kind": kind, "ok": ok, "value": value, "detail": detail, "first_push": bool(first_push)}}
+    root = _repo_root(repo or os.getcwd()) or _norm(repo or os.getcwd())
+    sender = agent or os.environ.get("SQUAD_ACTIVE_PERSONA") or "cli"
+    since = time.time() - 1.0
     try:
+        import telemetry  # type: ignore
+
+        telemetry.emit_event("outcome", sender, "", repo=root, task_slug=task, status="info", headline=kind,
+                             payload={"kind": kind, "ok": ok, "value": value, "detail": _scrub(detail), "first_push": bool(first_push)},
+                             session="", item=item, phase=phase)
         con = connect()
         try:
-            con.execute("BEGIN IMMEDIATE")
-            _reduce(con, ev)
-            con.execute("COMMIT")
-            return True
-        except Exception:
-            con.execute("ROLLBACK")
-            return False
+            return con.execute("SELECT 1 FROM outcomes WHERE kind=? AND agent=? AND ts>=? LIMIT 1", (kind, sender, since)).fetchone() is not None
         finally:
             con.close()
     except Exception:
@@ -902,7 +907,8 @@ def recompute_history(events_dir: Optional[pathlib.Path] = None) -> dict[str, in
                 "UPDATE outcomes SET ok=?, reason=? WHERE kind=? AND agent=? AND task=? AND ABS(ts-?)<0.01 AND (IFNULL(ok,-1)<>? OR IFNULL(reason,'')<>?)",
                 (ok, reason, kind, ev.get("from") or "", ev.get("task") or "", ts, ok, reason)).rowcount
         last: dict[tuple, float] = {}
-        for r in con.execute(f"SELECT id, ts, repo, agent, session, tok_cw, reason FROM usage WHERE agent IN ({','.join('?' * len(LEADS))}) ORDER BY ts",
+        for r in con.execute(f"SELECT id, ts, repo, agent, session, tok_cw, reason FROM usage WHERE agent IN ({','.join('?' * len(LEADS))}) "
+                             "AND IFNULL(run_key,'')=IFNULL(task,'') ORDER BY ts",  # run_key differs from task only for subagent (agent_id) rows
                              LEADS).fetchall():
             key = (r["repo"], r["agent"], r["session"] or "")
             prev = last.get(key)

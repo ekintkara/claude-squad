@@ -44,8 +44,12 @@ def sh(cmd, cwd, env=None, timeout=900):
 
 
 def check_cmd(task: dict) -> list[str]:
-    """The task's check command; "{bench}" expands to this directory (rubrics live outside the scratch repo)."""
-    return [str(c).replace("{bench}", str(BENCH)) for c in task["check"]]
+    """The task's check command; "{bench}" expands to this directory (rubrics live outside the scratch repo). A leading
+    python3/python runs on this interpreter: on Windows "python3" is often missing or the Store stub."""
+    cmd = [str(c).replace("{bench}", str(BENCH)) for c in task["check"]]
+    if cmd and cmd[0] in ("python3", "python"):
+        cmd[0] = sys.executable
+    return cmd
 
 
 def load_tasks(ids=None, tiers=None, include_workers: bool = False) -> list[dict]:
