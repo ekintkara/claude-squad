@@ -5,18 +5,20 @@ Session and dashboard lifecycle helpers for claude-squad (stdlib only; Windows, 
   * Session registry liveness: a record in ~/.claude/squad-telemetry/sessions/<pid>.json is alive only when the pid
     exists AND (when both are known) the process start time matches the one stored at registration, so a recycled pid
     never keeps a dead session "alive".
-  * Closing sessions: only pids that are in the registry, verified alive and whose command looks like claude or
-    launch_squad are ever terminated.
+  * Closing sessions: only pids that are in the registry, verified alive (start time match) and whose executable is
+    claude (or an interpreter running launch_squad.py / the claude-code CLI) are ever terminated. Records without a
+    start time (older launchers) are refused unless --force is given.
   * Stopping dashboards: finds every server/ui_server.py of THIS checkout (any port) and stops it.
 
 CLI (used by `claude-squad --sessions | --close <pid|all> [--yes] | --ui-stop`):
   python3 server/lifecycle.py sessions
-  python3 server/lifecycle.py close <pid|all> [--yes]
+  python3 server/lifecycle.py close <pid|all> [--yes] [--force]
   python3 server/lifecycle.py ui-stop
 """
 
 from __future__ import annotations
 
+import calendar
 import json
 import os
 import pathlib
@@ -32,8 +34,12 @@ UI_SCRIPT = SERVER_DIR / "ui_server.py"
 sys.path.insert(0, str(SERVER_DIR))
 import telemetry  # noqa: E402
 
-SESSION_CMD_RE = re.compile(r"(?i)(?:^|[\\/\s])(?:claude(?:\.exe|\.cmd|\.js)?|launch_squad\.py)(?:\s|$)|claude-code|launch_squad")
-_C_ENV = dict(os.environ, LC_ALL="C", LANG="C")
+_CLAUDE_EXES = {"claude", "claude.exe", "claude.cmd"}
+_SESSION_SCRIPTS = {"launch_squad.py", "claude", "claude.cmd"}
+# TZ is pinned so `ps -o lstart=` (local time on macOS) gives the same text whatever TZ / DST the caller runs under.
+_C_ENV = dict(os.environ, LC_ALL="C", LANG="C", TZ="UTC0")
+_START_CACHE: dict[int, tuple[float, str | None]] = {}
+_START_CACHE_TTL = 2.0   # every /api/sessions poll checks each record; avoid one `ps` per record per poll
 
 
 def _run(cmd: list[str], timeout: float = 5.0) -> str:
@@ -45,18 +51,33 @@ def _run(cmd: list[str], timeout: float = 5.0) -> str:
     return out.stdout if out.returncode == 0 else ""
 
 
+def _k32():
+    """kernel32 with explicit prototypes (64-bit HANDLEs must not be truncated to c_int)."""
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    return k32
+
+
 def pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     if os.name == "nt":
         try:
             import ctypes
+            from ctypes import wintypes
 
-            k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            k32 = _k32()
             h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
             if not h:
                 return False
-            code = ctypes.c_ulong()
+            code = wintypes.DWORD()
             ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
             k32.CloseHandle(h)
             return bool(ok) and code.value == 259  # STILL_ACTIVE
@@ -74,15 +95,36 @@ def pid_alive(pid: int) -> bool:
 
 
 def proc_start_time(pid: int) -> str | None:
-    """Opaque, stable identifier of when `pid` started (None when unknown). Survives execv on POSIX."""
+    """Opaque, stable identifier of when `pid` started (None when unknown). Survives execv on POSIX and does not
+    depend on the caller's TZ / locale. Cached for a couple of seconds per pid."""
     if pid <= 0:
         return None
+    now = time.monotonic()
+    hit = _START_CACHE.get(pid)
+    if hit and now - hit[0] < _START_CACHE_TTL:
+        return hit[1]
+    val = _proc_start_time(pid)
+    if len(_START_CACHE) > 512:
+        _START_CACHE.clear()
+    _START_CACHE[pid] = (now, val)
+    return val
+
+
+def _lstart_epoch(text: str) -> str:
+    """`ps -o lstart=` text (rendered in UTC via _C_ENV) -> epoch seconds; the raw text when it cannot be parsed."""
+    try:
+        return str(calendar.timegm(time.strptime(text, "%a %b %d %H:%M:%S %Y")))
+    except (ValueError, OverflowError):
+        return text
+
+
+def _proc_start_time(pid: int) -> str | None:
     if os.name == "nt":
         try:
             import ctypes
             from ctypes import wintypes
 
-            k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            k32 = _k32()
             h = k32.OpenProcess(0x1000, False, pid)
             if not h:
                 return None
@@ -103,7 +145,7 @@ def proc_start_time(pid: int) -> str | None:
         except (OSError, IndexError):
             pass
     out = " ".join(_run(["ps", "-o", "lstart=", "-p", str(pid)]).split())
-    return ("ps:" + out) if out else None
+    return ("ps:" + _lstart_epoch(out)) if out else None
 
 
 def proc_command(pid: int) -> str:
@@ -120,6 +162,59 @@ def proc_command(pid: int) -> str:
         except OSError:
             pass
     return _run(["ps", "-o", "command=", "-p", str(pid)]).strip()
+
+
+def _split_cmdline(cmd: str) -> list[str]:
+    """Best-effort argv from a Windows/POSIX command line string (quotes respected, no escapes)."""
+    return [a.strip("\"'") for a in re.findall(r'"[^"]*"|\'[^\']*\'|\S+', cmd or "")]
+
+
+def proc_argv(pid: int) -> list[str]:
+    """argv of `pid` ([] when unknown). The executable path may contain spaces (macOS app bundles)."""
+    if pid <= 0:
+        return []
+    cmdline = pathlib.Path(f"/proc/{pid}/cmdline")
+    if os.name != "nt" and cmdline.is_file():
+        try:
+            return [a.decode("utf-8", "replace") for a in cmdline.read_bytes().split(b"\x00") if a]
+        except OSError:
+            pass
+    cmd = proc_command(pid)
+    if not cmd:
+        return []
+    if os.name != "nt":
+        exe = _run(["ps", "-o", "comm=", "-p", str(pid)]).strip()
+        if exe and cmd.startswith(exe) and (len(cmd) == len(exe) or cmd[len(exe)].isspace()):
+            return [exe] + cmd[len(exe):].split()
+    return _split_cmdline(cmd)
+
+
+def _base(path: str) -> str:
+    return re.split(r"[\\/]", path.strip("\"'"))[-1].lower()
+
+
+def argv_looks_like_session(argv: list[str]) -> bool:
+    """True only for the claude executable itself, or an interpreter (python/node/bun) whose script is
+    launch_squad.py or the claude-code CLI. Substring matches anywhere in the command line do not count."""
+    if not argv:
+        return False
+    exe = _base(argv[0])
+    if exe in _CLAUDE_EXES:
+        return True
+    stem = exe[:-4] if exe.endswith(".exe") else exe
+    if not (stem.startswith("python") or stem in ("py", "pythonw", "node", "bun")):
+        return False
+    script = next((a for a in argv[1:] if not a.startswith("-")), "")
+    if not script:
+        return False
+    if _base(script) in _SESSION_SCRIPTS:
+        return True
+    norm = script.replace("\\", "/").lower()
+    return norm.endswith("@anthropic-ai/claude-code/cli.js")
+
+
+def command_looks_like_session(cmd: str) -> bool:
+    return argv_looks_like_session(_split_cmdline(cmd))
 
 
 def record_alive(rec: dict) -> bool:
@@ -171,10 +266,6 @@ def prune_dead_sessions() -> int:
         return 0
 
 
-def command_looks_like_session(cmd: str) -> bool:
-    return bool(cmd) and bool(SESSION_CMD_RE.search(cmd))
-
-
 def _terminate(pid: int) -> bool:
     if os.name == "nt":
         try:
@@ -192,8 +283,9 @@ def _terminate(pid: int) -> bool:
         return False
 
 
-def close_session(pid: int, *, terminate=_terminate) -> tuple[bool, str]:
-    """Terminates a registered, verified claude-squad session. Never touches a pid that is not in the registry."""
+def close_session(pid: int, *, terminate=_terminate, force: bool = False, argv_of=None) -> tuple[bool, str]:
+    """Terminates a registered, verified claude-squad session. Never touches a pid that is not in the registry.
+    A record without a start time cannot be told apart from a recycled pid: refused unless `force`."""
     try:
         pid = int(pid)
     except (TypeError, ValueError):
@@ -213,9 +305,12 @@ def close_session(pid: int, *, terminate=_terminate) -> tuple[bool, str]:
         except OSError:
             pass
         return False, "session is no longer running"
-    if rec.get("start_time") and proc_start_time(pid) != rec.get("start_time"):
+    if not rec.get("start_time"):
+        if not force:
+            return False, "record has no start time (older launcher); cannot verify the pid - refusing (use --force)"
+    elif proc_start_time(pid) != rec.get("start_time"):
         return False, "cannot verify the process start time; refusing"
-    if not command_looks_like_session(proc_command(pid)):
+    if not argv_looks_like_session((argv_of or proc_argv)(pid)):
         return False, "process does not look like a claude-squad session; refusing"
     if not terminate(pid):
         return False, "could not terminate the process"
@@ -327,13 +422,17 @@ def _http(method: str, port: int, path: str, token: str = "", timeout: float = 2
         return int(code or 0), b""
 
 
-def request_shutdown(port: int) -> bool:
+def request_shutdown(port: int, pid: int = 0) -> bool:
+    """POSTs /api/shutdown only when the server answering on `port` reports `pid` (never stops another dashboard)."""
     code, body = _http("GET", port, "/api/token")
     if code != 200:
         return False
     try:
-        token = json.loads(body.decode("utf-8")).get("token", "")
+        info = json.loads(body.decode("utf-8"))
+        token = info.get("token", "")
     except Exception:
+        return False
+    if pid and int(info.get("pid", 0) or 0) != int(pid):
         return False
     code, _ = _http("POST", port, "/api/shutdown", token)
     return code == 200
@@ -344,7 +443,7 @@ def stop_ui_servers(servers: list[dict] | None = None, *, shutdown=request_shutd
     """Stops each server gracefully (shutdown endpoint), else terminates it. Returns [{pid, port, how}]."""
     done: list[dict] = []
     for s in (find_ui_servers() if servers is None else servers):
-        how = "shutdown" if shutdown(s["port"]) else ""
+        how = "shutdown" if shutdown(s["port"], s["pid"]) else ""
         deadline = time.time() + wait
         while how and alive(s["pid"]) and time.time() < deadline:
             time.sleep(0.1)
@@ -374,7 +473,7 @@ def cli_sessions() -> int:
     return 0
 
 
-def cli_close(target: str, yes: bool) -> int:
+def cli_close(target: str, yes: bool, force: bool = False) -> int:
     if target == "all":
         rows = read_sessions()
         if not rows:
@@ -387,13 +486,13 @@ def cli_close(target: str, yes: bool) -> int:
         pids = [int(r["pid"]) for r in rows]
     else:
         if not target.isdigit():
-            print("Usage: claude-squad --close <pid|all> [--yes]")
+            print("Usage: claude-squad --close <pid|all> [--yes] [--force]")
             return 2
         print("WARNING: unsaved work in that session is lost.")
         pids = [int(target)]
     rc = 0
     for pid in pids:
-        ok, msg = close_session(pid)
+        ok, msg = close_session(pid, force=force)
         print(("closed: " if ok else "refused: ") + f"{pid} - {msg}")
         rc = rc if ok else 1
     return rc
@@ -419,9 +518,9 @@ def main(argv: list[str]) -> int:
     if cmd == "close":
         targets = [a for a in rest if not a.startswith("-")]
         if not targets:
-            print("Usage: claude-squad --close <pid|all> [--yes]")
+            print("Usage: claude-squad --close <pid|all> [--yes] [--force]")
             return 2
-        return cli_close(targets[0], "--yes" in rest or "-y" in rest)
+        return cli_close(targets[0], "--yes" in rest or "-y" in rest, "--force" in rest)
     if cmd == "ui-stop":
         return cli_ui_stop()
     print(__doc__)

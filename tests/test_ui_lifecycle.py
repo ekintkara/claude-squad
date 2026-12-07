@@ -4,6 +4,7 @@
 import http.client
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -25,6 +26,16 @@ import lifecycle  # noqa: E402
 import ui_server  # noqa: E402
 
 SLEEP_CODE = "import time; time.sleep(120)"
+
+
+def tearDownModule():
+    shutil.rmtree(_TMP, ignore_errors=True)
+
+
+def tmpdir(tc: unittest.TestCase, prefix: str) -> Path:
+    d = Path(tempfile.mkdtemp(prefix=prefix))
+    tc.addCleanup(shutil.rmtree, d, True)
+    return d
 
 
 def free_port() -> int:
@@ -57,7 +68,7 @@ class Sleeper:
 
 class RegistryBase(unittest.TestCase):
     def setUp(self):
-        self.sdir = Path(tempfile.mkdtemp(prefix="squad-sessions-"))
+        self.sdir = tmpdir(self, "squad-sessions-")
         self._orig = telemetry.SESSIONS_DIR
         telemetry.SESSIONS_DIR = self.sdir
         self.addCleanup(setattr, telemetry, "SESSIONS_DIR", self._orig)
@@ -102,6 +113,15 @@ class RegistryLiveness(RegistryBase):
         self.assertEqual(lifecycle.read_sessions(), [])
         self.assertEqual(list(self.sdir.glob("*.json")), [])
 
+    def test_start_time_independent_of_tz(self):
+        """Registered under one TZ, checked under another (DST change, launchd/cron env): must still match."""
+        code = f"import sys; sys.path.insert(0, {str(ROOT / 'server')!r}); import lifecycle; print(lifecycle.proc_start_time({os.getpid()}))"
+        seen = set()
+        for tz in ("UTC", "Asia/Tokyo", "America/New_York", "Europe/Istanbul"):
+            out = subprocess.run([sys.executable, "-c", code], env=dict(os.environ, TZ=tz), capture_output=True, text=True, timeout=30)
+            seen.add(out.stdout.strip())
+        self.assertEqual(seen, {lifecycle.proc_start_time(os.getpid())})
+
     def test_ui_server_uses_verified_liveness(self):
         s = Sleeper(self)
         self.register(s.pid, start_time="proc:1")
@@ -126,6 +146,33 @@ class CloseSession(RegistryBase):
         self.assertIn("does not look like", msg)
         self.assertIsNone(s.p.poll())
 
+    def test_refuses_record_without_start_time_unless_forced(self):
+        d = tmpdir(self, "squad-fake-launcher-")
+        script = d / "launch_squad.py"
+        script.write_text(SLEEP_CODE + "\n", encoding="utf-8")
+        s = Sleeper(self, script)
+        f = self.register(s.pid, start_time=None)   # older launcher: pid-only, could be a recycled pid
+        ok, msg = lifecycle.close_session(s.pid)
+        self.assertFalse(ok)
+        self.assertIn("no start time", msg)
+        self.assertIsNone(s.p.poll())
+        ok, msg = lifecycle.close_session(s.pid, force=True)
+        self.assertTrue(ok, msg)
+        s.p.wait(timeout=10)
+        self.assertFalse(f.exists())
+
+    def test_session_command_match_is_strict(self):
+        yes = [["claude", "--resume"], ["/opt/x/claude.app/Contents/MacOS/claude", "-p"], ["C:\\Tools\\claude.exe"],
+               ["/usr/bin/python3", "-u", "/a/bin/launch_squad.py"], ["node", "/n/@anthropic-ai/claude-code/cli.js"],
+               ["node.exe", "C:\\npm\\claude.cmd"]]
+        no = [["node", "/x/claude-code-router/cli.js"], ["vim", "launch_squad_notes.txt"], ["vim", "/x/claude"],
+              ["/usr/bin/python3", "-c", "launch_squad"], ["bash", "-c", "claude"], []]
+        for argv in yes:
+            self.assertTrue(lifecycle.argv_looks_like_session(argv), argv)
+        for argv in no:
+            self.assertFalse(lifecycle.argv_looks_like_session(argv), argv)
+        self.assertFalse(lifecycle.command_looks_like_session("node /x/claude-code-router/cli.js"))
+
     def test_refuses_start_time_mismatch(self):
         killed = []
         s = Sleeper(self)
@@ -136,7 +183,7 @@ class CloseSession(RegistryBase):
         self.assertIsNone(s.p.poll())
 
     def test_closes_verified_session(self):
-        d = Path(tempfile.mkdtemp(prefix="squad-fake-launcher-"))
+        d = tmpdir(self, "squad-fake-launcher-")
         script = d / "launch_squad.py"
         script.write_text(SLEEP_CODE + "\n", encoding="utf-8")
         s = Sleeper(self, script)
@@ -147,7 +194,7 @@ class CloseSession(RegistryBase):
         self.assertFalse(f.exists())
 
     def test_cli_close_all_requires_yes(self):
-        d = Path(tempfile.mkdtemp(prefix="squad-fake-launcher-"))
+        d = tmpdir(self, "squad-fake-launcher-")
         script = d / "launch_squad.py"
         script.write_text(SLEEP_CODE + "\n", encoding="utf-8")
         s = Sleeper(self, script)
@@ -215,6 +262,13 @@ class TokenControls(RegistryBase):
         self.assertTrue(json.loads(body)["ok"])
         self.thread.join(5)
         self.assertFalse(self.thread.is_alive(), "serve_forever must return after /api/shutdown")
+
+    def test_request_shutdown_checks_server_pid(self):
+        self.assertFalse(lifecycle.request_shutdown(self.port, os.getpid() + 999999))   # another dashboard on that port
+        self.assertTrue(self.thread.is_alive())
+        self.assertTrue(lifecycle.request_shutdown(self.port, os.getpid()))
+        self.thread.join(5)
+        self.assertFalse(self.thread.is_alive())
 
     def test_probe_is_not_a_client(self):
         ui_server.CLIENTS.last = 0.0
@@ -333,6 +387,8 @@ class OpenIfNoClient(unittest.TestCase):
         self.assertIn("--open-if-no-client", launch_squad.ui_start_cmd(False))
         self.assertIn("--exit-when-idle", launch_squad.ui_start_cmd(False))
         self.assertNotIn("--open-if-no-client", launch_squad.ui_start_cmd(True))   # --ui opens the page itself
+        cmd = launch_squad.ui_start_cmd(False)
+        self.assertEqual(int(cmd[cmd.index("--port") + 1]), launch_squad.ui_port())   # --ui-stop reads the real port
 
 
 class UiStop(unittest.TestCase):
@@ -352,7 +408,7 @@ class UiStop(unittest.TestCase):
 
     def test_stop_falls_back_to_terminate(self):
         terminated, alive = [], {7: True}
-        out = lifecycle.stop_ui_servers([{"pid": 7, "port": 1, "cmd": ""}], shutdown=lambda port: False,
+        out = lifecycle.stop_ui_servers([{"pid": 7, "port": 1, "cmd": ""}], shutdown=lambda port, pid: False,
                                         terminate=lambda pid: terminated.append(pid) or True, alive=lambda pid: alive[pid], wait=0)
         self.assertEqual(terminated, [7])
         self.assertEqual(out[0]["how"], "terminated")

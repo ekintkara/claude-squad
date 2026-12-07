@@ -314,13 +314,16 @@ def ui_running() -> bool:
 
 
 def ui_server_cmd(open_browser: bool) -> list[str]:
-    cmd = [get_python_bin(), str(ORCH_ROOT / "server" / "ui_server.py")]
+    # --port is always explicit so `--ui-stop` reads the real port from the command line (not its own env).
+    cmd = [get_python_bin(), str(ORCH_ROOT / "server" / "ui_server.py"), "--port", str(ui_port())]
     if not open_browser:
         cmd.append("--no-open")
     return cmd
 
 
-UI_OPEN_IF_NO_CLIENT_SEC = 5   # an already open dashboard tab reconnects (polls every <= 3 s) within this window
+# An already open dashboard tab reconnects (polls every <= 3 s, SSE retry 2 s) within this window. Generous because
+# browsers throttle timers in long-hidden tabs; the native EventSource reconnect usually still lands in time.
+UI_OPEN_IF_NO_CLIENT_SEC = 10
 
 
 def ui_start_cmd(force_open: bool) -> list[str]:

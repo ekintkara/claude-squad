@@ -9,7 +9,7 @@ Squad Mission Control: zero-dependency, local-only (127.0.0.1) live dashboard se
   GET /api/providers   -> worker provider health (glm / gemini / claude) incl. cooldowns
   GET /api/usage?session=&task= -> token usage report (totals, by provider/model/agent/task, context gauges)
   GET /api/sessions    -> live claude-squad sessions (one per terminal / project)
-  GET /api/token       -> per-server random token required by the POST controls below (same-origin only)
+  GET /api/token       -> {token, pid}: per-server random token required by the POST controls below (same-origin only)
   POST /api/sessions/close {pid} -> terminate a registered, verified claude-squad session   (X-Squad-Token)
   POST /api/shutdown   -> stop this dashboard                                               (X-Squad-Token)
   GET /api/worker-chat?repo_path=&task=&tail= -> normalized worker chat transcript parsed from slice logs (JSON)
@@ -226,7 +226,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/token":
-            self._json(200, {"token": TOKEN})
+            self._json(200, {"token": TOKEN, "pid": os.getpid()})   # pid lets `--ui-stop` verify the server it stops
             return
 
         if parsed.path == "/api/sessions":
