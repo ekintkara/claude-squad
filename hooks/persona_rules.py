@@ -150,6 +150,7 @@ def _tokens(command: str) -> list[str]:
     try:
         lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
         lex.whitespace_split = False
+        lex.wordchars += ":+@%,^"  # refspecs (HEAD:feature/x, +feature/x) and user@host must stay one token
         return list(lex)
     except ValueError:
         return cmd.split()
@@ -192,6 +193,22 @@ def _first_command(seg: list[str]) -> tuple[str, list[str]]:
     return os.path.basename(seg[i]), seg[i + 1:]
 
 
+def git_args(args: list[str]) -> list[str]:
+    """`args` of a git call without git's global options (-C <dir>, -c k=v, --git-dir ...), so the subcommand comes first."""
+    out: list[str] = []
+    i = 0
+    while i < len(args):
+        if args[i] in ("-C", "-c", "--git-dir", "--work-tree", "--namespace") and i + 1 < len(args):
+            i += 2
+            continue
+        if args[i].startswith(("--git-dir=", "--work-tree=", "--namespace=")):
+            i += 1
+            continue
+        out.append(args[i])
+        i += 1
+    return out
+
+
 def _non_flags(args: list[str]) -> list[str]:
     return [a for a in args if not a.startswith("-")]
 
@@ -216,17 +233,7 @@ def bash_violation(persona: str, command: str, resolve: Optional[Callable[[str],
         if not cmd:
             continue
         if cmd == "git":  # skip git's global options so `git -C . commit` is judged like `git commit`
-            _a, _i = [], 0
-            while _i < len(args):
-                if args[_i] in ("-C", "-c", "--git-dir", "--work-tree", "--namespace") and _i + 1 < len(args):
-                    _i += 2
-                    continue
-                if args[_i].startswith(("--git-dir=", "--work-tree=", "--namespace=")):
-                    _i += 1
-                    continue
-                _a.append(args[_i])
-                _i += 1
-            args = _a
+            args = git_args(args)
         flags = [a for a in args if a.startswith("-")]
         pos = _non_flags(args)
         sub = pos[0] if pos else ""

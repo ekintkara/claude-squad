@@ -64,42 +64,118 @@ BACKEND_EXTENSIONS_BLOCKED_FOR_UI = {
 }
 
 
-AZ_WRITE_VERBS = {"delete", "create", "update", "set", "purge"}
+AZ_WRITE_VERBS = {"delete", "create", "update", "set", "purge", "set-vote"}
 AZ_READ_VERBS = {"show", "list", "get-access-token"}
 _SHELL_WRAPPERS = {"bash", "sh", "zsh", "dash", "eval"}
 
+# Delivery lane: only these personas may push feature branches, open/update PRs and re-run pipelines.
+DELIVERY_PERSONAS = {"squad-dispatcher"}
+FEATURE_BRANCH_RE = re.compile(r"^(?:refs/heads/)?(?:feature|feat|bugfix|fix|chore|task|squad)/[\w.\-/]+$")
+_PR_UNSAFE_FLAGS = ("--auto-complete", "--bypass-policy", "--bypass-policy-reason", "--delete-source-branch", "--squash",
+                    "--merge-commit-message", "--transition-work-items", "--status")
+_PUSH_UNSAFE_FLAGS = {"--force", "--delete", "--all", "--mirror", "--tags", "--prune", "--no-verify", "--follow-tags"}
 
 _AZ_ANYWHERE = re.compile(r"(?<![\w./-])az(?:\.cmd|\.exe)?[ \t]+([^;&|`)}\n]*)")
 
 
-def az_write_violation(command: str, _depth: int = 0) -> bool:
+def _az_delivery_ok(words: list[str], raw: list[str]) -> bool:
+    """`az repos pr create|update` and `az pipelines run` on a feature branch, without merge/approve/bypass switches."""
+    flags = [r.split("=", 1)[0] for r in raw if r.startswith("-")]
+    values = {}
+    for i, r in enumerate(raw):
+        if r.startswith("--") and "=" in r:
+            values[r.split("=", 1)[0]] = r.split("=", 1)[1]
+        elif r.startswith("--") and i + 1 < len(raw) and not raw[i + 1].startswith("-"):
+            values[r] = raw[i + 1]
+    if words[:3] in (["repos", "pr", "create"], ["repos", "pr", "update"]):
+        if any(f in _PR_UNSAFE_FLAGS for f in flags):
+            return False
+        src = values.get("--source-branch")
+        return src is None or bool(FEATURE_BRANCH_RE.match(src.strip("'\"")))
+    if words[:2] == ["pipelines", "run"] or words[:3] == ["pipelines", "build", "queue"]:
+        br = (values.get("--branch") or "").strip("'\"")
+        return bool(FEATURE_BRANCH_RE.match(br) or re.match(r"^refs/pull/\d+/(?:merge|head)$", br))  # a branch is mandatory: default = main
+    return False
+
+
+def _az_triggers_pipeline(words: list[str]) -> bool:
+    """Starting a pipeline is a write ('run' is not in AZ_WRITE_VERBS); only the delivery lane may, and only on a feature branch."""
+    return words[:2] == ["pipelines", "run"] or words[:3] == ["pipelines", "build", "queue"]
+
+
+def az_write_violation(command: str, _depth: int = 0, allow_delivery: bool = False) -> bool:
     """True when some shell segment of `command` is an `az` call whose subcommand words (first non-flag tokens)
     contain a write verb before any read verb. Judged per segment so text elsewhere in the line (sed s/=x/=set/) cannot
-    trigger a false positive."""
+    trigger a false positive. `allow_delivery` lets PR create/update and feature-branch pipeline runs through."""
     if _depth > 2:
         return False
     for seg in persona_rules._segments(persona_rules._tokens(command)):
         cmd, args = persona_rules._first_command(seg)
         if cmd in _SHELL_WRAPPERS:
-            if any(az_write_violation(a, _depth + 1) for a in args if not a.startswith("-") and "az" in a):
+            if any(az_write_violation(a, _depth + 1, allow_delivery) for a in args if not a.startswith("-") and "az" in a):
                 return True
             continue
         if cmd != "az":
             continue
-        for w in persona_rules._non_flags(args)[:4]:
+        words = persona_rules._non_flags(args)[:4]
+        if allow_delivery and _az_delivery_ok(words, args):
+            continue
+        if _az_triggers_pipeline(words):
+            return True
+        for w in words:
             if w in AZ_READ_VERBS:
                 break
             if w in AZ_WRITE_VERBS:
                 return True
     # Fallback: `az` anywhere (after xargs, `then`, `{ }`, backticks, $( )...): judge the words that follow it up to the next separator.
     for m in _AZ_ANYWHERE.finditer(command):
-        words = [w.strip("'\"") for w in m.group(1).split() if not w.startswith("-")][:4]
+        raw = [w.strip("'\"") for w in m.group(1).split()]
+        words = [w for w in raw if not w.startswith("-")][:4]
+        if allow_delivery and _az_delivery_ok(words, raw):
+            continue
+        if _az_triggers_pipeline(words):
+            return True
         for w in words:
             if w in AZ_READ_VERBS:
                 break
             if w in AZ_WRITE_VERBS:
                 return True
     return False
+
+
+def push_violation(command: str, allow_feature: bool) -> str:
+    """'' when `command` has no git push, or only pushes that `allow_feature` permits (explicit remote + feature-branch
+    refspec, no force/delete/mirror/all/tags/no-verify). Otherwise the reason."""
+    parsed = 0
+    for seg in persona_rules._segments(persona_rules._tokens(command)):
+        cmd, args = persona_rules._first_command(seg)
+        if cmd != "git":
+            continue
+        args = persona_rules.git_args(args)
+        pos = persona_rules._non_flags(args)
+        if not pos or pos[0] != "push":
+            continue
+        parsed += 1
+        if not allow_feature:
+            return "Only the squad-dispatcher may push, and only feature branches; implementers and reviewers never push."
+        flags = [a for a in args if a.startswith("-")]
+        for f in flags:
+            name = f.split("=", 1)[0]
+            if name in _PUSH_UNSAFE_FLAGS or (not name.startswith("--") and re.search(r"[fd]", name[1:])):
+                return f"'git push {f}' is blocked (no force, delete, mirror, all, tags or hook bypass; --force-with-lease is allowed)."
+        rest = pos[1:]
+        if len(rest) < 2:
+            return "Name the remote and the feature branch explicitly: git push -u origin feature/<name>."
+        for ref in rest[1:]:
+            if ref.startswith(("+", ":")):
+                return f"Refspec '{ref}' forces or deletes; push a plain feature branch."
+            src, _, dst = ref.partition(":")
+            target = dst or src
+            if not FEATURE_BRANCH_RE.match(target) or (dst and src != "HEAD" and not FEATURE_BRANCH_RE.match(src)):
+                return f"'{ref}' is not a feature branch (allowed: feature/*, feat/*, bugfix/*, fix/*, chore/*, task/*, squad/*)."
+    if re.search(r"\bgit\s+(?:-\S+\s+(?:\S+\s+)?)*push\b", command) and parsed == 0:
+        return "git push hidden inside a wrapper or substitution is blocked; run it directly."
+    return ""
 
 
 def find_repo_root(start_dir: str) -> pathlib.Path:
@@ -240,10 +316,14 @@ def evaluate_tool_call(
     # 2. Shell command guardrails
     if t_lower in BASH_TOOLS:
         cmd = extract_command(args)
-        if active_persona and re.search(r"\bgit\s+push\b", cmd):
-            return False, "GUARDRAIL BLOCKED: Autonomous Squad personas may not run 'git push'; user pushes manually."
-        if az_write_violation(cmd):
-            return False, "GUARDRAIL BLOCKED: Mutating Azure CLI commands are blocked by negative constraints."
+        delivery = active_persona in DELIVERY_PERSONAS and not os.environ.get("SQUAD_DELIVERY_DENIED")
+        if active_persona:
+            why = push_violation(cmd, delivery)
+            if why:
+                return False, f"GUARDRAIL BLOCKED: {why}"
+        if az_write_violation(cmd, allow_delivery=delivery):
+            return False, ("GUARDRAIL BLOCKED: Mutating Azure CLI commands are blocked by negative constraints"
+                           + (" (PR create/update without merge/approve/bypass flags and 'pipelines run --branch <feature>' are allowed)." if delivery else "."))
         for rx, msg in DEFAULT_FORBIDDEN_BASH:
             if re.search(rx, cmd):
                 return False, f"GUARDRAIL BLOCKED: {msg}"
@@ -421,6 +501,8 @@ def main() -> int:
         sub = str(payload.get("agent_type") or "").strip().lower()
         if sub in SQUAD_SUBAGENT_PERSONAS and os.environ.get("SQUAD_ACTIVE_PERSONA"):
             os.environ["SQUAD_ACTIVE_PERSONA"] = sub
+        elif sub and sub != "squad-dispatcher":  # e.g. general-purpose subagents inherit the lead's env but not its delivery lane
+            os.environ["SQUAD_DELIVERY_DENIED"] = "1"
 
     # Detect Antigravity PreToolUse vs Claude Code PreToolUse
     if "toolCall" in payload and isinstance(payload["toolCall"], dict):

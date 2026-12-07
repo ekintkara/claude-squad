@@ -200,6 +200,38 @@ class GuardrailTests(unittest.TestCase):
                     "echo hi; az group delete -n x", "bash -c 'az group delete -n x'", "git push origin feature/x"):
             self.assertEqual(self._bash(cmd)["hookSpecificOutput"]["permissionDecision"], "deny", cmd)
 
+    def test_dispatcher_delivery_lane_feature_push_pr_pipeline(self):
+        d = "squad-dispatcher"
+        for cmd in ("git push -u origin feature/ab-1-x", "git -C wt push origin HEAD:feature/ab-1-x", "git push --force-with-lease origin fix/a-b",
+                    "git commit -m 'fix push bug' && git push origin feat/x",
+                    "az repos pr create --source-branch feature/ab-1 --target-branch main --title t --work-items 1",
+                    "az repos pr update --id 5 --description d", "az pipelines run --id 3 --branch refs/heads/feature/ab-1",
+                    "az pipelines run --id 3 --branch refs/pull/7/merge", "az pipelines runs show --id 9", "az repos pr list --status active"):
+            self.assertEqual(self._bash(cmd, d), {}, cmd)
+        for cmd in ("git push", "git push origin", "git push origin main", "git push origin HEAD", "git push -f origin feature/x",
+                    "git push --force origin feature/x", "git push origin +feature/x", "git push origin :feature/x", "git push --delete origin feature/x",
+                    "git push --all origin", "git push --tags origin feature/x", "git push --no-verify origin feature/x", "git push origin feature/x main",
+                    "bash -c 'git push origin main'", "echo $(git push origin main)",
+                    "az repos pr update --id 5 --status completed", "az repos pr update --id 5 --auto-complete true",
+                    "az repos pr create --source-branch main --title t", "az repos pr create --title t --bypass-policy true",
+                    "az repos pr set-vote --id 5 --vote approve", "az pipelines run --id 3", "az pipelines run --id 3 --branch main",
+                    "az group delete -n x", "az boards work-item update --id 1 --state Done"):
+            self.assertEqual(self._bash(cmd, d)["hookSpecificOutput"]["permissionDecision"], "deny", cmd)
+        for persona in ("core-implementer", "adversarial-reviewer", "devops-engineer"):  # nobody else gets the lane
+            for cmd in ("git push -u origin feature/x", "git -C . push origin feature/x", "az repos pr create --title t", "az pipelines run --id 3 --branch feature/x"):
+                self.assertEqual(self._bash(cmd, persona)["hookSpecificOutput"]["permissionDecision"], "deny", f"{persona}: {cmd}")
+
+    def test_dispatcher_subagents_do_not_inherit_delivery_lane(self):
+        def go(agent_type):
+            payload = {"tool_name": "Bash", "tool_input": {"command": "git push -u origin feature/x"}, "cwd": str(self.repo)}
+            if agent_type:
+                payload["agent_type"] = agent_type
+            return run_hook(payload, {"SQUAD_ACTIVE_PERSONA": "squad-dispatcher"})
+        self.assertEqual(go(""), {})
+        self.assertEqual(go("squad-dispatcher"), {})
+        for t in ("general-purpose", "claude", "Plan"):
+            self.assertEqual(go(t)["hookSpecificOutput"]["permissionDecision"], "deny", t)
+
     def test_az_write_hidden_behind_shell_constructs_blocked(self):
         for cmd in ("echo `az group delete -n x`", "{ az group delete -n x; }", "if true; then az group delete -n x; fi",
                     "ls | xargs -I{} az group delete -n {}"):
