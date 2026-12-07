@@ -329,7 +329,7 @@ def ensure_ui(force_open: bool) -> None:
     else:
         kwargs["start_new_session"] = True
     try:
-        subprocess.Popen(ui_server_cmd(open_browser=False), **kwargs)
+        subprocess.Popen(ui_server_cmd(open_browser=False) + ["--exit-when-idle"], **kwargs)   # stops with the last session
     except Exception as exc:
         print(f"[claude-squad] Could not start Mission Control: {exc}")
         return

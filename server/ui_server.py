@@ -342,10 +342,38 @@ def port_in_use(port: int) -> bool:
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
+IDLE_START_GRACE_SEC = float(os.environ.get("SQUAD_UI_START_GRACE", "90"))   # the launching session registers right after the server starts
+IDLE_EXIT_AFTER_SEC = float(os.environ.get("SQUAD_UI_IDLE_EXIT", "20"))      # no live session for this long -> shut down
+IDLE_POLL_SEC = float(os.environ.get("SQUAD_UI_IDLE_POLL", "5"))
+
+
+def idle_watch(httpd: ThreadingHTTPServer) -> None:
+    """Stop the dashboard once no claude-squad session is alive any more (it was started on behalf of sessions)."""
+    time.sleep(IDLE_START_GRACE_SEC)
+    empty_since: float | None = None
+    while True:
+        try:
+            alive = bool(read_sessions())
+        except Exception:
+            alive = True   # unknown: never shut down on an error
+        now = time.time()
+        if alive:
+            empty_since = None
+        elif empty_since is None:
+            empty_since = now
+        elif now - empty_since >= IDLE_EXIT_AFTER_SEC:
+            print("[squad-ui] no live claude-squad session left, shutting down")
+            httpd.shutdown()
+            return
+        time.sleep(IDLE_POLL_SEC)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Squad Mission Control live dashboard")
     ap.add_argument("--port", type=int, default=int(os.environ.get("SQUAD_UI_PORT", DEFAULT_PORT)))
     ap.add_argument("--no-open", action="store_true", help="Do not open the browser automatically")
+    ap.add_argument("--exit-when-idle", action="store_true",
+                    help="Exit once no live claude-squad session is registered (the launcher starts it this way; manual --ui-only keeps running)")
     args = ap.parse_args()
 
     url = f"http://127.0.0.1:{args.port}/"
@@ -364,6 +392,8 @@ def main() -> int:
     print(f"[squad-ui] Squad Mission Control live at {url}  (Ctrl+C to stop)")
     if not args.no_open:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+    if args.exit_when_idle:
+        threading.Thread(target=idle_watch, args=(httpd,), daemon=True).start()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
