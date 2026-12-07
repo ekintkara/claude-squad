@@ -21,11 +21,17 @@ Switcher's registry.json when it is fresh; stale data is ignored. Nothing here e
   python3 server/codex_pool.py reset      clear all codex cooldowns
 
 SQUAD_CODEX=0 disables the tier. SQUAD_CODEX_BIN / SQUAD_CODEX_MODEL override the binary / model.
+
+Login pre-check (at pool load, no network): an account whose saved login (Codex JSON format) has no refresh token, or
+whose last auth attempt failed and whose login is older than SQUAD_CODEX_LOGIN_MAX_AGE_DAYS (default 30, 0 = off), is
+marked "needs re-login" and skipped until the Switcher store holds a newer login for it. Without this every slice paid
+one failing Codex call per account after each auth cooldown.
 """
 
 from __future__ import annotations
 
 import base64
+import calendar
 import hashlib
 import json
 import os
@@ -191,6 +197,85 @@ def refresh_if_newer(acct: dict[str, Any]) -> bool:
         return False
 
 
+_LOGIN_CACHE: dict[str, tuple[tuple[float, float, str], str]] = {}   # account id -> ((src mtime, home mtime, last state), verdict)
+_RELOGIN_NOTIFIED: set[str] = set()
+
+
+def _login_max_age_s() -> float:
+    try:
+        return max(0.0, float(os.environ.get("SQUAD_CODEX_LOGIN_MAX_AGE_DAYS", "30") or 30)) * 86400
+    except ValueError:
+        return 30 * 86400.0
+
+
+def _mtime(p: pathlib.Path) -> float:
+    try:
+        return p.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _last_refresh_ts(data: dict[str, Any]) -> float:
+    raw = str(data.get("last_refresh") or "").strip()
+    if not raw:
+        return 0.0
+    try:  # "2026-09-26T07:42:17.128278Z"
+        base = raw.rstrip("Z").split(".")[0]
+        return float(calendar.timegm(time.strptime(base, "%Y-%m-%dT%H:%M:%S")))
+    except (ValueError, OverflowError):
+        return 0.0
+
+
+def login_problem(acct: dict[str, Any], state: dict[str, Any] | None = None) -> str:
+    """'' = the saved login looks usable; otherwise why the account needs a re-login. Reads only key presence and
+    the last_refresh timestamp, never prints a token. A Switcher login newer than the pool copy clears the verdict
+    (it is copied in and the old auth failure record is dropped)."""
+    src: pathlib.Path = acct["src"]
+    home_auth: pathlib.Path = acct["home"] / "auth.json"
+    st = providers._load() if state is None else state
+    rec = st.get(_key(acct)) or {}
+    if rec.get("reason") == "auth" and home_auth.is_file() and _mtime(src) > _mtime(home_auth):
+        if refresh_if_newer(acct):   # the user logged in again in the Switcher app: give it a fresh chance
+            providers.mark_ok(_key(acct))
+            rec = {}
+    sig = (_mtime(src), _mtime(home_auth), str(rec.get("reason") or ""))
+    hit = _LOGIN_CACHE.get(acct["id"])
+    if hit and hit[0] == sig:
+        return hit[1]
+    verdict = ""
+    newest: dict[str, Any] = {}
+    for f in (home_auth, src):   # a file in an unknown format is left to the CLI to judge (no verdict)
+        try:
+            data = json.loads(f.read_text(encoding="utf-8")) if f.is_file() else None
+        except (OSError, ValueError):
+            data = None
+        if isinstance(data, dict) and (not newest or _last_refresh_ts(data) > _last_refresh_ts(newest)):
+            newest = data
+    if newest:
+        tokens = newest.get("tokens") if isinstance(newest.get("tokens"), dict) else None
+        if tokens is not None and not tokens.get("refresh_token") and not newest.get("OPENAI_API_KEY"):
+            verdict = "saved login has no refresh token"
+        else:
+            age = time.time() - _last_refresh_ts(newest)
+            max_age = _login_max_age_s()
+            if max_age and rec.get("reason") == "auth" and _last_refresh_ts(newest) and age > max_age:
+                verdict = f"login last refreshed {int(age // 86400)} days ago and its last run failed authentication"
+    _LOGIN_CACHE[acct["id"]] = (sig, verdict)
+    if verdict and acct["id"] not in _RELOGIN_NOTIFIED:
+        _RELOGIN_NOTIFIED.add(acct["id"])
+        telemetry.emit_event("provider", "squad-mcp", "", status="warn", headline=f"{acct['label']} needs re-login: {verdict}"[:300],
+                             payload={"provider": _key(acct), "reason": "needs_relogin"})
+    return verdict
+
+
+def precheck() -> dict[str, str]:
+    """Login pre-check of every account (pool load): {label: problem} of the accounts that need a re-login."""
+    if not enabled():
+        return {}
+    st = providers._load()
+    return {a["label"]: p for a in accounts() if (p := login_problem(a, st))}
+
+
 def candidates() -> list[dict[str, Any]]:
     """Accounts that may take a job now, best first: not cooling down, lowest known usage, least busy, least recent."""
     if not enabled():
@@ -204,6 +289,8 @@ def candidates() -> list[dict[str, Any]]:
             continue
         if a["used_pct"] is not None and a["used_pct"] >= 100:
             continue
+        if login_problem(a, st):
+            continue   # needs a re-login: skipped until the Switcher store holds a newer login
         ready.append(a)
     with _LOCK:
         busy = dict(_INFLIGHT)
@@ -248,13 +335,21 @@ def status() -> dict[str, Any] | None:
     items = []
     for a in accts:
         rec = st.get(_key(a)) or {}
+        relogin = login_problem(a, st)
         down = float(rec.get("until", 0)) > now
+        if relogin:
+            items.append({"label": a["label"], "plan": a["plan"], "used_pct": a["used_pct"], "state": "needs_relogin",
+                          "reason": "needs_relogin", "detail": relogin, "remaining_s": 0})
+            continue
         items.append({"label": a["label"], "plan": a["plan"], "used_pct": a["used_pct"], "state": "down" if down else "ok",
                       "reason": rec.get("reason") if down else None, "remaining_s": int(rec["until"] - now) if down else 0})
     avail = sum(1 for i in items if i["state"] == "ok")
     out: dict[str, Any] = {"state": "ok" if avail else "down", "accounts": len(items), "available": avail, "items": items}
+    relogin = [i["label"] for i in items if i["state"] == "needs_relogin"]
+    if relogin:
+        out["needs_relogin"] = relogin
     if not avail:
-        downs = [i for i in items if i["state"] == "down"]
+        downs = [i for i in items if i["state"] != "ok"]
         out["reason"] = (downs[0]["reason"] if downs else "quota") or "quota"
         out["remaining_s"] = min((i["remaining_s"] for i in downs), default=0)
         out["detail"] = ""
@@ -284,6 +379,8 @@ def fmt_status(s: dict[str, Any] | None) -> str:
         use = f" ~{i['used_pct']:.0f}% used" if i["used_pct"] is not None else ""
         if i["state"] == "ok":
             lines.append(f"  {i['label']:<8} ok  {i['plan']}{use}")
+        elif i["state"] == "needs_relogin":
+            lines.append(f"  {i['label']:<8} NEEDS RE-LOGIN ({i.get('detail', '')}): log in again in the Codex Switcher app")
         else:
             m, sec = divmod(i["remaining_s"], 60)
             h, m = divmod(m, 60)

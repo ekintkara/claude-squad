@@ -76,6 +76,15 @@ SERVER_SHA = _compute_server_sha()
 SERVER_VERSION = "1.0.0"
 
 
+def _emit_event(event_type: str, *args: Any, **kw: Any) -> None:
+    """telemetry.emit_event with payload.server_sha on every event this server emits: a run can always be tied to
+    the code that produced it (stale-server diagnosis without correlating with dispatch rows)."""
+    payload = dict(kw.get("payload") or {})
+    payload.setdefault("server_sha", SERVER_SHA)
+    kw["payload"] = payload
+    telemetry.emit_event(event_type, *args, **kw)
+
+
 def _lead_name() -> str:
     return os.environ.get("SQUAD_ACTIVE_PERSONA", "").strip() or "squad-dispatcher"
 
@@ -108,6 +117,7 @@ PERSONA_PREAMBLE = {
     "repo-cartographer": "ROLE: repo-cartographer. Read-mostly structural mapping: write only the requested context documents under .ai/context/ (or the stated target); never modify source code.",
 }
 _KIND_PROVIDER = {"opencode": "glm", "agy": "gemini"}
+_KIND_SLOT = {"opencode": "glm", "agy": "gemini", "codex": "codex", "claude": "claude"}   # provider concurrency slot of a worker kind
 
 
 def _fallback_prompt(cmd: list[str]) -> tuple[str, str] | None:
@@ -136,6 +146,8 @@ def _claude_fallback_cmd(cmd: list[str]) -> tuple[list[str], str] | None:
     """Build a headless Claude worker command from a GLM/Gemini worker command (same prompt + schema).
     Returns (cmd, effort) or None when Claude is unavailable / the command carries no prompt."""
     if not (shutil.which(CLAUDE_BIN) or os.path.isfile(CLAUDE_BIN)):
+        return None
+    if providers.is_down("claude"):   # circuit breaker: a Claude quota/auth failure is not retried per slice
         return None
     fp = _fallback_prompt(cmd)
     if fp is None:
@@ -191,7 +203,7 @@ def _emit_worker_usage(res: dict[str, Any], cmd: list[str], persona: str, cwd: p
         rec, source = usage_mod.worker_usage(res.get("events_raw") or res.get("stdout") or "", res.get("stderr") or "", " ".join(cmd), _worker_kind(cmd))
         p = {k: rec.get(k, 0) for k in usage_mod.FIELDS}
         p.update({"units": usage_mod.units(rec), "source": source, "turns": 1})
-        telemetry.emit_event(
+        _emit_event(
             "usage", sender=persona, recipient="", repo=str(cwd), task_slug=slug, model=model, status="info",
             headline=f"in {usage_mod.fmt_tokens(rec.get('in', 0) + rec.get('cr', 0))} · out {usage_mod.fmt_tokens(rec.get('out', 0))}"
             + (" (est.)" if source == "estimated" else ""),
@@ -201,11 +213,20 @@ def _emit_worker_usage(res: dict[str, Any], cmd: list[str], persona: str, cwd: p
         pass
 
 
-def _budget_note(slug: str) -> dict[str, Any] | None:
-    """Optional per-task budget (SQUAD_TASK_BUDGET_UNITS, relative units; unset/0 = off). Costs ~0 tokens."""
+def _budget_note(slug: str, workspace_dir: str = "") -> dict[str, Any] | None:
+    """Per-task budget warning at 80 % (relative units). The limit is the contract's budget_units when the task has a
+    state.json, else SQUAD_TASK_BUDGET_UNITS (unset = the measured default, 0 = off). Costs ~0 tokens."""
     try:
-        limit = float(os.environ.get("SQUAD_TASK_BUDGET_UNITS") or 0)
-        if limit <= 0 or not slug:
+        if not slug:
+            return None
+        limit = -1.0
+        if workspace_dir:
+            sf = pathlib.Path(workspace_dir) / ".ai" / "specs" / re.sub(r"[^a-zA-Z0-9._-]+", "-", slug.strip()).strip("-") / "state.json"
+            if sf.is_file():
+                limit = float(_task_limits(json.loads(sf.read_text(encoding="utf-8"))).get("budget_units") or 0)
+        if limit < 0:
+            limit = _default_budget_units()[0]
+        if limit <= 0:
             return None
         spent = usage_mod.summarize(usage_mod.load_events(telemetry.TELEMETRY_DIR), task=slug)["total"]["units"]
         if spent >= limit * 0.8:
@@ -299,9 +320,17 @@ def _board_digest(slug: str, repo: pathlib.Path | None = None, limit: int = 1400
         return ""
 
 
-def _emit_result(persona: str, repo: pathlib.Path, slug: str, model: str, parsed: dict[str, Any], failover: bool = False) -> None:
+def _emit_result(persona: str, repo: pathlib.Path, slug: str, model: str, parsed: dict[str, Any], failover: bool = False,
+                 rc: int | None = None) -> None:
     # an empty / status-less result means the worker produced nothing usable: that is a failure, never "done"
     status_val = str(parsed.get("status") or parsed.get("verdict") or ("done" if parsed else "failed"))
+    if rc is not None and int(rc) != 0:
+        # the exit code is the truth: the live event says failed / timeout / stalled like the ledger, whatever was parsed
+        live = status_val if status_val in ("timeout", "stalled") else ("timeout" if int(rc) == 124 else "failed")
+    elif status_val == "unverified":
+        live = "warn"   # finished, but the contract test command is not on record
+    else:
+        live = "ok" if status_val in ("completed", "pass", "done") else ("blocked" if status_val in ("blocked",) else "fail")
     summary = parsed.get("summary")
     if not summary and parsed.get("verdict"):
         summary = (
@@ -309,20 +338,21 @@ def _emit_result(persona: str, repo: pathlib.Path, slug: str, model: str, parsed
             f"failed={parsed.get('tests_failed')}"
         )
     _board_append(repo, slug, persona, model, parsed, failover)
-    telemetry.emit_event(
+    _emit_event(
         "result",
         sender=persona,
         recipient=_lead_name(),
         repo=str(repo),
         task_slug=slug,
         model=model,
-        status="ok" if status_val in ("completed", "pass", "done") else ("blocked" if status_val in ("blocked",) else "fail"),
+        status=live,
         headline=str(summary or status_val)[:300],
         payload={
             "changed_files": parsed.get("changed_files"),
             "failures": parsed.get("failures"),
             "risks": parsed.get("risks_or_blockers"),
             "failover": failover,
+            **({"exit": int(rc)} if rc is not None else {}),
         },
     )
 
@@ -436,8 +466,10 @@ def _build_cached_worker_prompt(
     scope_forbidden: list[str],
     assignment: str,
     inline_schema_json: str | None = None,
+    context_pack: str = "",
 ) -> str:
-    """Orders prompt from most-static (repo context) -> task-static (01-plan) -> slice-dynamic for maximum Prompt Cache hits."""
+    """Orders prompt from most-static (repo context) -> task-static (context pack, 01-plan) -> slice-dynamic for maximum
+    Prompt Cache hits. `context_pack` is the same text for every sibling slice of a task, so it sits in the shared prefix."""
     ctx_txt = _read_capped(repo_root / ".ai" / "context" / "PROJECT_CONTEXT.md", 3200)
     neg_txt = _read_capped(repo_root / ".ai" / "context" / "NEGATIVE_CONSTRAINTS.md", 2400)
     plan_txt = _read_capped(plan_path, 4200)
@@ -446,6 +478,7 @@ def _build_cached_worker_prompt(
         f"<project_context>\n{ctx_txt}\n</project_context>",
         f"<negative_constraints>\n{neg_txt}\n</negative_constraints>",
         TOKEN_DISCIPLINE_RULES,
+        *([context_pack] if context_pack else []),
         f"<task_contract>\n{plan_txt}\n</task_contract>",
         f"<slice_scope>\nallowed_paths: {json.dumps(scope_allowed)}\nforbidden_paths: {json.dumps(scope_forbidden)}\n</slice_scope>",
         f"<assignment>\n{assignment}\n</assignment>",
@@ -719,7 +752,7 @@ def _note_glm_timeout(cwd: pathlib.Path, persona: str, task_slug: str, timeout_s
         n = _GLM_TIMEOUTS
     if n < GLM_TIMEOUT_ALERT_AFTER:
         return ""
-    telemetry.emit_event("alert", sender="squad-mcp", recipient=_lead_name(), repo=str(cwd), task_slug=task_slug, model="glm",
+    _emit_event("alert", sender="squad-mcp", recipient=_lead_name(), repo=str(cwd), task_slug=task_slug, model="glm",
                          status="warn", headline=f"GLM worker timed out {n}x in a row (limit {timeout_sec}s). {GLM_ROUTING_HINT}"[:300])
     return GLM_ROUTING_HINT
 
@@ -1071,6 +1104,40 @@ def find_repo_root_real(path_str: str) -> pathlib.Path:
     return guardrail.find_repo_root(os.path.realpath(path_str))
 
 
+def _exit_fields(res: dict[str, Any]) -> dict[str, Any]:
+    """worker_end payload fields the ledger reads first: the exit code and whether the run hit its time limit."""
+    rc = int(res.get("returncode") if res.get("returncode") is not None else 1)
+    return {"exit": rc, "timed_out": rc == 124 and not res.get("stalled"), **({"stalled": True} if res.get("stalled") else {})}
+
+
+def _take_slot(engine: str) -> bool:
+    """Wait for a free concurrency slot of `engine` within what is left of the tool-call deadline."""
+    if not engine:
+        return True
+    rem = _remaining_sec()
+    dl = getattr(_DL, "deadline", None)
+    wait = None if rem is None else max(0.0, rem - _MIN_WORKER_SEC)
+    slog = _current_log()
+    if slog is not None and providers.slots().get(engine, {}).get("free") == 0:
+        slog.write(f"--- waiting for a free {engine} slot (SQUAD_SLOTS_{engine.upper()}={providers.slot_limit(engine)})")
+    return providers.acquire_slot(engine, wait, cancelled=(lambda: bool(dl.cancelled)) if dl is not None else None)
+
+
+def _slot_busy_result(engine: str, started: float) -> dict[str, Any]:
+    return {"returncode": 1, "stdout": "", "slot_busy": engine, "duration_sec": round(time.time() - started, 2),
+            "stderr": f"No free {engine} slot before the deadline (SQUAD_SLOTS_{engine.upper()}={providers.slot_limit(engine)}): not started."}
+
+
+def _run_in_slot(engine: str, fn) -> dict[str, Any]:
+    started = time.time()
+    if not _take_slot(engine):
+        return _slot_busy_result(engine, started)
+    try:
+        return fn()
+    finally:
+        providers.release_slot(engine)
+
+
 def run_worker_subprocess(
     cmd: list[str],
     cwd: pathlib.Path,
@@ -1100,7 +1167,7 @@ def run_worker_subprocess(
         for acct in codex_pool.candidates():
             why = f"{prov} {reason} ({detail[:100]}) -> Codex {acct['label']}" if detail else f"{prov} {reason} -> Codex {acct['label']}"
             if not emitted:
-                telemetry.emit_event("failover", sender=persona, recipient=persona, repo=str(cwd), task_slug=task_slug,
+                _emit_event("failover", sender=persona, recipient=persona, repo=str(cwd), task_slug=task_slug,
                                      model="codex", status="warn", headline=why[:300])
                 emitted = True
             try:
@@ -1143,7 +1210,7 @@ def run_worker_subprocess(
         ccmd, _effort = built
         cmodel = ccmd[ccmd.index("--model") + 1]
         why = f"{prov} {reason} ({detail[:120]}) -> Claude {cmodel}" if detail else f"{prov} {reason} -> Claude {cmodel}"
-        telemetry.emit_event(
+        _emit_event(
             "failover", sender=persona, recipient=persona, repo=str(cwd), task_slug=task_slug,
             model=f"claude-{cmodel}", status="warn", headline=why[:300],
         )
@@ -1171,23 +1238,25 @@ def run_worker_subprocess(
             if fb is not None:
                 return fb
 
-    telemetry.emit_event(
+    _emit_event(
         "worker_start", sender="squad-mcp", recipient=persona, repo=str(cwd), task_slug=task_slug,
         model=model or kind, status="working", headline=head, payload={"prompt": full, "server_sha": SERVER_SHA},
     )
-    res = _run_worker_subprocess_impl(cmd, cwd, persona, task_slug, timeout_sec, extra_env)
-    reason, secs, detail = providers.classify(kind, int(res.get("returncode") or 0), res.get("stdout") or "", res.get("stderr") or "") if (prov or kind == "codex") else ("", 0, "")
+    res = _run_in_slot(_KIND_SLOT.get(kind, ""), lambda: _run_worker_subprocess_impl(cmd, cwd, persona, task_slug, timeout_sec, extra_env))
+    reason, secs, detail = providers.classify(kind, int(res.get("returncode") or 0), res.get("stdout") or "", res.get("stderr") or "") if (prov or kind in ("codex", "claude")) else ("", 0, "")
     if kind == "codex":
         res["provider_verdict"] = (reason, secs, detail)   # the per-account loop in codex_fallback decides, not the provider table
         _codex_postprocess(res)
-    telemetry.emit_event(
+    _emit_event(
         "worker_end", sender=persona, recipient="squad-mcp", repo=str(cwd), task_slug=task_slug, model=model or kind,
         status="ok" if res.get("returncode") == 0 and not reason else "fail",
         headline=(f"{prov or kind} {reason}: " if reason else "") + f"exit={res.get('returncode')} in {res.get('duration_sec')}s",
-        payload={"stdout_tail": (res.get("stdout") or "")[-1500:], "stderr_tail": (res.get("stderr") or "")[-600:]},
+        payload={"stdout_tail": (res.get("stdout") or "")[-1500:], "stderr_tail": (res.get("stderr") or "")[-600:], **_exit_fields(res)},
     )
     if reason:
         res["provider_reason"] = reason   # quota / auth / rate_limit: an infrastructure failure for the retry ladder
+    if reason and kind == "claude":
+        providers.mark_down("claude", reason, secs, detail)   # skipped by every later fallback until it resets
     if reason and prov:
         providers.mark_down(prov, reason, secs, detail)
         fb = fallback(reason, detail)
@@ -1311,7 +1380,7 @@ def run_opencode_with_gemini_failover(
     down = providers.is_down("glm")
     if down:  # GLM known-dead: go straight to Gemini (which itself falls back to Claude if needed)
         why = f"GLM {down.get('reason')} (cooldown) -> {fallback_model}"
-        telemetry.emit_event("failover", sender=persona, recipient=persona, repo=str(cwd), task_slug=task_slug,
+        _emit_event("failover", sender=persona, recipient=persona, repo=str(cwd), task_slug=task_slug,
                              model=fallback_model, status="warn", headline=why)
         res = run_worker_subprocess(gemini_fallback_cmd, cwd=cwd, persona=persona, task_slug=task_slug, timeout_sec=timeout_sec)
         res["failover_used"] = True
@@ -1319,7 +1388,7 @@ def run_opencode_with_gemini_failover(
         res.setdefault("actual_model", fallback_model)
         res.setdefault("failover_reason", why)
         return res
-    telemetry.emit_event(
+    _emit_event(
         "worker_start", sender="squad-mcp", recipient=persona, repo=str(cwd), task_slug=task_slug,
         model=model, status="working", headline=head, payload={"prompt": full, "server_sha": SERVER_SHA},
     )
@@ -1327,25 +1396,26 @@ def run_opencode_with_gemini_failover(
         opencode_cmd, gemini_fallback_cmd, cwd, persona, task_slug, opencode_extra_env, fallback_model, timeout_sec
     )
     if res.get("failover_used") and not res.get("glm_failover_emitted"):
-        telemetry.emit_event(  # the GLM -> Gemini hop (a Gemini -> Claude hop emitted its own event already)
+        _emit_event(  # the GLM -> Gemini hop (a Gemini -> Claude hop emitted its own event already)
             "failover", sender=persona, recipient=persona, repo=str(cwd), task_slug=task_slug,
             model=fallback_model, status="warn", headline=str(res.get("glm_failover_reason") or res.get("failover_reason", "GLM unavailable -> Gemini")),
         )
     if res.get("failover_used"):
         # The Gemini (or Codex / Claude) run reported its own worker_start + worker_end already. Re-emitting its
         # result here logged the same slice twice (identical worker_end rows); this event closes the GLM attempt.
-        telemetry.emit_event(
+        _emit_event(
             "worker_end", sender=persona, recipient="squad-mcp", repo=str(cwd), task_slug=task_slug,
             model=model, status="fail",
             headline=str(res.get("glm_failover_reason") or res.get("failover_reason") or "GLM unavailable -> failover")[:300],
-            payload={"failover_to": res.get("actual_model", "")},
+            payload={"failover_to": res.get("actual_model", ""),
+                     "exit": int(res.get("glm_returncode") if res.get("glm_returncode") is not None else 1), "timed_out": False},
         )
     else:
-        telemetry.emit_event(
+        _emit_event(
             "worker_end", sender=persona, recipient="squad-mcp", repo=str(cwd), task_slug=task_slug,
             model=res.get("actual_model", model), status="ok" if res.get("returncode") == 0 else "fail",
             headline=f"exit={res.get('returncode')} in {res.get('duration_sec')}s",
-            payload={"stdout_tail": (res.get("stdout") or "")[-1500:], "stderr_tail": (res.get("stderr") or "")[-600:]},
+            payload={"stdout_tail": (res.get("stdout") or "")[-1500:], "stderr_tail": (res.get("stderr") or "")[-600:], **_exit_fields(res)},
         )
     if not res.get("failover_used"):  # the Gemini fallback run already reported its own usage
         _emit_worker_usage(res, opencode_cmd, persona, cwd, task_slug, model)
@@ -1383,6 +1453,44 @@ def _run_opencode_with_gemini_failover_impl(
         popen_kwargs["start_new_session"] = True
 
     started = time.time()
+    if not _take_slot("glm"):
+        return {**_slot_busy_result("glm", started), "failover_used": False}
+    try:
+        res = _run_glm_process(cmd_with_logs, cwd, env, popen_kwargs, persona, task_slug, timeout_sec, started)
+    finally:
+        providers.release_slot("glm")
+    if "proc_returncode" not in res:   # timeout / stall / deadline: final
+        return res
+    oc_stdout, oc_stderr, rc = res["stdout"], res["stderr"], res.pop("proc_returncode")
+    rate_limited = res.pop("rate_limited", False)
+    rate_limit_hits = res.pop("rate_limit_hits", 0)
+    if rc == 0 and not rate_limited:
+        providers.mark_ok("glm")
+        _note_glm_ok()
+    reason, secs, detail = providers.classify("opencode", int(rc or 0), oc_stdout, oc_stderr)
+    if rate_limited or reason:
+        providers.mark_down("glm", reason or "rate_limit", secs or providers.COOLDOWN["rate_limit"], detail)
+        fb_res = run_worker_subprocess(
+            gemini_fallback_cmd,
+            cwd=cwd,
+            persona=persona,
+            task_slug=task_slug,
+            timeout_sec=timeout_sec,
+        )
+        fb_res["failover_used"] = True
+        fb_res["glm_returncode"] = int(rc) if rc is not None and not rate_limited else 1
+        glm_why = f"Z.ai GLM {reason or 'rate-limit'} ({detail[:100] or str(rate_limit_hits) + 'x'}) -> automatic failover to {fallback_model}"
+        fb_res["glm_failover_reason"] = glm_why
+        fb_res.setdefault("actual_model", fallback_model)  # Claude fallback inside keeps its own model label
+        fb_res.setdefault("failover_reason", glm_why)
+        return fb_res
+    return res
+
+
+def _run_glm_process(cmd_with_logs: list[str], cwd: pathlib.Path, env: dict[str, str], popen_kwargs: dict[str, Any],
+                     persona: str, task_slug: str, timeout_sec: int, started: float) -> TupleResult:
+    """The OpenCode process itself (inside a GLM slot). A finished process returns proc_returncode (+ rate-limit
+    flags) for the caller's provider verdict; a timeout / stall / missed deadline is a final result."""
     timeout_sec = _cap_timeout(timeout_sec)
     if timeout_sec <= 0:
         return {**_deadline_result(started), "failover_used": False}
@@ -1467,30 +1575,11 @@ def _run_opencode_with_gemini_failover_impl(
     t_out.join(timeout=2)
     t_err.join(timeout=2)
     _close_pipes(proc)
-
-    oc_stdout, oc_stderr = "".join(stdout_chunks), "".join(stderr_chunks)
-    if proc.returncode == 0 and not rate_limited_abort.is_set():
-        providers.mark_ok("glm")
-        _note_glm_ok()
-    reason, secs, detail = providers.classify("opencode", int(proc.returncode or 0), oc_stdout, oc_stderr)
-    if rate_limited_abort.is_set() or reason:
-        providers.mark_down("glm", reason or "rate_limit", secs or providers.COOLDOWN["rate_limit"], detail)
-        fb_res = run_worker_subprocess(
-            gemini_fallback_cmd,
-            cwd=cwd,
-            persona=persona,
-            task_slug=task_slug,
-            timeout_sec=timeout_sec,
-        )
-        fb_res["failover_used"] = True
-        glm_why = f"Z.ai GLM {reason or 'rate-limit'} ({detail[:100] or str(rate_limit_hits) + 'x'}) -> automatic failover to {fallback_model}"
-        fb_res["glm_failover_reason"] = glm_why
-        fb_res.setdefault("actual_model", fallback_model)  # Claude fallback inside keeps its own model label
-        fb_res.setdefault("failover_reason", glm_why)
-        return fb_res
-
     return {
         "returncode": proc.returncode,
+        "proc_returncode": proc.returncode,
+        "rate_limited": rate_limited_abort.is_set(),
+        "rate_limit_hits": rate_limit_hits,
         "stdout": "".join(stdout_chunks),
         "stderr": "".join(stderr_chunks),
         "duration_sec": round(time.time() - started, 2),
@@ -1588,16 +1677,125 @@ def _slice_file_count(spec: dict[str, Any]) -> int:
     return max(len(spec.get("planned_files") or []), len(spec.get("allowed_paths") or []))
 
 
-def _choose_engine(idx: int, spec: dict[str, Any]) -> str:
+def _choose_engine(idx: int, spec: dict[str, Any], repo: pathlib.Path | None = None,
+                   assigned: dict[str, int] | None = None) -> str:
+    """Explicit engine > persona pinning > measured choice (engine='auto' with >= 3 runs of history for this persona
+    and repo) > the static spread. `assigned`: engines already given to earlier slices of the same wave (the
+    measured choice spreads a wave over near-best engines up to their slot limits instead of queueing on one)."""
     persona = str(spec.get("persona") or "").strip()
     pref = str(spec.get("engine") or "auto").lower()
     if persona in ("ui-specialist", "repo-cartographer"):
         return "gemini"
-    if pref in ("glm", "gemini"):
+    if pref in ("glm", "gemini", "codex"):
         return pref
+    if repo is not None:
+        ranking, _src = _auto_ranking(persona, repo)
+        if ranking:
+            return _pick_with_slots(ranking, assigned)
     if _glm_demoted():
         return "gemini"
     return "glm" if idx % 2 == 0 else "gemini"   # spread concurrent slices across both subscriptions
+
+
+# ---------------------------------------------------------------------------
+# Measured engine choice (G7): success rate and units per success of the last runs of each engine for this persona
+# in this repo (metrics.db). Engines with fewer than AUTO_MIN_SAMPLES runs are not scored; with no scored engine the
+# static order above applies. Unhealthy engines (cooldown, GLM demotion, no usable Codex account) never win.
+# ---------------------------------------------------------------------------
+AUTO_MIN_SAMPLES = 3
+AUTO_EXPLORE_BELOW = 0.5      # best measured success rate below this: an unmeasured healthy engine gets the slice
+AUTO_NEAR_BEST = 0.15         # engines within this success-rate distance of the best share a wave (slot spreading)
+_STATS_CACHE: dict[tuple[str, str], tuple[float, dict[str, dict[str, float]]]] = {}
+_STATS_LOCK = threading.Lock()
+
+
+def _auto_engines() -> list[str]:
+    raw = os.environ.get("SQUAD_AUTO_ENGINES") or "glm,gemini"
+    out = [e.strip().lower() for e in raw.split(",") if e.strip().lower() in ("glm", "gemini", "codex")]
+    return list(dict.fromkeys(out)) or ["glm", "gemini"]
+
+
+def _engine_stats(persona: str, repo: pathlib.Path) -> dict[str, dict[str, float]]:
+    """{engine: {n, ok, rate, units_per_success}} over the last SQUAD_AUTO_WINDOW (default 20) worker runs of each
+    engine for this persona + repo in the last 30 days. {} when the ledger cannot be read."""
+    key = (persona, str(repo))
+    with _STATS_LOCK:
+        hit = _STATS_CACHE.get(key)
+        if hit and time.time() - hit[0] < 300:
+            return hit[1]
+    window = max(1, _env_int("SQUAD_AUTO_WINDOW", 20))
+    stats: dict[str, dict[str, float]] = {}
+    db = _metrics_db_path()
+    if db.is_file():
+        try:
+            import sqlite3
+            con = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=2)
+            try:
+                rows = list(con.execute(
+                    "SELECT model, status, units FROM runs WHERE kind='worker' AND agent=? AND repo_path=? AND start_ts > ? "
+                    "AND end_ts IS NOT NULL AND status IN ('ok','fail') ORDER BY start_ts DESC LIMIT 500",
+                    (persona, str(repo), time.time() - 30 * 86400)))
+            finally:
+                con.close()
+            per: dict[str, list[tuple[str, float]]] = {}
+            for model, status, units in rows:
+                eng = _engine_of(str(model or ""))
+                if eng in ("glm", "gemini", "codex") and len(per.setdefault(eng, [])) < window:
+                    per[eng].append((str(status), float(units or 0)))
+            for eng, runs in per.items():
+                ok = sum(1 for st, _u in runs if st == "ok")
+                total_units = sum(u for _st, u in runs)
+                stats[eng] = {"n": len(runs), "ok": ok, "rate": ok / len(runs),
+                              "units_per_success": (total_units / ok) if ok else float("inf")}
+        except Exception:
+            stats = {}
+    with _STATS_LOCK:
+        _STATS_CACHE[key] = (time.time(), stats)
+    return stats
+
+
+def _engine_healthy(engine: str) -> bool:
+    if engine == "glm":
+        return not providers.is_down("glm") and not _glm_demoted()
+    if engine == "gemini":
+        return not providers.is_down("gemini")
+    if engine == "codex":
+        try:
+            return bool(codex_pool.candidates())
+        except Exception:
+            return False
+    return False
+
+
+def _auto_ranking(persona: str, repo: pathlib.Path) -> tuple[list[str], str]:
+    """(healthy engines best first, 'metrics') or ([], 'static') when the history is too thin to decide."""
+    if (os.environ.get("SQUAD_AUTO_METRICS", "1").strip() or "1") in ("0", "false", "off", "no"):
+        return [], "static"
+    stats = _engine_stats(persona, repo)
+    healthy = [e for e in _auto_engines() if _engine_healthy(e)]
+    scored = [e for e in healthy if stats.get(e, {}).get("n", 0) >= AUTO_MIN_SAMPLES]
+    if not scored:
+        return [], "static"
+    scored.sort(key=lambda e: (-round(stats[e]["rate"], 1), stats[e]["units_per_success"]))
+    unscored = [e for e in healthy if e not in scored]
+    if stats[scored[0]]["rate"] < AUTO_EXPLORE_BELOW and unscored:
+        return [], "static"   # the measured engines are all bad: give the unmeasured one a chance
+    best = stats[scored[0]]["rate"]
+    near = [e for e in scored if best - stats[e]["rate"] <= AUTO_NEAR_BEST]
+    return near, "metrics"
+
+
+def _pick_with_slots(ranking: list[str], assigned: dict[str, int] | None) -> str:
+    """First engine of the ranking that still has a free slot in this wave; all full -> the best (it queues)."""
+    choice = ranking[0]
+    if assigned is not None:
+        for e in ranking:
+            lim = providers.slot_limit(e)
+            if lim == 0 or assigned.get(e, 0) < lim:
+                choice = e
+                break
+        assigned[choice] = assigned.get(choice, 0) + 1
+    return choice
 
 
 def _glm_demoted() -> bool:
@@ -1619,18 +1817,27 @@ def _glm_demote_sec() -> float:
         return 1800.0
 
 
-def _check_slice_sizes(slices: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str], dict[int, str]]:
+def _check_slice_sizes(slices: list[dict[str, Any]], repo: pathlib.Path | None = None
+                       ) -> tuple[list[dict[str, Any]], list[str], dict[int, str]]:
     """Returns (oversized slices, notes, engine per slice index). An auto-routed slice that is too big for GLM but fits
     the general limit is routed to Gemini instead of being rejected."""
     max_any, max_glm = _slice_limits()
     bad: list[dict[str, Any]] = []
     notes: list[str] = []
     engines: dict[int, str] = {}
+    assigned: dict[str, int] = {}
     for i, s in enumerate(slices):
         n = _slice_file_count(s)
-        eng = _choose_engine(i, s)
+        eng = _choose_engine(i, s, repo, assigned)
         pref = str(s.get("engine") or "auto").lower()
-        if (pref not in ("glm", "gemini") and eng == "gemini" and i % 2 == 0 and _glm_demoted()
+        if repo is not None and pref not in ("glm", "gemini", "codex") \
+                and str(s.get("persona") or "") not in ("ui-specialist", "repo-cartographer"):
+            ranking, src = _auto_ranking(str(s.get("persona") or ""), repo)
+            if src == "metrics":
+                st = _engine_stats(str(s.get("persona") or ""), repo).get(eng) or {}
+                notes.append(f"slice '{_clean_slice_id(s)}': engine {eng} chosen from measured history "
+                             f"({int(st.get('ok', 0))}/{int(st.get('n', 0))} ok)")
+        if (pref not in ("glm", "gemini", "codex") and eng == "gemini" and i % 2 == 0 and _glm_demoted()
                 and str(s.get("persona") or "") not in ("ui-specialist", "repo-cartographer")):
             notes.append(f"slice '{_clean_slice_id(s)}': GLM timed out repeatedly, routed to gemini")
         if eng == "glm" and n > max_glm and n <= max_any and pref != "glm":
@@ -1754,6 +1961,8 @@ def _infra_failure(res: dict[str, Any]) -> str:
         return ""
     if res.get("stalled"):
         return "stalled"
+    if res.get("slot_busy"):
+        return f"no free {res['slot_busy']} slot"
     if rc == 124:
         return "timeout"
     if res.get("provider_reason"):
@@ -1834,6 +2043,10 @@ def _run_single_slice(
     slice_dir.mkdir(parents=True, exist_ok=True)
     main_plan = (base_repo / ".ai" / "specs" / slug / "01-plan.md").read_text(encoding="utf-8")
     (slice_dir / "01-plan.md").write_text(main_plan, encoding="utf-8")
+    pack_block = _context_pack_block(base_repo, spec_dir, slice_spec.get("_context_pack"), slice_spec.get("_plan_path"),
+                                     plan_text=main_plan)
+    test_command = str(slice_spec.get("_test_command") or slice_spec.get("test_command")
+                       or _load_task_state(spec_dir).get("test_command") or "")
     (slice_dir / "01-scope.json").write_text(
         json.dumps(
             {
@@ -1860,10 +2073,12 @@ def _run_single_slice(
             f"{resume_text}{instruction}"
         )
         prompt_opencode = _build_cached_worker_prompt(
-            work_dir, slice_dir / "01-plan.md", allowed_paths, forbidden_paths, slice_assignment, inline_schema_json=schema_text
+            work_dir, slice_dir / "01-plan.md", allowed_paths, forbidden_paths, slice_assignment, inline_schema_json=schema_text,
+            context_pack=pack_block,
         )
         prompt_gemini = _build_cached_worker_prompt(
-            work_dir, slice_dir / "01-plan.md", allowed_paths, forbidden_paths, slice_assignment, inline_schema_json=None
+            work_dir, slice_dir / "01-plan.md", allowed_paths, forbidden_paths, slice_assignment, inline_schema_json=None,
+            context_pack=pack_block,
         )
         g_cmd = [
             AGY_BIN,
@@ -1908,6 +2123,13 @@ def _run_single_slice(
     )
 
     def run_primary() -> dict[str, Any]:
+        if chosen_engine == "codex":   # Codex accounts first (same prompt + schema), Claude only when none can take it
+            r = run_worker_subprocess(gemini_cmd, work_dir, persona=persona, task_slug=slice_slug, timeout_sec=slice_timeout,
+                                      skip_primary="engine codex selected")
+            if r.get("no_engine"):
+                r = run_worker_subprocess(gemini_cmd, work_dir, persona=persona, task_slug=slice_slug, timeout_sec=slice_timeout)
+                r.setdefault("actual_model", gemini_model)
+            return r
         if chosen_engine == "gemini":
             r = run_worker_subprocess(gemini_cmd, work_dir, persona=persona, task_slug=slice_slug, timeout_sec=slice_timeout)
             r.setdefault("actual_model", gemini_model)
@@ -1939,7 +2161,7 @@ def _run_single_slice(
                                                            "error": "killed before it could report; see the disk state below"}))
         if prev_engine == "glm" and not providers.is_down("gemini"):
             nxt = "gemini"
-            telemetry.emit_event("failover", sender=persona, recipient=persona, repo=str(work_dir), task_slug=slice_slug,
+            _emit_event("failover", sender=persona, recipient=persona, repo=str(work_dir), task_slug=slice_slug,
                                  model=gemini_model, status="warn", headline=f"retry ladder: {prev_model} {why} -> {gemini_model}"[:300])
             r = run_worker_subprocess(r_gemini, work_dir, persona=persona, task_slug=slice_slug, timeout_sec=slice_timeout)
             r.setdefault("actual_model", gemini_model)
@@ -1950,7 +2172,7 @@ def _run_single_slice(
                 return None, ""
             ccmd = built[0]
             cmodel = ccmd[ccmd.index("--model") + 1]
-            telemetry.emit_event("failover", sender=persona, recipient=persona, repo=str(work_dir), task_slug=slice_slug,
+            _emit_event("failover", sender=persona, recipient=persona, repo=str(work_dir), task_slug=slice_slug,
                                  model=f"claude-{cmodel}", status="warn", headline=f"retry ladder: {prev_model} {why} -> Claude {cmodel}"[:300])
             r = run_worker_subprocess(ccmd, work_dir, persona, slice_slug, slice_timeout, {"SQUAD_WORKER": "1"}, allow_claude_fallback=False)
             r.setdefault("actual_model", f"claude-{cmodel}")
@@ -2033,6 +2255,11 @@ def _run_single_slice(
         else:
             parsed = _result_from_run(res)
         status = _slice_status(res, parsed)
+        verification = None
+        if not failed_run and persona in ("core-implementer", "ui-specialist"):
+            status, verification = _verify_done(status, parsed, test_command)
+            if status == "unverified" and isinstance(parsed, dict):
+                parsed = {**parsed, "status": "unverified"}
         out_record = {
             "slice_id": slice_id,
             "persona": persona,
@@ -2054,6 +2281,10 @@ def _run_single_slice(
         }
         if slice_spec.get("resume_from"):
             out_record["resumed_from"] = str(slice_spec["resume_from"])
+        if verification is not None:
+            out_record["verification"] = verification
+        if pack_block:
+            out_record["context_pack"] = True
         if error:
             out_record["error"] = error
             out_record["disk_state"] = disk_state
@@ -2065,7 +2296,7 @@ def _run_single_slice(
         emitted = dict(parsed) if isinstance(parsed, dict) else {}
         if emitted:
             emitted["changed_files"] = touched_in_slice   # what git saw, not what the worker claimed (often null)
-        _emit_result(persona, base_repo, slug, effective_model, emitted, failover_used)
+        _emit_result(persona, base_repo, slug, effective_model, emitted, failover_used, rc=res.get("returncode"))
         (base_repo / ".ai" / "specs" / slug / f"02-slice-{slice_id}.json").write_text(
             json.dumps(out_record, indent=2), encoding="utf-8"
         )
@@ -2125,9 +2356,12 @@ def tool_dispatch_parallel_wave(args: dict[str, Any]) -> dict[str, Any]:
 
     # Slice budget: too many files per slice is the main cause of worker timeouts. Reject before any worker runs
     # (SQUAD_SLICE_SIZE_POLICY=warn: run anyway and flag it).
-    oversized, size_notes, engines = _check_slice_sizes(slices)
+    oversized, size_notes, engines = _check_slice_sizes(slices, repo_root)
     for i, s in enumerate(slices):
         s["_engine"] = engines[i]
+        s["_context_pack"] = s.get("context_pack") or args.get("context_pack")
+        s["_plan_path"] = args.get("plan_path")
+        s["_test_command"] = s.get("test_command") or args.get("test_command")
     size_policy = (os.environ.get("SQUAD_SLICE_SIZE_POLICY") or "reject").strip().lower()
     if oversized and size_policy != "warn":
         max_any, max_glm = _slice_limits()
@@ -2187,11 +2421,22 @@ def tool_dispatch_parallel_wave(args: dict[str, Any]) -> dict[str, Any]:
             )
         elif not (task_dir / "01-plan.md").is_file():
             return {"status": "error", "error": f"Missing .ai/specs/{slug}/01-plan.md. Pass plan_markdown or call init_task_contract first."}
+        gate = _round_gate(task_dir, slug, "wave", args, repo_root)
+        if gate is not None:
+            return gate
         notes = list(size_notes)
         if oversized:   # policy "warn"
             notes += [f"slice '{o['slice_id']}' has {o['n_files']} files (limit {o['limit']} on {o['engine']}): split it next time"
                       for o in oversized]
-        return _run_wave({**args, "_notes": notes}, repo_root, slug, task_dir, slices, wave_dl, key)
+        summary = _run_wave({**args, "_notes": notes}, repo_root, slug, task_dir, slices, wave_dl, key)
+        for r in summary.get("results") or []:
+            out = r.get("output") if isinstance(r.get("output"), dict) else {}
+            if r.get("persona") == "qa-engineer" and out.get("verdict"):
+                _record_verdict(task_dir, f"wave:{r.get('slice_id')}", str(out["verdict"]), str(out.get("summary") or ""))
+        st = _load_task_state(task_dir)
+        summary["counts"] = _task_counts(st)
+        summary["limits"] = {k: v for k, v in _task_limits(st).items() if k in ("max_fix_rounds", "max_waves", "budget_units")}
+        return summary
     finally:
         with _ACTIVE_GUARD:
             _ACTIVE_WAVES.pop(key, None)
@@ -2599,6 +2844,230 @@ def tool_bootstrap_project_context(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------------------
+# Task limits in code (G2): rounds and budget are counted by the tools themselves, per task_slug, in state.json.
+# ---------------------------------------------------------------------------
+DEFAULT_MAX_FIX_ROUNDS = 3
+DEFAULT_MAX_WAVES = 12
+BUDGET_FALLBACK_UNITS = 3_000_000.0   # no usable history: generous, about 2x the largest task seen so far
+BUDGET_FLOOR_UNITS = 1_000_000.0
+_FAIL_VERDICTS = ("fail", "failed", "changes_requested", "reject", "rejected")
+_STATE_LOCK = threading.RLock()       # state.json read-modify-write (waves, delegate_* and the scheduler run concurrently)
+_BUDGET_CACHE: list[Any] = []
+
+
+def _default_budget_units() -> tuple[float, str]:
+    """(units, source). SQUAD_TASK_BUDGET_UNITS when set (0 = off); else 2 x p90 of the units one task used
+    (all its slices) over the last 90 days of metrics.db, at least BUDGET_FLOOR_UNITS; else BUDGET_FALLBACK_UNITS."""
+    raw = (os.environ.get("SQUAD_TASK_BUDGET_UNITS") or "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw)), "env"
+        except ValueError:
+            pass
+    if _BUDGET_CACHE and time.time() - _BUDGET_CACHE[0] < 600:
+        return _BUDGET_CACHE[1], _BUDGET_CACHE[2]
+    value, source = BUDGET_FALLBACK_UNITS, "default"
+    db = _metrics_db_path()
+    if db.is_file():
+        try:
+            import sqlite3
+            con = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=2)
+            try:
+                rows = list(con.execute("SELECT task, units FROM usage WHERE task != '' AND ts > ?", (time.time() - 90 * 86400,)))
+            finally:
+                con.close()
+            per: dict[str, float] = {}
+            for task, units in rows:
+                b = _base_slug(str(task))
+                per[b] = per.get(b, 0.0) + float(units or 0)
+            vals = sorted(v for v in per.values() if v > 0)
+            if len(vals) >= 5:
+                p90 = vals[max(0, -(-90 * len(vals) // 100) - 1)]
+                value, source = max(BUDGET_FLOOR_UNITS, round(2 * p90, -3)), "p90x2"
+        except Exception:
+            pass
+    _BUDGET_CACHE[:] = [time.time(), value, source]
+    return value, source
+
+
+def _task_limits(state: dict[str, Any]) -> dict[str, Any]:
+    lim = dict(state.get("limits") or {})
+    if "max_fix_rounds" not in lim:   # a contract from before the limits keeps its max_fix_iterations
+        legacy = state.get("max_fix_iterations")
+        lim["max_fix_rounds"] = int(legacy) if isinstance(legacy, int) and not isinstance(legacy, bool) else DEFAULT_MAX_FIX_ROUNDS
+    lim.setdefault("max_waves", DEFAULT_MAX_WAVES)
+    if "budget_units" not in lim:
+        lim["budget_units"], lim["budget_source"] = _default_budget_units()
+    return lim
+
+
+def _task_spent_units(slug: str) -> float:
+    try:
+        return float(usage_mod.summarize(usage_mod.load_events(telemetry.TELEMETRY_DIR), task=slug)["total"]["units"])
+    except Exception:
+        return 0.0
+
+
+def _task_counts(state: dict[str, Any]) -> dict[str, Any]:
+    c = state.get("counters") or {}
+    return {"waves": int(c.get("waves", 0)), "fix_rounds": int(state.get("fix_attempts", 0)),
+            "worker_calls": int(c.get("worker_calls", 0))}
+
+
+def _round_gate(task_dir: pathlib.Path, slug: str, kind: str, args: dict[str, Any], repo: pathlib.Path | None = None) -> dict[str, Any] | None:
+    """None = go (and the round is counted); else a structured refusal. kind: wave | fix | qa.
+    wave: refused once max_waves waves ran; wave/fix: refused once fix_rounds (QA/review fail verdicts) exceed
+    max_fix_rounds; every kind: refused once the task's units reached budget_units. force=true + force_reason runs
+    anyway; the override is logged in state.json and telemetry."""
+    with _STATE_LOCK:
+        state = _load_task_state(task_dir)
+        lim = _task_limits(state)
+        counts = _task_counts(state)
+        code, why = "", ""
+        if kind == "wave" and counts["waves"] >= int(lim["max_waves"]):
+            code, why = "round_limit", f"{counts['waves']} waves already ran on this task (max_waves {lim['max_waves']})"
+        elif kind in ("wave", "fix") and counts["fix_rounds"] > int(lim["max_fix_rounds"]):
+            code, why = "round_limit", (f"{counts['fix_rounds']} failed QA/review verdicts on this task "
+                                        f"(max_fix_rounds {lim['max_fix_rounds']})")
+        budget = float(lim.get("budget_units") or 0)
+        spent = None
+        if not code and budget > 0:
+            spent = _task_spent_units(slug)
+            if spent >= budget:
+                code, why = "budget_exceeded", f"the task used {int(spent)} units (budget_units {int(budget)})"
+        if code:
+            force = bool(args.get("force"))
+            reason = str(args.get("force_reason") or "").strip()
+            if not (force and reason):
+                out = {"status": "error", "error_code": code, "task_slug": slug, "counts": counts,
+                       "limits": {k: lim[k] for k in ("max_fix_rounds", "max_waves", "budget_units") if k in lim},
+                       "error": f"Refused: {why}. Stop and report to the user (or re-plan) instead of another round.",
+                       "override": "Only on an explicit user decision: pass force=true with force_reason='<why>' (logged)."}
+                if spent is not None:
+                    out["counts"]["spent_units"] = int(spent)
+                if force and not reason:
+                    out["error"] += " force=true needs a non-empty force_reason."
+                return out
+            state.setdefault("overrides", []).append({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "kind": kind,
+                                                      "error_code": code, "why": why, "reason": reason[:300]})
+            state["overrides"] = state["overrides"][-20:]
+            _emit_event("override", sender=_lead_name(), recipient="squad-mcp", repo=str(repo or ""), task_slug=slug,
+                        status="warn", headline=f"{code} overridden: {reason}"[:300], payload={"kind": kind, "why": why})
+        ctr = state.setdefault("counters", {})
+        ctr["worker_calls"] = int(ctr.get("worker_calls", 0)) + 1
+        if kind == "wave":
+            ctr["waves"] = int(ctr.get("waves", 0)) + 1
+        state.setdefault("limits", lim)
+        _save_task_state(task_dir, state)
+    return None
+
+
+def _record_verdict(task_dir: pathlib.Path, source: str, verdict: str, detail: str = "") -> dict[str, Any]:
+    """Store a QA / review verdict; a failing one opens the next fix round (counted against max_fix_rounds)."""
+    with _STATE_LOCK:
+        state = _load_task_state(task_dir)
+        v = str(verdict or "").strip().lower()
+        if v in _FAIL_VERDICTS:
+            state["fix_attempts"] = int(state.get("fix_attempts", 0)) + 1
+        state.setdefault("verdicts", []).append({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "source": source,
+                                                 "verdict": v[:40], "detail": _clean(detail, 300),
+                                                 "fix_rounds_now": int(state.get("fix_attempts", 0))})
+        state["verdicts"] = state["verdicts"][-50:]
+        _save_task_state(task_dir, state)
+        return state
+
+
+# ---------------------------------------------------------------------------
+# Verified "done" (G2): with a contract test command, a slice is done only when its report records that command with
+# an exit code; otherwise its status is "unverified".
+# ---------------------------------------------------------------------------
+_DONE_STATUSES = ("done", "completed")
+
+
+def _norm_cmd(c: str) -> str:
+    return " ".join(str(c or "").split()).lower()
+
+
+def _verify_done(status: str, parsed: Any, test_command: str) -> tuple[str, dict[str, Any] | None]:
+    if not test_command or status not in _DONE_STATUSES:
+        return status, None
+    want = _norm_cmd(test_command)
+    runs = parsed.get("verification_commands_run") if isinstance(parsed, dict) else None
+    for r in runs if isinstance(runs, list) else []:
+        if not isinstance(r, dict):
+            continue
+        got = _norm_cmd(r.get("command"))
+        ec = r.get("exit_code")
+        if got and (want in got or got in want) and isinstance(ec, int) and not isinstance(ec, bool):
+            info = {"test_command": test_command, "ran": True, "exit_code": ec}
+            return (status if ec == 0 else "unverified"), info
+    return "unverified", {"test_command": test_command, "ran": False,
+                          "note": "the report does not record the contract test command with its exit code"}
+
+
+# ---------------------------------------------------------------------------
+# Context pack (G17): one per task, injected once at the start of every worker prompt (shared cacheable prefix).
+# ---------------------------------------------------------------------------
+def _context_pack_max_bytes() -> int:
+    return max(1000, _env_int("SQUAD_CONTEXT_PACK_MAX_BYTES", 24000))
+
+
+def _context_pack_path(repo_root: pathlib.Path, state: dict[str, Any], explicit: Any = None,
+                       plan_path: Any = None) -> pathlib.Path | None:
+    def resolve(x: Any) -> pathlib.Path:
+        q = pathlib.Path(str(x)).expanduser()
+        return q if q.is_absolute() else repo_root / q
+    for c in (explicit, state.get("context_pack")):
+        if c and resolve(c).is_file():
+            return resolve(c)
+    for pp in (plan_path, state.get("plan_path")):
+        if not pp:
+            continue
+        plan = resolve(pp)
+        stem = plan.with_suffix("") if plan.suffix else plan
+        for cand in (stem.parent / f"{stem.name}.context-pack.md", plan.parent / f"{plan.name}.context-pack.md"):
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _context_pack_block(repo_root: pathlib.Path, task_dir: pathlib.Path, explicit: Any = None, plan_path: Any = None,
+                        plan_text: str | None = None) -> str:
+    """The <context_pack> prompt block ('' = none). Capped at SQUAD_CONTEXT_PACK_MAX_BYTES with a visible note.
+    Skipped when the plan text already embeds the pack (it must appear once)."""
+    try:
+        state = _load_task_state(task_dir)
+    except (OSError, ValueError):
+        state = {}
+    path = _context_pack_path(repo_root, state, explicit, plan_path)
+    if path is None:
+        return ""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return ""
+    text = raw.decode("utf-8", errors="replace").strip()
+    if not text:
+        return ""
+    if plan_text is None:
+        plan_text = _read_capped(task_dir / "01-plan.md", 200000)
+    if text[:300] and text[:300] in (plan_text or ""):
+        return ""
+    cap = _context_pack_max_bytes()
+    try:
+        shown = path.relative_to(repo_root).as_posix()
+    except ValueError:
+        shown = path.name
+    note = ""
+    if len(raw) > cap:
+        text = raw[:cap].decode("utf-8", errors="ignore").rstrip()
+        note = (f"\n[context pack truncated at {cap} of {len(raw)} bytes (SQUAD_CONTEXT_PACK_MAX_BYTES); "
+                f"read {shown} for the rest]")
+    return (f"<context_pack source=\"{_clean(shown, 200)}\">\nTask context pack (target files, symbols, commands): use it "
+            f"instead of exploring the repo from scratch.\n{text}{note}\n</context_pack>")
+
+
 def tool_init_task_contract(args: dict[str, Any]) -> dict[str, Any]:
     repo_root = find_repo_root_real(args["workspace_dir"])
     ai_dir = ensure_ai_dirs(repo_root)
@@ -2620,41 +3089,77 @@ def tool_init_task_contract(args: dict[str, Any]) -> dict[str, Any]:
     }
     scope_file.write_text(json.dumps(scope_payload, indent=2), encoding="utf-8")
 
-    max_fix = int(args.get("max_fix_iterations", 2))
-    state_payload = {
-        "task_slug": slug,
-        "fix_attempts": 0,
-        "max_fix_iterations": max_fix,
-        "history": [],
-    }
-    if not state_file.is_file():
-        state_file.write_text(json.dumps(state_payload, indent=2), encoding="utf-8")
+    with _STATE_LOCK:
+        new = not state_file.is_file()
+        state = {"task_slug": slug, "fix_attempts": 0, "history": []} if new else _load_task_state(task_dir)
+        limits = dict(state.get("limits") or {})
+        if args.get("max_fix_rounds") is not None:
+            limits["max_fix_rounds"] = max(0, int(args["max_fix_rounds"]))
+        elif args.get("max_fix_iterations") is not None:   # older name of the same limit
+            limits["max_fix_rounds"] = max(0, int(args["max_fix_iterations"]))
+        if args.get("max_waves") is not None:
+            limits["max_waves"] = max(1, int(args["max_waves"]))
+        if args.get("budget_units") is not None:
+            limits["budget_units"], limits["budget_source"] = max(0.0, float(args["budget_units"])), "contract"
+        state["limits"] = limits
+        state["limits"] = _task_limits(state)
+        state["max_fix_iterations"] = state["limits"]["max_fix_rounds"]
+        for k in ("test_command", "context_pack", "plan_path"):
+            if args.get(k):
+                state[k] = str(args[k])
+        state.setdefault("counters", {"waves": 0, "worker_calls": 0})
+        _save_task_state(task_dir, state)
 
     (ai_dir / "specs" / "ACTIVE_TASK").write_text(slug, encoding="utf-8")
-    telemetry.emit_event(
+    _emit_event(
         "contract", sender=_lead_name(), recipient="squad-mcp", repo=str(repo_root), task_slug=slug,
         status="ok", headline=f"Contract locked: {slug}",
         payload={"plan": args["plan_markdown"][:3500], "allowed_paths": args["allowed_paths"], "forbidden_paths": args.get("forbidden_paths") or []},
     )
 
-    return {
+    out = {
         "status": "initialized",
         "task_slug": slug,
         "plan_path": str(plan_file),
         "scope_path": str(scope_file),
         "git_excluded": True,
+        "limits": {k: state["limits"][k] for k in ("max_fix_rounds", "max_waves", "budget_units")},
+        "counts": _task_counts(state),
     }
+    pack = _context_pack_path(repo_root, state)
+    if pack is not None:
+        out["context_pack"] = str(pack)
+    return out
 
 
 def _load_task_state(task_dir: pathlib.Path) -> dict[str, Any]:
     state_file = task_dir / "state.json"
     if state_file.is_file():
         return json.loads(state_file.read_text(encoding="utf-8"))
-    return {"fix_attempts": 0, "max_fix_iterations": 2, "history": []}
+    return {"fix_attempts": 0, "max_fix_iterations": DEFAULT_MAX_FIX_ROUNDS, "history": []}
 
 
 def _save_task_state(task_dir: pathlib.Path, state: dict[str, Any]) -> None:
-    (task_dir / "state.json").write_text(json.dumps(state, indent=2), encoding="utf-8")
+    _write_json_atomic(task_dir / "state.json", state)
+
+
+def _append_history(task_dir: pathlib.Path, entry: dict[str, Any]) -> dict[str, Any]:
+    with _STATE_LOCK:
+        state = _load_task_state(task_dir)
+        state.setdefault("history", []).append(entry)
+        _save_task_state(task_dir, state)
+        return state
+
+
+def _apply_verification(parsed: dict[str, Any], res: dict[str, Any], test_command: str) -> None:
+    """delegate_* results: the same verified-done rule as wave slices."""
+    if int(res.get("returncode") or 0) != 0 or not isinstance(parsed, dict):
+        return
+    status = str(parsed.get("status") or "")
+    new, info = _verify_done(status, parsed, str(test_command or ""))
+    if info is not None:
+        parsed["verification"] = info
+        parsed["status"] = new
 
 
 def tool_delegate_implementer(args: dict[str, Any]) -> dict[str, Any]:
@@ -2665,14 +3170,13 @@ def tool_delegate_implementer(args: dict[str, Any]) -> dict[str, Any]:
     if not (task_dir / "01-plan.md").is_file():
         return {"status": "error", "error": f"Missing .ai/specs/{slug}/01-plan.md. Call init_task_contract first."}
 
+    gate = _round_gate(task_dir, slug, "fix", args, repo_root)
+    if gate is not None:
+        if gate.get("error_code") == "round_limit":
+            gate["message"] = "Circuit breaker tripped: maximum implementer<->QA fix cycles exceeded. Escalate root cause to user."
+        return gate
     state = _load_task_state(task_dir)
-    if state["fix_attempts"] > state["max_fix_iterations"]:
-        return {
-            "status": "circuit_breaker_tripped",
-            "fix_attempts": state["fix_attempts"],
-            "max_fix_iterations": state["max_fix_iterations"],
-            "message": "Circuit breaker tripped: maximum implementer<->QA fix cycles exceeded. Escalate root cause to user.",
-        }
+    pack_block = _context_pack_block(repo_root, task_dir, args.get("context_pack"))
 
     glm_model = args.get("glm_model") or "zai-coding-plan/glm-5.4"
     instruction = args["instruction"]
@@ -2687,6 +3191,7 @@ def tool_delegate_implementer(args: dict[str, Any]) -> dict[str, Any]:
         scope_data.get("forbidden_paths") or [],
         f"ACTIVE TASK `{slug}`:\n{instruction}\nRun quiet build/compile verification before finishing.",
         inline_schema_json=schema_text,
+        context_pack=pack_block,
     )
     prompt_gemini = _build_cached_worker_prompt(
         repo_root,
@@ -2695,6 +3200,7 @@ def tool_delegate_implementer(args: dict[str, Any]) -> dict[str, Any]:
         scope_data.get("forbidden_paths") or [],
         f"ACTIVE TASK `{slug}`:\n{instruction}\nRun quiet build/compile verification before finishing.",
         inline_schema_json=None,
+        context_pack=pack_block,
     )
 
     before = git_changed_paths(repo_root)
@@ -2752,19 +3258,17 @@ def tool_delegate_implementer(args: dict[str, Any]) -> dict[str, Any]:
     if violations:
         parsed["scope_violations_reverted"] = violations
         parsed["status"] = "blocked"
+    _apply_verification(parsed, res, args.get("test_command") or state.get("test_command") or "")
 
     (task_dir / "02-impl-summary.json").write_text(json.dumps(parsed, indent=2), encoding="utf-8")
-    _emit_result("core-implementer", repo_root, slug, effective_model, parsed, bool(res.get("failover_used")))
-    state["history"].append(
-        {
-            "step": "core-implementer",
-            "model": effective_model,
-            "failover": bool(res.get("failover_used")),
-            "duration_sec": res["duration_sec"],
-            "rc": res["returncode"],
-        }
-    )
-    _save_task_state(task_dir, state)
+    _emit_result("core-implementer", repo_root, slug, effective_model, parsed, bool(res.get("failover_used")), rc=res.get("returncode"))
+    _append_history(task_dir, {
+        "step": "core-implementer",
+        "model": effective_model,
+        "failover": bool(res.get("failover_used")),
+        "duration_sec": res["duration_sec"],
+        "rc": res["returncode"],
+    })
     return {
         "worker": "core-implementer",
         "model": effective_model,
@@ -2786,6 +3290,9 @@ def tool_delegate_ui_specialist(args: dict[str, Any]) -> dict[str, Any]:
     if not (task_dir / "01-plan.md").is_file():
         return {"status": "error", "error": f"Missing .ai/specs/{slug}/01-plan.md. Call init_task_contract first."}
 
+    gate = _round_gate(task_dir, slug, "fix", args, repo_root)
+    if gate is not None:
+        return gate
     state = _load_task_state(task_dir)
     complexity = args.get("complexity") or "standard"
     gemini_model = resolve_gemini_model(
@@ -2805,6 +3312,7 @@ def tool_delegate_ui_specialist(args: dict[str, Any]) -> dict[str, Any]:
         scope_data.get("forbidden_paths") or [],
         f"ACTIVE UI TASK `{slug}`:\n{instruction}\nStay inside frontend `allowed_paths` and run quiet frontend typecheck/build.",
         inline_schema_json=None,
+        context_pack=_context_pack_block(repo_root, task_dir, args.get("context_pack")),
     )
 
     before = git_changed_paths(repo_root)
@@ -2823,14 +3331,12 @@ def tool_delegate_ui_specialist(args: dict[str, Any]) -> dict[str, Any]:
     if violations:
         parsed["scope_violations_reverted"] = violations
         parsed["status"] = "blocked"
+    _apply_verification(parsed, res, args.get("test_command") or state.get("test_command") or "")
 
     (task_dir / "02-ui-summary.json").write_text(json.dumps(parsed, indent=2), encoding="utf-8")
     ui_model = res.get("actual_model", gemini_model)
-    _emit_result("ui-specialist", repo_root, slug, ui_model, parsed, bool(res.get("failover_used")))
-    state["history"].append(
-        {"step": "ui-specialist", "model": ui_model, "duration_sec": res["duration_sec"], "rc": res["returncode"]}
-    )
-    _save_task_state(task_dir, state)
+    _emit_result("ui-specialist", repo_root, slug, ui_model, parsed, bool(res.get("failover_used")), rc=res.get("returncode"))
+    _append_history(task_dir, {"step": "ui-specialist", "model": ui_model, "duration_sec": res["duration_sec"], "rc": res["returncode"]})
     return {
         "worker": "ui-specialist",
         "model": ui_model,
@@ -2851,9 +3357,13 @@ def tool_delegate_qa(args: dict[str, Any]) -> dict[str, Any]:
     if not (task_dir / "01-plan.md").is_file():
         return {"status": "error", "error": f"Missing .ai/specs/{slug}/01-plan.md. Call init_task_contract first."}
 
+    gate = _round_gate(task_dir, slug, "qa", args, repo_root)
+    if gate is not None:
+        return gate
     glm_model = args.get("glm_model") or "zai-coding-plan/glm-5.4"
-    test_command = args.get("test_command") or ""
+    test_command = args.get("test_command") or _load_task_state(task_dir).get("test_command") or ""
     run_e2e = bool(args.get("run_e2e", False))
+    pack_block = _context_pack_block(repo_root, task_dir, args.get("context_pack"))
     instruction = args.get("instruction") or "Write/verify regression tests for 01-plan.md and execute test suite."
     schema_text = (SCHEMAS_DIR / "qa-report.schema.json").read_text(encoding="utf-8")
 
@@ -2864,10 +3374,12 @@ def tool_delegate_qa(args: dict[str, Any]) -> dict[str, Any]:
         f"{'E2E browser verification requested: use Playwright MCP or playwright-cli skill.' if run_e2e else ''}"
     )
     prompt_opencode = _build_cached_worker_prompt(
-        repo_root, task_dir / "01-plan.md", ["tests/**", "test/**", "*Tests/**"], ["src/**"], qa_assignment, inline_schema_json=schema_text
+        repo_root, task_dir / "01-plan.md", ["tests/**", "test/**", "*Tests/**"], ["src/**"], qa_assignment, inline_schema_json=schema_text,
+        context_pack=pack_block,
     )
     prompt_gemini = _build_cached_worker_prompt(
-        repo_root, task_dir / "01-plan.md", ["tests/**", "test/**", "*Tests/**"], ["src/**"], qa_assignment, inline_schema_json=None
+        repo_root, task_dir / "01-plan.md", ["tests/**", "test/**", "*Tests/**"], ["src/**"], qa_assignment, inline_schema_json=None,
+        context_pack=pack_block,
     )
 
     before = git_changed_paths(repo_root)
@@ -2928,21 +3440,18 @@ def tool_delegate_qa(args: dict[str, Any]) -> dict[str, Any]:
         parsed["verdict"] = "blocked"
 
     (task_dir / "03-qa-report.json").write_text(json.dumps(parsed, indent=2), encoding="utf-8")
-    _emit_result("qa-engineer", repo_root, slug, effective_qa_model, parsed, bool(res.get("failover_used")))
+    _emit_result("qa-engineer", repo_root, slug, effective_qa_model, parsed, bool(res.get("failover_used")), rc=res.get("returncode"))
 
-    if parsed.get("verdict") == "fail":
-        state["fix_attempts"] = state.get("fix_attempts", 0) + 1
-    state["history"].append(
-        {
+    with _STATE_LOCK:
+        state = _record_verdict(task_dir, "delegate_qa", str(parsed.get("verdict") or ""), str(parsed.get("summary") or ""))
+        state = _append_history(task_dir, {
             "step": "qa-engineer",
             "model": effective_qa_model,
             "failover": bool(res.get("failover_used")),
             "verdict": parsed.get("verdict", "unknown"),
-            "fix_attempts_now": state["fix_attempts"],
+            "fix_attempts_now": int(state.get("fix_attempts", 0)),
             "duration_sec": res["duration_sec"],
-        }
-    )
-    _save_task_state(task_dir, state)
+        })
 
     return {
         "worker": "qa-engineer",
@@ -2951,8 +3460,8 @@ def tool_delegate_qa(args: dict[str, Any]) -> dict[str, Any]:
         "failover_reason": res.get("failover_reason", ""),
         "returncode": res["returncode"],
         "duration_sec": res["duration_sec"],
-        "fix_attempts": state["fix_attempts"],
-        "max_fix_iterations": state["max_fix_iterations"],
+        "fix_attempts": int(state.get("fix_attempts", 0)),
+        "max_fix_iterations": _task_limits(state)["max_fix_rounds"],
         "scope_violations_reverted": violations,
         "qa_report": parsed,
     }
@@ -2981,6 +3490,10 @@ def tool_collect_review_bundle(args: dict[str, Any]) -> dict[str, Any]:
 
     max_diff_chars = int(args.get("max_diff_chars", 12000))
     truncated = len(diff_filtered) > max_diff_chars
+    verdict = str(args.get("verdict") or "").strip().lower()
+    if verdict and task_dir.is_dir():
+        _record_verdict(task_dir, "review", verdict, str(args.get("verdict_notes") or ""))
+    st = _load_task_state(task_dir) if (task_dir / "state.json").is_file() else {}
     return {
         "task_slug": slug,
         "git_status": status_out,
@@ -2992,6 +3505,9 @@ def tool_collect_review_bundle(args: dict[str, Any]) -> dict[str, Any]:
         "qa_report": guardrail.load_json_safe(task_dir / "03-qa-report.json"),
         "state": guardrail.load_json_safe(task_dir / "state.json"),
         "team_board": _board_digest(slug, repo_root, limit=2400),
+        **({"counts": _task_counts(st), "limits": {k: v for k, v in _task_limits(st).items()
+                                                   if k in ("max_fix_rounds", "max_waves", "budget_units")}} if st else {}),
+        **({"verdict_recorded": verdict} if verdict else {}),
     }
 
 
@@ -3033,6 +3549,308 @@ def tool_list_idle_tasks(args: dict[str, Any]) -> dict[str, Any]:
     except zcode_idle.ZCodeIdleError as exc:
         return {"status": "error", "error": str(exc)}
 
+# ---------------------------------------------------------------------------
+# Server-side scheduler (G10, opt-in MVP). schedule_tasks persists a task graph to <repo>/.ai/schedule.json; a
+# background runner in this server process dispatches ready tasks (all depends_on done) as dispatch_parallel_wave
+# calls, at most SQUAD_MAX_LANES at once and one active wave per worktree. A task is done when every slice of every
+# wave reports done (and its gate_command, if any, exits 0); otherwise it becomes needs_lead and only its dependents
+# wait. The lead wakes by polling schedule_status (optionally long-polling with wait_sec).
+# ---------------------------------------------------------------------------
+SCHEDULE_FILE = "schedule.json"
+_SCHED_COND = threading.Condition(threading.RLock())
+_SCHEDULES: dict[str, dict[str, Any]] = {}      # schedule file path -> schedule
+_SCHED_STATE: dict[str, Any] = {"runner": None}
+_SCHED_OK_SLICE = ("done", "completed", "pass")
+_SCHED_FINAL = ("done", "needs_lead", "cancelled")
+
+
+def _max_lanes() -> int:
+    return max(1, _env_int("SQUAD_MAX_LANES", 4))
+
+
+def _sched_path(repo: pathlib.Path) -> pathlib.Path:
+    return repo / ".ai" / SCHEDULE_FILE
+
+
+def _sched_save(key: str) -> None:
+    sch = _SCHEDULES.get(key)
+    if sch is None:
+        return
+    sch["version"] = int(sch.get("version", 0)) + 1
+    sch["updated_at"] = round(time.time(), 3)
+    try:
+        _write_json_atomic(pathlib.Path(key), sch)
+    except OSError:
+        pass
+    _SCHED_COND.notify_all()
+
+
+def _sched_load(path: pathlib.Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) and isinstance(data.get("tasks"), list) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _sched_task_view(sch: dict[str, Any], t: dict[str, Any]) -> str:
+    """Display state: a pending task whose dependency needs the lead is 'blocked'."""
+    st = t.get("state", "pending")
+    if st == "pending":
+        by = {x["task_slug"]: x for x in sch["tasks"]}
+        if any(by.get(d, {}).get("state") in ("needs_lead", "cancelled") for d in t.get("depends_on") or []):
+            return "blocked"
+        if any(by.get(d, {}).get("state") != "done" for d in t.get("depends_on") or []):
+            return "waiting"
+        return "ready"
+    return st
+
+
+def _sched_free_slots() -> bool:
+    sl = providers.slots()
+    return any(v["free"] != 0 for k, v in sl.items() if k in ("glm", "gemini"))
+
+
+def _sched_tick() -> bool:
+    """Start every ready task that fits (caller holds _SCHED_COND). False = nothing is running or startable."""
+    alive = False
+    for key, sch in list(_SCHEDULES.items()):
+        running = [t for t in sch["tasks"] if t.get("state") == "running"]
+        busy_repos = {t["workspace_dir"] for t in running}
+        with _ACTIVE_GUARD:
+            busy_repos |= {k[0] for k in _ACTIVE_WAVES}
+        lanes = int(sch.get("max_lanes") or _max_lanes())
+        for t in sch["tasks"]:
+            if len(running) >= lanes:
+                break
+            if _sched_task_view(sch, t) != "ready" or t["workspace_dir"] in busy_repos:
+                continue
+            if running and not _sched_free_slots():
+                break   # every GLM/Gemini slot is taken: a new lane would only queue
+            t.update(state="running", started_at=round(time.time(), 3), error="")
+            running.append(t)
+            busy_repos.add(t["workspace_dir"])
+            threading.Thread(target=_sched_run_task, args=(key, t["task_slug"]), daemon=True,
+                             name=f"sched-{t['task_slug']}").start()
+            _emit_event("schedule", sender="squad-mcp", recipient=_lead_name(), repo=t["workspace_dir"], task_slug=t["task_slug"],
+                        status="working", headline=f"scheduler started {t['task_slug']}")
+            _sched_save(key)
+        if running or any(_sched_task_view(sch, t) in ("ready",) for t in sch["tasks"]):
+            alive = True
+    return alive
+
+
+def _sched_runner() -> None:
+    with _SCHED_COND:
+        try:
+            while _sched_tick():
+                _SCHED_COND.wait(timeout=2.0)
+        finally:
+            _SCHED_STATE["runner"] = None
+
+
+def _sched_ensure_runner() -> None:
+    with _SCHED_COND:
+        r = _SCHED_STATE.get("runner")
+        if r is None or not r.is_alive():
+            r = threading.Thread(target=_sched_runner, daemon=True, name="squad-scheduler")
+            _SCHED_STATE["runner"] = r
+            r.start()
+        _SCHED_COND.notify_all()
+
+
+def _sched_finish(key: str, slug: str, state: str, **extra: Any) -> None:
+    with _SCHED_COND:
+        sch = _SCHEDULES.get(key)
+        t = next((x for x in (sch or {}).get("tasks", []) if x["task_slug"] == slug), None)
+        if t is None:
+            return
+        t.update(state=state, finished_at=round(time.time(), 3), **extra)
+        _emit_event("schedule", sender="squad-mcp", recipient=_lead_name(), repo=t["workspace_dir"], task_slug=slug,
+                    status="ok" if state == "done" else "warn",
+                    headline=f"scheduler: {slug} {state}" + (f" ({extra.get('error')})" if extra.get("error") else ""))
+        _sched_save(key)
+
+
+def _sched_run_task(key: str, slug: str) -> None:
+    with _SCHED_COND:
+        t = dict(next(x for x in _SCHEDULES[key]["tasks"] if x["task_slug"] == slug))
+    try:
+        waves = t.get("waves") or []
+        for wi in range(int(t.get("wave_index") or 0), len(waves)):
+            args: dict[str, Any] = {"workspace_dir": t["workspace_dir"], "task_slug": slug, "slices": waves[wi], "detail": True}
+            for k in ("plan_markdown", "context_pack", "plan_path", "test_command", "wave_timeout_sec", "isolate_worktrees",
+                      "forbidden_paths"):
+                if t.get(k) not in (None, ""):
+                    args[k] = t[k]
+            _set_deadline(None)
+            _DL.received = time.time()
+            res = tool_dispatch_parallel_wave(args)
+            results = res.get("results") if isinstance(res, dict) else None
+            ok_states = _SCHED_OK_SLICE + (("unverified",) if t.get("gate_command") else ())
+            compact = [{"id": r.get("slice_id"), "status": r.get("status") or (r.get("output") or {}).get("status")}
+                       for r in results or [] if isinstance(r, dict)]
+            bad = [c for c in compact if str(c["status"]) not in ok_states]
+            with _SCHED_COND:
+                live = next(x for x in _SCHEDULES[key]["tasks"] if x["task_slug"] == slug)
+                live.setdefault("waves_run", []).append({"wave": wi, "status": (res or {}).get("status"), "slices": compact})
+                live["wave_index"] = wi + 1
+                _sched_save(key)
+            if not isinstance(res, dict) or res.get("status") == "error" or results is None:
+                err = (res or {}).get("error_code") or _clean((res or {}).get("error") or "wave error", 200)
+                return _sched_finish(key, slug, "needs_lead", error=f"wave {wi + 1}: {err}")
+            if bad or res.get("slices_without_result"):
+                return _sched_finish(key, slug, "needs_lead",
+                                     error=f"wave {wi + 1}: " + ", ".join(f"{c['id']}={c['status']}" for c in bad)[:300]
+                                     or f"wave {wi + 1}: slices without result")
+        gate = str(t.get("gate_command") or "").strip()
+        if gate:
+            try:
+                g = subprocess.run(gate, shell=True, cwd=t["workspace_dir"], text=True, capture_output=True,
+                                   timeout=max(30, _env_int("SQUAD_GATE_TIMEOUT_SEC", 900)), encoding="utf-8", errors="replace")
+                rc, tail = g.returncode, (g.stdout + g.stderr)[-600:]
+            except subprocess.TimeoutExpired:
+                rc, tail = 124, "gate command timed out"
+            if rc != 0:
+                return _sched_finish(key, slug, "needs_lead", error=f"gate exit {rc}", gate={"exit": rc, "tail": _clean(tail, 600)})
+            return _sched_finish(key, slug, "done", gate={"exit": 0})
+        return _sched_finish(key, slug, "done")
+    except Exception as exc:   # noqa: BLE001 - a crashed task must free its lane
+        return _sched_finish(key, slug, "needs_lead", error=f"{type(exc).__name__}: {exc}"[:300])
+
+
+def _sched_validate(tasks: list[dict[str, Any]], existing: dict[str, dict[str, Any]]) -> str:
+    seen: set[str] = set()
+    for t in tasks:
+        slug = t["task_slug"]
+        if slug in seen:
+            return f"duplicate task_slug '{slug}'"
+        seen.add(slug)
+        if not t["waves"]:
+            return f"task '{slug}' has no slices"
+    known = set(existing) | seen
+    for t in tasks:
+        for d in t["depends_on"]:
+            if d not in known:
+                return f"task '{t['task_slug']}' depends on unknown task '{d}'"
+    graph = {**{k: list(v.get("depends_on") or []) for k, v in existing.items()}, **{t["task_slug"]: t["depends_on"] for t in tasks}}
+    state: dict[str, int] = {}
+
+    def cyclic(n: str) -> bool:
+        if state.get(n) == 1:
+            return True
+        if state.get(n) == 2:
+            return False
+        state[n] = 1
+        if any(cyclic(m) for m in graph.get(n, [])):
+            return True
+        state[n] = 2
+        return False
+    for n in graph:
+        if cyclic(n):
+            return f"dependency cycle through '{n}'"
+    return ""
+
+
+def tool_schedule_tasks(args: dict[str, Any]) -> dict[str, Any]:
+    repo = find_repo_root_real(args["workspace_dir"])
+    ensure_ai_dirs(repo)
+    path = _sched_path(repo)
+    key = str(path)
+    tasks_in: list[dict[str, Any]] = []
+    for raw in args.get("tasks") or []:
+        slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(raw.get("task_slug") or "").strip()).strip("-")
+        if not slug:
+            return {"status": "error", "error": "every task needs a task_slug"}
+        waves = raw.get("waves") or ([raw["slices"]] if raw.get("slices") else [])
+        if not all(isinstance(w, list) and w for w in waves):
+            return {"status": "error", "error": f"task '{slug}': waves must be non-empty lists of slices"}
+        ws = str(find_repo_root_real(str(raw.get("workspace_dir") or repo)))
+        rec = {"task_slug": slug, "workspace_dir": ws, "depends_on": [str(d) for d in raw.get("depends_on") or []],
+               "waves": waves, "state": "pending", "wave_index": 0}
+        for k in ("plan_markdown", "context_pack", "plan_path", "test_command", "gate_command", "wave_timeout_sec",
+                  "isolate_worktrees", "forbidden_paths"):
+            if raw.get(k) not in (None, ""):
+                rec[k] = raw[k]
+        tasks_in.append(rec)
+    with _SCHED_COND:
+        sch = _SCHEDULES.get(key)
+        if sch is None:
+            sch = _sched_load(path) or {"tasks": []}
+            for t in sch["tasks"]:   # a task that was running in a server process that is gone: the lead decides
+                if t.get("state") == "running":
+                    t.update(state="needs_lead", error="server restarted while this task ran: check wave_result / git status")
+            _SCHEDULES[key] = sch
+        existing = {t["task_slug"]: t for t in sch["tasks"]}
+        for slug in args.get("cancel") or []:
+            t = existing.get(str(slug))
+            if t is not None and t.get("state") == "pending":
+                t["state"] = "cancelled"
+        replace = [t for t in tasks_in if t["task_slug"] in existing]
+        for t in replace:
+            if existing[t["task_slug"]].get("state") == "running":
+                return {"status": "error", "error": f"task '{t['task_slug']}' is running; wait for it or use another task_slug"}
+        keep = {k: v for k, v in existing.items() if k not in {t["task_slug"] for t in tasks_in}}
+        err = _sched_validate(tasks_in, keep)
+        if err:
+            return {"status": "error", "error": err}
+        sch["tasks"] = list(keep.values()) + tasks_in
+        if args.get("max_lanes"):
+            sch["max_lanes"] = max(1, int(args["max_lanes"]))
+        sch.setdefault("created_at", round(time.time(), 3))
+        sch["pid"] = os.getpid()
+        _sched_save(key)
+    _sched_ensure_runner()
+    return tool_schedule_status({"workspace_dir": str(repo)})
+
+
+def tool_schedule_status(args: dict[str, Any]) -> dict[str, Any]:
+    repo = find_repo_root_real(args["workspace_dir"])
+    path = _sched_path(repo)
+    key = str(path)
+    try:
+        wait = max(0.0, float(args.get("wait_sec") or 0))
+    except (TypeError, ValueError):
+        wait = 0.0
+    rem = _remaining_sec()
+    if rem is not None:
+        wait = min(wait, max(0.0, rem - 5))
+    with _SCHED_COND:
+        sch = _SCHEDULES.get(key)
+        loaded = sch is not None
+        if sch is not None and wait > 0:
+            v0, end = sch.get("version"), time.time() + wait
+            while sch.get("version") == v0 and time.time() < end and any(t.get("state") not in _SCHED_FINAL for t in sch["tasks"]):
+                _SCHED_COND.wait(timeout=min(1.0, end - time.time()))
+        if sch is None:
+            sch = _sched_load(path)
+        if sch is None:
+            return {"status": "none", "hint": "No schedule in this repo. Create one with schedule_tasks."}
+        rows, counts = [], {}
+        now = time.time()
+        for t in sch["tasks"]:
+            view = _sched_task_view(sch, t)
+            counts[view] = counts.get(view, 0) + 1
+            dur = ""
+            if t.get("started_at"):
+                dur = f"{int((t.get('finished_at') or now) - t['started_at'])}s"
+            rows.append({"task": t["task_slug"], "state": view, "wave": f"{t.get('wave_index', 0)}/{len(t.get('waves') or [])}",
+                         "deps": ",".join(t.get("depends_on") or []), "dur": dur, "note": _clean(t.get("error") or "", 160)})
+        table = ["task | state | wave | deps | dur | note"] + [
+            f"{r['task']} | {r['state']} | {r['wave']} | {r['deps'] or '-'} | {r['dur'] or '-'} | {r['note'] or '-'}" for r in rows]
+        running = counts.get("running", 0)
+        out = {"status": "finished" if all(t.get("state") in _SCHED_FINAL for t in sch["tasks"]) else "active",
+               "counts": counts, "lanes": {"running": running, "max": int(sch.get("max_lanes") or _max_lanes())},
+               "table": "\n".join(table), "version": sch.get("version", 0)}
+        if not loaded and out["status"] == "active":
+            out["status"] = "paused"
+            out["hint"] = "This server process is not running the schedule (restart?). Resume with schedule_tasks {workspace_dir, tasks: []}."
+        elif counts.get("needs_lead") or counts.get("blocked"):
+            out["hint"] = ("Tasks in needs_lead failed (see note; slice details via wave_result). Fix and re-submit them with "
+                           "schedule_tasks (same task_slug); their blocked dependents start afterwards.")
+        return out
+
+
 TOOLS_SPEC = [
     {
         "name": "inspect_project_context",
@@ -3059,6 +3877,11 @@ TOOLS_SPEC = [
                 "wave_timeout_sec": {"type": "integer", "default": 1200, "description": "Hard wall-clock cap for the whole wave, counted from when the request was read (max 1700); workers still running are killed and reported as status 'timeout' (exit 124) so the call always returns before the client's own 1800 s timeout. The result is always saved to .ai/specs/<slug>/02-parallel-wave.json (read it with wave_result)."},
                 "isolate_worktrees": {"type": "boolean", "default": False, "description": "Set true when parallel slices run concurrent compiler builds that lock shared obj/target folders."},
                 "detail": {"type": "boolean", "default": False, "description": "Return the full per-slice records instead of the compact view (they are always in 02-parallel-wave.json)."},
+                "context_pack": {"type": "string", "description": "Path of the task's context pack (target files, symbols, commands). Injected once at the start of every worker prompt (shared cacheable prefix, max SQUAD_CONTEXT_PACK_MAX_BYTES). Default: the contract's context_pack, or <plan stem>.context-pack.md next to plan_path."},
+                "plan_path": {"type": "string", "description": "Plan file of the task; its sibling <stem>.context-pack.md is used as the context pack."},
+                "test_command": {"type": "string", "description": "Contract test command (default: the contract's). An implementer/UI slice is 'done' only when its report records this command with exit code 0; otherwise its status is 'unverified'."},
+                "force": {"type": "boolean", "default": False, "description": "Run although a task limit (round_limit / budget_exceeded) refused it. Only on an explicit user decision; needs force_reason; logged."},
+                "force_reason": {"type": "string"},
                 "slices": {
                     "type": "array",
                     "items": {
@@ -3070,7 +3893,8 @@ TOOLS_SPEC = [
                             "allowed_paths": {"type": "array", "items": {"type": "string"}},
                             "forbidden_paths": {"type": "array", "items": {"type": "string"}},
                             "instruction": {"type": "string"},
-                            "engine": {"type": "string", "enum": ["auto", "glm", "gemini"], "default": "auto"},
+                            "engine": {"type": "string", "enum": ["auto", "glm", "gemini", "codex"], "default": "auto",
+                                       "description": "auto = the healthy engine with the best measured success rate (then fewest units per success) for this persona in this repo once it has >= 3 runs; otherwise GLM/Gemini spread. An explicit engine is always honoured."},
                             "complexity": {
                                 "type": "string",
                                 "enum": ["fast", "standard", "deep"],
@@ -3082,6 +3906,8 @@ TOOLS_SPEC = [
                             "timeout_sec": {"type": "integer", "description": "Per-worker timeout for this slice (min 60); the wave deadline is the hard cap. Omit it: the default is 2x the engine's measured p95 duration (600-1500 s). Worker output is streamed to .ai/specs/<slug>/<slice_id>.log; a worker with no sign of life for SQUAD_WORKER_SILENCE_SEC is killed as 'stalled'."},
                             "planned_files": {"type": "array", "items": {"type": "string"}, "description": "Files this slice expects to touch. With allowed_paths it is counted against the slice budget (max 6 files, 4 on GLM): bigger slices are rejected, split them."},
                             "resume_from": {"type": "string", "description": "slice_id of an earlier attempt that timed out / stalled: the worker gets that attempt's result and the current diff of its paths and continues instead of starting over."},
+                            "test_command": {"type": "string", "description": "Overrides the wave/contract test command for this slice."},
+                            "context_pack": {"type": "string", "description": "Overrides the wave context pack for this slice."},
                         },
                     },
                 },
@@ -3141,7 +3967,7 @@ TOOLS_SPEC = [
     },
     {
         "name": "init_task_contract",
-        "description": "Creates the locked contract (.ai/specs/<task_slug>/01-plan.md + 01-scope.json) before delegating to GLM 5.4 or Gemini 4 workers.",
+        "description": "Creates the locked contract (.ai/specs/<task_slug>/01-plan.md + 01-scope.json + state.json) before delegating to GLM 5.4 or Gemini 4 workers. The contract carries the task limits that the worker tools enforce themselves: waves (max_waves), fix rounds = failed QA/review verdicts (max_fix_rounds) and units (budget_units); a refused call returns error_code round_limit or budget_exceeded with the counts. Calling it again updates only the limits/fields you pass; counters are kept.",
         "inputSchema": {
             "type": "object",
             "required": ["workspace_dir", "task_slug", "plan_markdown", "allowed_paths"],
@@ -3151,7 +3977,13 @@ TOOLS_SPEC = [
                 "plan_markdown": {"type": "string", "description": "Exact step-by-step specification, acceptance criteria, and required tests."},
                 "allowed_paths": {"type": "array", "items": {"type": "string"}, "description": "Glob patterns of files workers are allowed to create/modify."},
                 "forbidden_paths": {"type": "array", "items": {"type": "string"}, "description": "Glob patterns explicitly off-limits."},
-                "max_fix_iterations": {"type": "integer", "default": 2},
+                "max_fix_iterations": {"type": "integer", "description": "Older name of max_fix_rounds."},
+                "max_fix_rounds": {"type": "integer", "default": 3, "description": "Fix rounds allowed after failed QA/review verdicts; the next wave/implementer call after that is refused (round_limit)."},
+                "max_waves": {"type": "integer", "default": 12, "description": "dispatch_parallel_wave calls allowed on this task_slug."},
+                "budget_units": {"type": "number", "description": "Unit budget of the task (all its workers). Default SQUAD_TASK_BUDGET_UNITS, else 2 x p90 of measured tasks; 0 = off."},
+                "test_command": {"type": "string", "description": "Contract test command: an implementer/UI result is 'done' only when it records this command with exit 0, else 'unverified'."},
+                "plan_path": {"type": "string", "description": "Plan file (e.g. thoughts/plans/<stem>.md); <stem>.context-pack.md next to it becomes the context pack."},
+                "context_pack": {"type": "string", "description": "Explicit context pack file, injected once at the start of every worker prompt of this task."},
             },
         },
     },
@@ -3165,6 +3997,10 @@ TOOLS_SPEC = [
                 "workspace_dir": {"type": "string"},
                 "task_slug": {"type": "string"},
                 "instruction": {"type": "string", "description": "Focused slice instruction referencing 01-plan.md."},
+                "force": {"type": "boolean", "default": False, "description": "Run although a task limit (round_limit / budget_exceeded) refused it. Only on an explicit user decision; needs force_reason; logged."},
+                "force_reason": {"type": "string"},
+                "context_pack": {"type": "string"},
+                "test_command": {"type": "string"},
                 "complexity": {"type": "string", "enum": ["fast", "standard", "deep"], "default": "standard"},
                 "glm_model": {"type": "string", "default": "zai-coding-plan/glm-5.4"},
             },
@@ -3180,6 +4016,10 @@ TOOLS_SPEC = [
                 "workspace_dir": {"type": "string"},
                 "task_slug": {"type": "string"},
                 "instruction": {"type": "string"},
+                "force": {"type": "boolean", "default": False, "description": "Run although a task limit (round_limit / budget_exceeded) refused it. Only on an explicit user decision; needs force_reason; logged."},
+                "force_reason": {"type": "string"},
+                "context_pack": {"type": "string"},
+                "test_command": {"type": "string"},
                 "complexity": {"type": "string", "enum": ["fast", "standard", "deep"], "default": "standard"},
                 "gemini_model": {"type": "string", "description": "Optional override (defaults to gemini-4-carbon-medium for standard UI, gemini-4-carbon-high for deep)."},
             },
@@ -3195,7 +4035,10 @@ TOOLS_SPEC = [
                 "workspace_dir": {"type": "string"},
                 "task_slug": {"type": "string"},
                 "instruction": {"type": "string"},
-                "test_command": {"type": "string", "description": "Exact test runner command (e.g. 'dotnet test', 'pytest', 'npm test')."},
+                "test_command": {"type": "string", "description": "Exact test runner command (e.g. 'dotnet test', 'pytest', 'npm test'). Default: the contract's test_command."},
+                "force": {"type": "boolean", "default": False, "description": "Run although a task limit (round_limit / budget_exceeded) refused it. Only on an explicit user decision; needs force_reason; logged."},
+                "force_reason": {"type": "string"},
+                "context_pack": {"type": "string"},
                 "run_e2e": {"type": "boolean", "default": False},
                 "complexity": {"type": "string", "enum": ["fast", "standard", "deep"], "default": "standard"},
                 "glm_model": {"type": "string", "default": "zai-coding-plan/glm-5.4"},
@@ -3234,14 +4077,67 @@ TOOLS_SPEC = [
     },
     {
         "name": "collect_review_bundle",
-        "description": "Collects git diff, scope contract, implementer summary, and QA report for Opus 5.5 final architectural & security review.",
+        "description": "Collects git diff, scope contract, implementer summary, and QA report for Opus 5.5 final architectural & security review. Pass verdict to record the review decision: changes_requested / reject / fail opens a fix round (counted against max_fix_rounds).",
         "inputSchema": {
             "type": "object",
             "required": ["workspace_dir", "task_slug"],
             "properties": {
                 "workspace_dir": {"type": "string"},
                 "task_slug": {"type": "string"},
+                "verdict": {"type": "string", "enum": ["approve", "pass", "changes_requested", "reject", "fail"]},
+                "verdict_notes": {"type": "string"},
             },
+        },
+    },
+    {
+        "name": "schedule_tasks",
+        "description": ("OPT-IN server-side scheduler. Persists a task graph to <repo>/.ai/schedule.json and runs it in the background: "
+                        "each task (task_slug, own workspace_dir/worktree, depends_on[], slices[] or waves[[slices]]) is dispatched as "
+                        "dispatch_parallel_wave once all its dependencies are done, at most SQUAD_MAX_LANES (default 4) tasks at once, "
+                        "one active wave per worktree, workers queued on the provider slots. A task is done when every slice reports "
+                        "done (and gate_command exits 0); otherwise it becomes needs_lead and only its dependents wait. Returns at once: "
+                        "the lead is NOT called back. Poll schedule_status (wait_sec long-polls until something changes; progress "
+                        "notifications keep that call alive) and act only on needs_lead or finished. Re-submitting a task_slug replaces "
+                        "it (not while running); tasks=[] resumes a schedule after a server restart; cancel=[slugs] drops pending tasks."),
+        "inputSchema": {
+            "type": "object",
+            "required": ["workspace_dir"],
+            "properties": {
+                "workspace_dir": {"type": "string", "description": "Repo that holds .ai/schedule.json (and the default worktree of the tasks)."},
+                "max_lanes": {"type": "integer", "description": "Concurrent tasks (default SQUAD_MAX_LANES, 4)."},
+                "cancel": {"type": "array", "items": {"type": "string"}},
+                "tasks": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["task_slug"],
+                        "properties": {
+                            "task_slug": {"type": "string"},
+                            "workspace_dir": {"type": "string", "description": "Worktree of this task (default: the schedule's repo). Tasks in the same worktree never run at the same time."},
+                            "depends_on": {"type": "array", "items": {"type": "string"}},
+                            "slices": {"type": "array", "items": {"type": "object"}, "description": "One wave, same slice objects as dispatch_parallel_wave."},
+                            "waves": {"type": "array", "items": {"type": "array", "items": {"type": "object"}}, "description": "Several waves run in order; the next starts only when every slice of the previous one is done."},
+                            "plan_markdown": {"type": "string"},
+                            "plan_path": {"type": "string"},
+                            "context_pack": {"type": "string"},
+                            "test_command": {"type": "string"},
+                            "gate_command": {"type": "string", "description": "Shell command run in the worktree after the last wave; non-zero exit = needs_lead (SQUAD_GATE_TIMEOUT_SEC, default 900)."},
+                            "wave_timeout_sec": {"type": "integer"},
+                            "isolate_worktrees": {"type": "boolean"},
+                            "forbidden_paths": {"type": "array", "items": {"type": "string"}},
+                        },
+                    },
+                },
+            },
+        },
+    },
+    {
+        "name": "schedule_status",
+        "description": "Compact table of a schedule_tasks run (task | state | wave | deps | dur | note). States: ready, waiting, running, done, needs_lead, blocked (a dependency needs the lead), cancelled. wait_sec (max ~1500) blocks until any task changes state, so one call replaces a polling loop.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["workspace_dir"],
+            "properties": {"workspace_dir": {"type": "string"}, "wait_sec": {"type": "integer", "default": 0}},
         },
     },
 ]
@@ -3260,6 +4156,8 @@ TOOL_HANDLERS = {
     "submit_idle_task": tool_submit_idle_task,
     "idle_task_status": tool_idle_task_status,
     "list_idle_tasks": tool_list_idle_tasks,
+    "schedule_tasks": tool_schedule_tasks,
+    "schedule_status": tool_schedule_status,
 }
 
 
@@ -3329,7 +4227,7 @@ def handle_rpc(msg: dict[str, Any], received_ts: float | None = None, deadline: 
                                                                                 "server_sha": SERVER_SHA, "error": _STALE_FAIL_MSG})}],
                                "isError": True}}
         try:
-            telemetry.emit_event(
+            _emit_event(
                 "dispatch", sender=_lead_name(), recipient="squad-mcp",
                 repo=str(arguments.get("workspace_dir", "")), task_slug=str(arguments.get("task_slug", "")),
                 status="working", headline=f"{name}",
@@ -3341,7 +4239,7 @@ def handle_rpc(msg: dict[str, Any], received_ts: float | None = None, deadline: 
             if name in _COMPACT_TOOLS and not arguments.get("detail"):
                 data = _compact_wave_view(data)
             if isinstance(data, dict):
-                note = _budget_note(str(arguments.get("task_slug", "")))
+                note = _budget_note(str(arguments.get("task_slug", "")), str(arguments.get("workspace_dir", "") or ""))
                 if note:
                     data["token_budget"] = note
             return {
@@ -3434,7 +4332,7 @@ _STALE_FAIL_MSG = ("This squad-orchestrator server process started before its co
                    "server) and dispatch again; `python3 server/squad_mcp.py --reap-orphans` lists leftover server processes.")
 # tools that start workers: these are refused by a stale server under SQUAD_STALE_POLICY=fail (reads stay allowed)
 _WORKER_TOOLS = ("dispatch_parallel_wave", "delegate_implementer", "delegate_ui_specialist", "delegate_qa",
-                 "bootstrap_project_context", "enrich_context_directory", "submit_idle_task")
+                 "bootstrap_project_context", "enrich_context_directory", "submit_idle_task", "schedule_tasks")
 
 
 def _stale_policy() -> str:
@@ -3624,6 +4522,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if "--reap-orphans" in argv:
         return reap_orphans(yes="--yes" in argv)
+    try:   # Codex login pre-check at pool load: accounts that need a re-login are skipped, not retried per slice
+        threading.Thread(target=codex_pool.precheck, daemon=True, name="codex-precheck").start()
+    except Exception:
+        pass
     serve_stdio()
     return 0
 

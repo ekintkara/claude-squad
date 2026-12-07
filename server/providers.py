@@ -82,6 +82,17 @@ def _provider_error_text(kind: str, returncode: int, stdout: str, stderr: str) -
                 if isinstance(ev, dict) and ev.get("type") in ("error", "turn.failed"):
                     err = ev.get("error") or ev.get("message") or ""
                     parts.append(json.dumps(err, ensure_ascii=False) if isinstance(err, dict) else str(err))
+    elif kind == "claude":  # `claude -p --output-format json`: only an is_error envelope counts, never the answer text
+        for ln in reversed(stdout.strip().splitlines()):
+            ln = ln.strip()
+            if ln.startswith("{"):
+                try:
+                    obj = json.loads(ln)
+                except Exception:
+                    continue
+                if isinstance(obj, dict) and obj.get("is_error"):
+                    parts.append(str(obj.get("result") or obj.get("subtype") or ""))
+                break
     elif kind == "opencode":
         for ln in stdout.splitlines():
             ln = ln.strip()
@@ -98,18 +109,23 @@ def _provider_error_text(kind: str, returncode: int, stdout: str, stderr: str) -
 
 def classify(kind: str, returncode: int, stdout: str, stderr: str) -> tuple[str, int, str]:
     """Return (reason, cooldown_seconds, detail) for a failed worker run, or ("", 0, "") when it is not a provider
-    availability failure. reason: quota | auth | rate_limit. kind: opencode | agy | codex. A timeout (rc 124) is never a
+    availability failure. reason: quota | auth | rate_limit. kind: opencode | agy | codex | claude. A timeout (rc 124) is never a
     provider verdict."""
     if returncode == 124:
         return "", 0, ""
     blob = _provider_error_text(kind, returncode, stdout, stderr)
     if not blob.strip():
         return "", 0, ""
-    if returncode == 0 and kind in ("opencode", "codex"):  # a run that finished is never an availability failure (stderr may carry unrelated warnings)
+    if returncode == 0 and kind in ("opencode", "codex", "claude"):  # a run that finished is never an availability failure (stderr may carry unrelated warnings)
         return "", 0, ""
     low = blob.lower()
-    if "resource_exhausted" in low or "quota reached" in low or "quota exceeded" in low or "exceeded your current quota" in low or "usage limit" in low or "usage_limit" in low or ("insufficient" in low and "balance" in low):
+    if "resource_exhausted" in low or "quota reached" in low or "quota exceeded" in low or "exceeded your current quota" in low or "usage limit" in low or "usage_limit" in low or ("insufficient" in low and "balance" in low) or (kind == "claude" and "limit reached" in low):
         m = _RESET_RE.search(blob)
+        ep = re.search(r"limit reached\|(\d{10})", blob)  # Claude CLI: "Claude AI usage limit reached|<reset epoch>"
+        if ep:
+            left = int(int(ep.group(1)) - time.time()) + 60
+            if 0 < left <= 40 * 86400:
+                return "quota", left, "reset:" + _first_line(blob, ("limit reached",))
         secs = COOLDOWN["quota"]
         tin = re.search(r"try again in\s+((?:\d+\s*(?:days?|hours?|hrs?|minutes?|mins?|d|h|m)\s*(?:and\s*)?,?\s*)+)", blob, re.I)
         if tin:  # relative form: "try again in 3 days 2 hours"
@@ -201,10 +217,76 @@ def clear(provider: str | None = None) -> None:
         _save(st)
 
 
+# ---------------------------------------------------------------------------
+# Per-provider concurrency slots (G7). One server process runs several waves at once; without a cap a 4-lane run
+# starts 8+ workers on two subscriptions and the provider answers with rate-limit / quota errors that cascade into
+# failovers. A worker waits for a free slot of its engine instead (bounded by its tool-call deadline).
+#   SQUAD_SLOTS_<ENGINE>=n   (GLM, GEMINI, CODEX, CLAUDE; default 2; 0 = unlimited)
+# ---------------------------------------------------------------------------
+SLOT_ENGINES = ("glm", "gemini", "codex", "claude")
+DEFAULT_SLOTS = 2
+_SLOT_COND = threading.Condition()
+_SLOT_BUSY: dict[str, int] = {}
+_SLOT_WAITING: dict[str, int] = {}
+
+
+def slot_limit(engine: str) -> int:
+    """Concurrent workers allowed on one engine (0 = unlimited)."""
+    raw = (os.environ.get(f"SQUAD_SLOTS_{engine.upper()}") or "").strip()
+    try:
+        return max(0, int(raw)) if raw else DEFAULT_SLOTS
+    except ValueError:
+        return DEFAULT_SLOTS
+
+
+def acquire_slot(engine: str, timeout: float | None = None, cancelled=None) -> bool:
+    """Take one slot of `engine`, waiting up to `timeout` seconds (None = forever). False = no slot within the time.
+    `cancelled`: optional callable; True stops the wait early."""
+    if not engine:
+        return True
+    end = None if timeout is None else time.time() + max(0.0, timeout)
+    with _SLOT_COND:
+        _SLOT_WAITING[engine] = _SLOT_WAITING.get(engine, 0) + 1
+        try:
+            while True:
+                limit = slot_limit(engine)
+                if limit == 0 or _SLOT_BUSY.get(engine, 0) < limit:
+                    _SLOT_BUSY[engine] = _SLOT_BUSY.get(engine, 0) + 1
+                    return True
+                if cancelled is not None and cancelled():
+                    return False
+                left = None if end is None else end - time.time()
+                if left is not None and left <= 0:
+                    return False
+                _SLOT_COND.wait(timeout=1.0 if left is None else min(1.0, left))
+        finally:
+            _SLOT_WAITING[engine] = max(0, _SLOT_WAITING.get(engine, 0) - 1)
+
+
+def release_slot(engine: str) -> None:
+    if not engine:
+        return
+    with _SLOT_COND:
+        _SLOT_BUSY[engine] = max(0, _SLOT_BUSY.get(engine, 0) - 1)
+        _SLOT_COND.notify_all()
+
+
+def slots() -> dict[str, dict[str, int]]:
+    """{engine: {limit, busy, waiting, free}} of this server process (free = -1 when unlimited)."""
+    with _SLOT_COND:
+        out = {}
+        for e in SLOT_ENGINES:
+            lim = slot_limit(e)
+            busy = _SLOT_BUSY.get(e, 0)
+            out[e] = {"limit": lim, "busy": busy, "waiting": _SLOT_WAITING.get(e, 0),
+                      "free": -1 if lim == 0 else max(0, lim - busy)}
+        return out
+
+
 def status() -> dict[str, Any]:
     now = time.time()
     out: dict[str, Any] = {}
-    for prov in ("glm", "gemini"):  # Claude is the last resort and is not health-tracked
+    for prov in ("glm", "gemini", "claude"):  # Claude is the last resort: tracked so a dead Claude is skipped, never retried per slice
         rec = _load().get(prov)
         if rec and float(rec.get("until", 0)) > now:
             out[prov] = {"state": "down", "reason": rec.get("reason"), "detail": rec.get("detail", ""),
@@ -233,7 +315,7 @@ def fmt_status(st: dict[str, Any]) -> str:
             m, s = divmod(v["remaining_s"], 60)
             h, m = divmod(m, 60)
             lines.append(f"  {prov:<7} DOWN ({v['reason']}) for {h}h{m:02d}m  {v.get('detail','')}")
-    lines.append("  claude  last-resort fallback (not health-tracked; fallback spends Claude quota)")
+    lines.append("  claude: last-resort fallback (fallback spends Claude quota)")
     lines.append("  chain: glm -> gemini -> codex -> claude | gemini -> codex -> claude   (codex = fallback only; see server/codex_pool.py)")
     return "\n".join(lines)
 
