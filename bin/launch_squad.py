@@ -19,6 +19,9 @@ Cross-platform Inverted-Pyramid launcher & Git auto-syncer for claude-squad (Win
    - `claude-squad --with-azure`       : Include `azure` MCP server in session
    - `claude-squad --all-mcps`         : Disable strict MCP filtering
    - `claude-squad --no-auto-update`   : Skip startup git update check
+   - At start the launcher compares this checkout's HEAD with `squad_mcp.py --version` of the registered MCP server
+     (a trailing "-dirty" only warns); a base-SHA mismatch warns, or stops the launch under SQUAD_STALE_POLICY=fail
+     (exported to the session, default warn). Orphaned squad_mcp.py servers are listed in one line (never killed).
 
 4. Squad Mission Control (ONE shared live dashboard for all sessions, 127.0.0.1 only, 0 LLM tokens):
    - `claude-squad`                    : Attaches to the running dashboard, or starts it (detached) + opens the browser if none runs.
