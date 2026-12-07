@@ -24,6 +24,7 @@ Cross-platform Inverted-Pyramid launcher & Git auto-syncer for claude-squad (Win
      (exported to the session, default warn). Orphaned squad_mcp.py servers are listed in one line (never killed);
      best effort: runs in the background, the launch waits at most 2 s for it, SQUAD_ORPHAN_CHECK=0 turns it off,
      and on Windows (slow PowerShell process listing) it runs only with SQUAD_ORPHAN_CHECK=1.
+   - `claude-squad --ask-permissions`  : Keep Claude Code's permission prompts (default: --dangerously-skip-permissions; guardrail hooks still apply)
 
 4. Squad Mission Control (ONE shared live dashboard for all sessions, 127.0.0.1 only, 0 LLM tokens):
    - `claude-squad`                    : Attaches to the running dashboard, or starts it (detached) + opens the browser if none runs.
@@ -339,7 +340,7 @@ def ensure_ui(force_open: bool) -> None:
     else:
         kwargs["start_new_session"] = True
     try:
-        subprocess.Popen(ui_server_cmd(open_browser=False), **kwargs)
+        subprocess.Popen(ui_server_cmd(open_browser=False) + ["--exit-when-idle"], **kwargs)   # stops with the last session
     except Exception as exc:
         print(f"[claude-squad] Could not start Mission Control: {exc}")
         return
@@ -750,6 +751,9 @@ def main() -> int:
     skip_next = False
     ui_mode = "auto"  # auto: attach-or-start; open: also re-open the page; off: --no-ui
     forwarded: list[str] = []
+    # Squad sessions run unattended: skip Claude Code's permission prompts by default. The squad guardrail hooks
+    # (hooks/guardrail.py) still run on every tool call and stay the hard limit. --ask-permissions or SQUAD_ASK_PERMISSIONS=1 opts out.
+    ask_permissions = os.environ.get("SQUAD_ASK_PERMISSIONS") == "1"
 
     for i, arg in enumerate(raw_args):
         if skip_next:
@@ -785,6 +789,8 @@ def main() -> int:
             ui_mode = "open"
         elif arg == "--no-ui":
             ui_mode = "off"
+        elif arg == "--ask-permissions":
+            ask_permissions = True
         else:
             forwarded.append(arg)
 
@@ -848,6 +854,11 @@ def main() -> int:
 
     cmd.extend(forwarded)
     finish_orphan_listing(orphan_listing)
+    if not ask_permissions and not any(
+        a in ("--dangerously-skip-permissions", "--permission-mode", "--allow-dangerously-skip-permissions") or a.startswith("--permission-mode=")
+        for a in forwarded
+    ):
+        cmd.append("--dangerously-skip-permissions")
 
     if os.name == "nt":
         return subprocess.call(cmd)
