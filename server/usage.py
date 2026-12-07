@@ -25,6 +25,34 @@ W_IN, W_CW, W_CR, W_OUT = 1.0, 1.25, 0.1, 5.0
 # Approximate quota pressure of a model family relative to Sonnet (configurable via SQUAD_OPUS_FACTOR).
 OPUS_FACTOR = float(os.environ.get("SQUAD_OPUS_FACTOR", "5"))
 FIELDS = ("in", "cw", "cr", "out", "think")
+LEADS = ("squad-dispatcher", "architect-lead")
+COLD_CACHE_MIN_CW = 50000  # same rule as metrics._idle_reason
+
+
+def cache_ttl_s() -> float:
+    try:
+        return max(60.0, float(os.environ.get("SQUAD_CACHE_TTL_S") or 300))
+    except ValueError:
+        return 300.0
+
+
+def otel_attrs(rec: dict[str, Any], model: str = "", agent: str = "") -> dict[str, Any]:
+    """OpenTelemetry GenAI semantic-convention names for a usage record (export only; internal keys stay as they are).
+    gen_ai.usage.input_tokens counts ALL prompt tokens (fresh + cache write + cache read), like the convention."""
+    out: dict[str, Any] = {
+        "gen_ai.usage.input_tokens": int(rec.get("in", 0) or 0) + int(rec.get("cw", 0) or 0) + int(rec.get("cr", 0) or 0),
+        "gen_ai.usage.output_tokens": int(rec.get("out", 0) or 0),
+        "gen_ai.usage.cache_read.input_tokens": int(rec.get("cr", 0) or 0),
+        "gen_ai.usage.cache_creation.input_tokens": int(rec.get("cw", 0) or 0),
+    }
+    if model:
+        out["gen_ai.request.model"] = model
+        prov = provider_of(model)
+        out["gen_ai.provider.name"] = {"claude-opus": "anthropic", "claude-sonnet": "anthropic", "gemini": "gcp.gemini",
+                                       "codex": "openai", "glm": "zhipu"}.get(prov, prov)
+    if agent:
+        out["gen_ai.agent.name"] = agent
+    return out
 
 
 def provider_of(model: str) -> str:
@@ -296,7 +324,10 @@ def summarize(events: Iterable[dict[str, Any]], session_path: str = "", task: st
     ctx: dict[str, dict[str, Any]] = {}
     compacts: dict[str, int] = {}
     estimated = 0
-    for ev in events:
+    idle: dict[str, dict[str, Any]] = {"away_summary": _blank(), "cold_cache": _blank()}
+    last_lead: dict[tuple[str, str, str], float] = {}  # (repo, session, lead) -> ts of its previous usage record
+    ttl = cache_ttl_s()
+    for ev in sorted(events, key=lambda e: float(e.get("ts") or 0)):
         rp = norm(ev.get("repo_path", ""))
         if sp and not (rp == sp or rp.startswith(sp + "/")):
             continue
@@ -319,6 +350,12 @@ def summarize(events: Iterable[dict[str, Any]], session_path: str = "", task: st
         _add(by_provider.setdefault(provider_of(model), _blank()), p, model)
         if p.get("source") == "estimated":
             estimated += 1
+        bucket = _idle_bucket(ev, p, last_lead, ttl)
+        if bucket == "away_summary":
+            _add(idle[bucket], p, model)
+        elif bucket == "cold_cache":  # only the cache re-write is idle cost; the rest of the record is real work
+            cw = int(p.get("cw", 0) or 0)
+            _add(idle[bucket], {"cw": cw, "units": round(cw * W_CW, 1), "turns": 1}, model)
         if p.get("ctx"):
             c = ctx.setdefault(rp, {})
             c.update({"ctx": p["ctx"], "window": p.get("window", 0), "compact_at": p.get("compact_at", 0), "ts": ev.get("ts"), "model": model})
@@ -335,7 +372,29 @@ def summarize(events: Iterable[dict[str, Any]], session_path: str = "", task: st
         "context": ctx,
         "compacts": sum(compacts.values()),
         "estimated_events": estimated,
+        "idle": idle,
     }
+
+
+def _idle_bucket(ev: dict[str, Any], p: dict[str, Any], last_lead: dict[tuple[str, str, str], float], ttl: float) -> str:
+    """'away_summary' (recap written while the user is away, tagged by the hook), 'cold_cache' (a lead record that
+    re-writes >= COLD_CACHE_MIN_CW cache tokens after an idle gap longer than the prompt-cache TTL) or ''. `last_lead` is updated in place."""
+    agent = ev.get("from") or ""
+    ts = float(ev.get("ts") or 0)
+    key = (norm_path(ev.get("repo_path", "")), str(ev.get("session") or ""), agent)
+    prev = last_lead.get(key) if agent in LEADS else None
+    if agent in LEADS:
+        last_lead[key] = ts
+    if p.get("idle") == "away_summary":
+        return "away_summary"
+    cw = int(p.get("cw", 0) or 0)
+    if prev is not None and cw >= COLD_CACHE_MIN_CW and ts - prev > ttl:
+        return "cold_cache"
+    return ""
+
+
+def norm_path(s: str) -> str:
+    return (s or "").replace("\\", "/").rstrip("/")
 
 
 def load_events(events_dir: pathlib.Path) -> list[dict[str, Any]]:
@@ -383,6 +442,13 @@ def render_report(rep: dict[str, Any]) -> str:
     for rp, c in rep["context"].items():
         if c.get("ctx"):
             lines.append(f"  context {rp}: {fmt_tokens(c['ctx'])} / compact at {fmt_tokens(c.get('compact_at', 0))} (window {fmt_tokens(c.get('window', 0))}), compacts {c.get('compacts', 0)}")
+    idle = rep.get("idle") or {}
+    idle_units = sum(b["units"] for b in idle.values())
+    if idle_units:
+        share = idle_units / t["units"] * 100 if t["units"] else 0
+        a, c = idle.get("away_summary") or _blank(), idle.get("cold_cache") or _blank()
+        lines.append(f"  idle cost: {fmt_tokens(idle_units)} units ({share:.0f}% of total) - away summaries {fmt_tokens(a['units'])} "
+                     f"({a['calls']} calls), cold-cache rebuilds {fmt_tokens(c['units'])} ({c['calls']} calls)")
     if rep["estimated_events"]:
         lines.append(f"  note: {rep['estimated_events']} worker event(s) are estimates (provider did not report tokens)")
     return "\n".join(lines)
