@@ -106,6 +106,85 @@ def format_hook_command(py_bin: str, script_path: pathlib.Path) -> str:
     return f"{py_s} {sc_s}"
 
 
+GUARD_MATCHER = "Edit|Write|MultiEdit|NotebookEdit|Read|Bash|AskUserQuestion"
+TELEMETRY_EVENTS = (
+    ("UserPromptSubmit", None),
+    ("PreToolUse", "*"),
+    ("PostToolUse", "*"),
+    ("PostToolUseFailure", "*"),
+    ("Stop", None),
+    ("SubagentStart", None),
+    ("SubagentStop", None),
+    ("SessionStart", None),
+)
+REPLY_CAP_FLAG = "--reply-cap"
+
+
+def _is_reply_cap(cmd: str) -> bool:
+    return "telemetry_hook.py" in cmd and REPLY_CAP_FLAG in cmd
+
+
+def merge_claude_hooks(settings_data: dict, guard_cmd: str, tel_cmd: str) -> dict:
+    """Merge the squad hooks into a ~/.claude/settings.json dict in place (idempotent).
+
+    - guardrail.py on PreToolUse; the matcher of an already-registered entry is refreshed to GUARD_MATCHER
+      (AskUserQuestion is included so the ask-after-failure reminder can fire).
+    - telemetry_hook.py as an async observe-only hook on every TELEMETRY_EVENTS event.
+    - telemetry_hook.py --reply-cap as a separate SYNCHRONOUS SubagentStop hook (an async hook cannot block).
+    """
+    hooks = settings_data.setdefault("hooks", {})
+    pre = hooks.setdefault("PreToolUse", [])
+    updated = False
+    for entry in pre:
+        for h in entry.get("hooks", []):
+            if "guardrail.py" in h.get("command", ""):
+                h["command"] = guard_cmd
+                entry["matcher"] = GUARD_MATCHER
+                updated = True
+    if not updated:
+        pre.append({"matcher": GUARD_MATCHER, "hooks": [{"type": "command", "command": guard_cmd, "timeout": 10}]})
+    for event_name, matcher in TELEMETRY_EVENTS:
+        groups = hooks.setdefault(event_name, [])
+        done = False
+        for entry in groups:
+            for h in entry.get("hooks", []):
+                cmd = h.get("command", "")
+                if "telemetry_hook.py" in cmd and not _is_reply_cap(cmd):
+                    h["command"] = tel_cmd
+                    done = True
+        if not done:
+            group: dict = {"hooks": [{"type": "command", "command": tel_cmd, "timeout": 10, "async": True}]}
+            if matcher:
+                group["matcher"] = matcher
+            groups.append(group)
+    cap_cmd = f"{tel_cmd} {REPLY_CAP_FLAG}"
+    stop_groups = hooks.setdefault("SubagentStop", [])
+    done = False
+    for entry in stop_groups:
+        for h in entry.get("hooks", []):
+            if _is_reply_cap(h.get("command", "")):
+                h["command"] = cap_cmd
+                h["timeout"] = 5
+                h.pop("async", None)
+                done = True
+    if not done:
+        stop_groups.append({"hooks": [{"type": "command", "command": cap_cmd, "timeout": 5}]})
+    return settings_data
+
+
+# Suites the doctor already runs above with a descriptive label; discover_extra_tests() skips them.
+LABELLED_TESTS = frozenset({
+    "test_usage.py", "test_fallback.py", "test_profiles_board.py", "test_session_scope.py", "test_specialists.py",
+    "test_metrics.py", "test_metrics_hardening.py", "test_zcode_idle.py", "test_wave_robustness.py",
+    "test_mcp_concurrency.py", "test_worker_chat.py", "test_token_quality.py",
+})
+
+
+def discover_extra_tests(tests_dir: pathlib.Path) -> list[pathlib.Path]:
+    """tests/test_*.py not in LABELLED_TESTS, sorted (test_engine_*, test_telemetry_*, test_server2_*, ...)."""
+    return sorted(p for p in tests_dir.glob("test_*.py") if p.name not in LABELLED_TESTS)
+
+
 def install_all() -> None:
     print(f"==> Installing Squad Orchestrator ({'Windows' if IS_WINDOWS else 'POSIX'}) from: {REPO_ROOT}")
 
@@ -188,45 +267,10 @@ def install_all() -> None:
     else:
         settings_data = {}
 
-    hooks = settings_data.setdefault("hooks", {})
-    pre = hooks.setdefault("PreToolUse", [])
-    updated = False
-    for entry in pre:
-        for h in entry.get("hooks", []):
-            if "guardrail.py" in h.get("command", ""):
-                h["command"] = guard_cmd
-                updated = True
-    if not updated:
-        pre.append(
-            {
-                "matcher": "Edit|Write|MultiEdit|NotebookEdit|Read|Bash",
-                "hooks": [{"type": "command", "command": guard_cmd, "timeout": 10}],
-            }
-        )
-    # 6b. Observe-only telemetry hooks for the live Mission Control dashboard (chat + tool completion)
+    # 6b. Observe-only telemetry hooks for the live Mission Control dashboard (chat + tool completion),
+    # plus the synchronous SubagentStop reply cap.
     tel_cmd = format_hook_command(PYTHON_BIN, REPO_ROOT / "hooks" / "telemetry_hook.py")
-    for event_name, matcher in (
-        ("UserPromptSubmit", None),
-        ("PreToolUse", "*"),
-        ("PostToolUse", "*"),
-        ("PostToolUseFailure", "*"),
-        ("Stop", None),
-        ("SubagentStart", None),
-        ("SubagentStop", None),
-        ("SessionStart", None),
-    ):
-        groups = hooks.setdefault(event_name, [])
-        done = False
-        for entry in groups:
-            for h in entry.get("hooks", []):
-                if "telemetry_hook.py" in h.get("command", ""):
-                    h["command"] = tel_cmd
-                    done = True
-        if not done:
-            group: dict = {"hooks": [{"type": "command", "command": tel_cmd, "timeout": 10, "async": True}]}
-            if matcher:
-                group["matcher"] = matcher
-            groups.append(group)
+    merge_claude_hooks(settings_data, guard_cmd, tel_cmd)
     claude_settings.write_text(json.dumps(settings_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print("  [OK] Configured PreToolUse guardrail + telemetry hooks in ~/.claude/settings.json")
 
@@ -468,6 +512,15 @@ def run_doctor() -> int:
             print(f"  [OK] {label} unit tests passed")
         else:
             print(f"  [FAIL] {label} unit tests failed:\n{u_proc.stderr[-800:]}")
+            issues += 1
+
+    # Every other tests/test_*.py (wave-1/2 suites and any future file) runs too, without a hand-kept list.
+    for tpath in discover_extra_tests(REPO_ROOT / "tests"):
+        u_proc = subprocess.run([PYTHON_BIN, str(tpath)], text=True, encoding="utf-8", errors="replace", capture_output=True)
+        if u_proc.returncode == 0:
+            print(f"  [OK] {tpath.name} passed")
+        else:
+            print(f"  [FAIL] {tpath.name} failed:\n{u_proc.stderr[-800:]}")
             issues += 1
 
     try:  # optional ZCode idle-time lane (free off-peak GLM-5.3 tasks); never fails the doctor
