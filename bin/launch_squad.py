@@ -849,6 +849,17 @@ def main() -> int:
     if not no_ctx_limit:
         print(f"[claude-squad] compaction: auto at ~{int(os.environ.get('SQUAD_COMPACT_AT', '0')) // 1000}k, idle compaction on (item boundaries end the turn, state lives in hand-off files)")
     merged.update(profile_settings)
+    # Skills a project keeps "off" for ordinary Claude sessions but that belong to squad sessions: one skill name per line in
+    # ~/.config/claude-squad/skills-on.txt (machine-local, not in the repo). The CLI --settings overlay outranks project-local settings.
+    try:
+        names_file = pathlib.Path.home() / ".config" / "claude-squad" / "skills-on.txt"
+        skills_on = [n.strip() for n in names_file.read_text(encoding="utf-8").splitlines() if n.strip() and not n.lstrip().startswith("#")]
+    except OSError:
+        skills_on = []
+    if skills_on:
+        overrides = dict(merged.get("skillOverrides") or {})
+        overrides.update({n: "on" for n in skills_on})
+        merged["skillOverrides"] = overrides
     if merged:
         cmd.extend(["--settings", session_settings_path(merged)])
 
