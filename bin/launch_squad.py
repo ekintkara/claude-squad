@@ -404,7 +404,9 @@ AWAY_SUMMARY_ENV = "CLAUDE_CODE_ENABLE_AWAY_SUMMARY"  # Claude Code: "0"/"false"
 #  - pageSearchLimit 3: at most 3 pages in that one injection (default is larger).
 # Capture (Stop hook / retain) is not affected by either knob.
 SQUAD_HINDSIGHT_ENV = {"HINDSIGHT_AUTO_INJECT": "pages", "HINDSIGHT_PAGE_SEARCH_LIMIT": "3"}
-_HINDSIGHT_FILE_KEYS = {"HINDSIGHT_AUTO_INJECT": ("autoInject", "autoReflect"), "HINDSIGHT_PAGE_SEARCH_LIMIT": ("pageSearchLimit",)}
+# Only the keys that beat the env knob: hindsight-seed resolveAutoInject() reads autoInject first and falls back to the
+# legacy autoReflect only when autoInject is unset anywhere, so an env autoInject still wins over a file autoReflect.
+_HINDSIGHT_FILE_KEYS = {"HINDSIGHT_AUTO_INJECT": ("autoInject",), "HINDSIGHT_PAGE_SEARCH_LIMIT": ("pageSearchLimit",)}
 
 
 def lean_enabled(env: dict | None = None) -> bool:
@@ -428,12 +430,21 @@ def _hindsight_config_keys(env: dict) -> set:
     return keys
 
 
+def away_summary_off(env: dict | None = None) -> bool:
+    """Away recap is off unless SQUAD_AWAY_SUMMARY=1 or the user exported CLAUDE_CODE_ENABLE_AWAY_SUMMARY with an
+    enabling value (the user's own value wins for both the env and the settings overlay)."""
+    env = os.environ if env is None else env
+    if env.get("SQUAD_AWAY_SUMMARY") == "1":
+        return False
+    return str(env.get(AWAY_SUMMARY_ENV, "0")).strip().lower() in ("0", "false")
+
+
 def apply_squad_session_env(env: dict) -> list[str]:
     """Squad-only process env (never touches global settings). Returns human-readable notes for the start banner."""
     notes: list[str] = []
     if env.get("SQUAD_AWAY_SUMMARY") != "1":
         env.setdefault(AWAY_SUMMARY_ENV, "0")
-        if env.get(AWAY_SUMMARY_ENV) == "0":
+        if away_summary_off(env):
             notes.append("away summary: off (SQUAD_AWAY_SUMMARY=1 keeps it)")
     if env.get("SQUAD_HINDSIGHT_FULL") != "1":
         file_keys = _hindsight_config_keys(env)
@@ -454,7 +465,7 @@ def apply_squad_session_env(env: dict) -> list[str]:
 def session_overlay(lean: bool, keep_compaction: bool, plugins: dict | None = None) -> dict:
     """Settings overlay for this squad session only."""
     overlay: dict = {}
-    if os.environ.get("SQUAD_AWAY_SUMMARY") != "1":
+    if away_summary_off():
         overlay["awaySummaryEnabled"] = False
     if keep_compaction:
         # Item/phase boundaries are reset points: the dispatcher writes state to disk and ends the turn; idle compaction

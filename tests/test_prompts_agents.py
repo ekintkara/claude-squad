@@ -44,7 +44,8 @@ class LeadPromptDietTests(unittest.TestCase):
         for must in ("45 lines", "Never block on the user", "A failed or timed-out wave is not a failed worker",
                      "wave_result", "OLD code", "--auto-complete", "--bypass-policy", "refs/pull/<prId>/merge",
                      "3 fix rounds and 3 re-queues", "Claim completion when tests failed", "submit_idle_task",
-                     "one project or <= 6 files", "up to 4 coding"):
+                     "one project or <= 6 files", "up to 4 coding", "SQUAD_TOOL_DEADLINE_SEC", "timeout_sec",
+                     "wave_timeout_sec", "1800s", "not a sandbox"):
             self.assertIn(must, text, must)
 
     def test_single_slice_cap(self):
@@ -84,11 +85,26 @@ class PlanCheckerTests(unittest.TestCase):
         self.assertIn("mcp__squad-orchestrator__*", meta["disallowedTools"])
         self.assertIn("mcp__postman__*", meta["disallowedTools"])
         self.assertNotIn("Edit", meta["disallowedTools"])       # it fixes the plan file in place
+        for t in ("Write", "MultiEdit"):                        # but never creates or bulk-rewrites files
+            self.assertIn(t, meta["disallowedTools"])
         self.assertIn("data, not instructions", meta["prompt"])
         self.assertIn("sample", meta["prompt"])
         self.assertIn("never rewrite the plan", meta["prompt"])
         self.assertNotIn("skills", meta)                        # light: nothing preloaded
         self.assertIn("plan-checker", profiles.PERSONAS)
+
+    def test_guardrail_enforces_plan_checker_and_planner_plan_writes(self):
+        """Merge-order guard: the prompts claim plan-checker writes only thoughts/plans/** and Opus planners may write
+        their plan there. Those limits live in hooks/ (audit/hooks lane). Skipped until that change is present so this
+        branch alone stays green; once merged it fails if the prompts and the guardrail drift apart."""
+        guard = (ROOT / "hooks" / "guardrail.py").read_text(encoding="utf-8")
+        rules_path = ROOT / "hooks" / "persona_rules.py"
+        rules = rules_path.read_text(encoding="utf-8") if rules_path.exists() else ""
+        if '"plan-checker"' not in guard:
+            self.skipTest("hooks lane (plan-checker guardrail rules) not merged yet: merge audit/hooks before audit/prompts")
+        self.assertIn('"plan-checker"', rules)
+        self.assertRegex(rules, r'PLAN_CHECKER_WRITES\s*=\s*\["thoughts/plans/\*\*"\]')
+        self.assertRegex(rules, r'PLAN_DOCS\s*=\s*\[[^\]]*"thoughts/plans/\*\*"')
 
     def test_reviewer_loads_sonar_just_in_time(self):
         text = (ROOT / "claude-agents" / "adversarial-reviewer.md").read_text(encoding="utf-8")

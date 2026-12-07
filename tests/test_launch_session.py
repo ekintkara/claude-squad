@@ -96,6 +96,26 @@ class SessionEnvTests(unittest.TestCase):
         self.assertNotIn(launch.AWAY_SUMMARY_ENV, e)
         self.assertNotIn("HINDSIGHT_AUTO_INJECT", e)
 
+    def test_user_enabled_away_summary_keeps_settings_overlay_on(self):
+        e, _ = self.env(CLAUDE_CODE_ENABLE_AWAY_SUMMARY="1")
+        notes = launch.apply_squad_session_env(e)
+        self.assertFalse(any("away summary: off" in n for n in notes))
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_ENABLE_AWAY_SUMMARY": "1"}):
+            os.environ.pop("SQUAD_AWAY_SUMMARY", None)
+            self.assertNotIn("awaySummaryEnabled", launch.session_overlay(False, keep_compaction=False))
+        for off in ("0", "false"):
+            with mock.patch.dict(os.environ, {"CLAUDE_CODE_ENABLE_AWAY_SUMMARY": off}):
+                os.environ.pop("SQUAD_AWAY_SUMMARY", None)
+                self.assertFalse(launch.session_overlay(False, keep_compaction=False)["awaySummaryEnabled"], off)
+
+    def test_legacy_auto_reflect_in_file_does_not_shadow_env_auto_inject(self):
+        # hindsight resolveAutoInject(): autoInject (any layer, env included) wins; autoReflect is only a fallback.
+        e, cfg = self.env()
+        cfg.write_text(json.dumps({"autoReflect": True}))
+        notes = launch.apply_squad_session_env(e)
+        self.assertEqual(e["HINDSIGHT_AUTO_INJECT"], "pages")
+        self.assertFalse(any("squad trim not applied" in n for n in notes))
+
     def test_config_file_shadowing_is_reported(self):
         e, cfg = self.env()
         cfg.write_text(json.dumps({"autoInject": "reflect", "harnesses": {"claude-code": {"pageSearchLimit": 9}}}))

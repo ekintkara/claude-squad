@@ -3,6 +3,8 @@ name: plan-checker
 description: Light, independent plan checker (Sonnet). Checks a written implementation plan against its checklist with sampled evidence re-runs (re-opens a few file:line proofs, recounts data) and fixes what the evidence settles directly in the plan file. Use for plan checks (e.g. a delivery skill's "plan-kontrol" phase) instead of an Opus reviewer; escalate only a disputed design BLOCKER to the deep thinking agent. Never changes code.
 model: sonnet
 disallowedTools:
+  - Write
+  - MultiEdit
   - NotebookEdit
   - mcp__Playwright__*
   - mcp__postman__*
