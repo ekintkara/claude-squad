@@ -704,7 +704,8 @@ def _current_log() -> "_SliceLog | None":
 _GLM_TIMEOUTS = 0   # consecutive GLM worker timeouts (reset by a GLM success)
 _GLM_TIMEOUT_LOCK = threading.Lock()
 GLM_TIMEOUT_ALERT_AFTER = 2
-GLM_ROUTING_HINT = "GLM hit its timeout repeatedly: split the slice smaller, or pass engine=gemini (or delegate to Codex) for this work."
+GLM_ROUTING_HINT = ("GLM hit its timeout repeatedly: auto-routed slices now go to Gemini until a GLM run succeeds; "
+                    "split the slice smaller before forcing engine=glm.")
 
 
 def _note_glm_timeout(cwd: pathlib.Path, persona: str, task_slug: str, timeout_sec: int) -> str:
@@ -1500,6 +1501,29 @@ TupleResult = dict[str, Any]
 # Tool Implementations
 # ---------------------------------------------------------------------------
 
+_RESULT_ALIASES = {"files_changed": "changed_files", "modified_files": "changed_files"}
+
+
+def _result_from_run(res: dict[str, Any], qa: bool = False) -> dict[str, Any]:
+    """One place that turns a worker run into its result object. A non-zero exit (timeout, stall, crash) is never
+    parsed as an answer: its stdout is a half reply or an event stream, and a timed-out run used to be logged as
+    'done'. Common field aliases are mapped to the schema names."""
+    rc = int(res.get("returncode") or 0)
+    if rc != 0:
+        kind = "stalled" if res.get("stalled") else ("timeout" if rc == 124 else "failed")
+        out: dict[str, Any] = {"status": kind, "summary": (res.get("stderr") or "")[-600:] or f"worker exited with code {rc}",
+                               "stdout_tail": (res.get("stdout") or "")[-1500:]}
+        if qa:
+            out["verdict"] = "error"   # an infrastructure failure is not a test verdict (and must not count as a fix round)
+        return out
+    parsed = extract_json_object(res.get("stdout") or "")
+    if isinstance(parsed, dict):
+        for alias, name in _RESULT_ALIASES.items():
+            if alias in parsed and name not in parsed:
+                parsed[name] = parsed.pop(alias)
+    return parsed
+
+
 def tool_inspect_project_context(args: dict[str, Any]) -> dict[str, Any]:
     """Zero-setup context check: uses existing AGENTS.md/CLAUDE.md/docs immediately if present."""
     repo_root = find_repo_root_real(args["workspace_dir"])
@@ -1567,7 +1591,17 @@ def _choose_engine(idx: int, spec: dict[str, Any]) -> str:
         return "gemini"
     if pref in ("glm", "gemini"):
         return pref
+    if _glm_demoted():
+        return "gemini"
     return "glm" if idx % 2 == 0 else "gemini"   # spread concurrent slices across both subscriptions
+
+
+def _glm_demoted() -> bool:
+    """GLM timed out / stalled GLM_TIMEOUT_ALERT_AFTER times in a row (no success since): auto-routed slices go to
+    Gemini until a GLM run succeeds again, unless Gemini itself is down. Explicit engine='glm' is still honoured."""
+    with _GLM_TIMEOUT_LOCK:
+        n = _GLM_TIMEOUTS
+    return n >= GLM_TIMEOUT_ALERT_AFTER and not providers.is_down("gemini")
 
 
 def _check_slice_sizes(slices: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str], dict[int, str]]:
@@ -1581,6 +1615,9 @@ def _check_slice_sizes(slices: list[dict[str, Any]]) -> tuple[list[dict[str, Any
         n = _slice_file_count(s)
         eng = _choose_engine(i, s)
         pref = str(s.get("engine") or "auto").lower()
+        if (pref not in ("glm", "gemini") and eng == "gemini" and i % 2 == 0 and _glm_demoted()
+                and str(s.get("persona") or "") not in ("ui-specialist", "repo-cartographer")):
+            notes.append(f"slice '{_clean_slice_id(s)}': GLM timed out repeatedly, routed to gemini")
         if eng == "glm" and n > max_glm and n <= max_any and pref != "glm":
             eng = "gemini"
             notes.append(f"slice '{_clean_slice_id(s)}' has {n} files (> GLM limit {max_glm}): routed to gemini")
@@ -1978,7 +2015,7 @@ def _run_single_slice(
                       "stdout_tail": stdout_tail}
             error = f"worker {'stalled' if kind == 'stalled' else 'timed out' if rc == 124 else 'failed'} (exit {rc}): {stderr_tail[-300:]}".strip()
         else:
-            parsed = extract_json_object(res["stdout"])
+            parsed = _result_from_run(res)
         status = _slice_status(res, parsed)
         out_record = {
             "slice_id": slice_id,
@@ -2009,7 +2046,10 @@ def _run_single_slice(
                                              "(same allowed_paths, the remaining scope only) to continue from it instead of starting over.")
         if res.get("routing_hint"):
             out_record["routing_hint"] = res["routing_hint"]
-        _emit_result(persona, base_repo, slug, effective_model, parsed if isinstance(parsed, dict) else {}, failover_used)
+        emitted = dict(parsed) if isinstance(parsed, dict) else {}
+        if emitted:
+            emitted["changed_files"] = touched_in_slice   # what git saw, not what the worker claimed (often null)
+        _emit_result(persona, base_repo, slug, effective_model, emitted, failover_used)
         (base_repo / ".ai" / "specs" / slug / f"02-slice-{slice_id}.json").write_text(
             json.dumps(out_record, indent=2), encoding="utf-8"
         )
@@ -2681,7 +2721,7 @@ def tool_delegate_implementer(args: dict[str, Any]) -> dict[str, Any]:
     )
     effective_model = res.get("actual_model", glm_model)
     violations = enforce_post_run_scope(repo_root, before, "core-implementer", slug)
-    parsed = extract_json_object(res["stdout"])
+    parsed = _result_from_run(res)
     if violations:
         parsed["scope_violations_reverted"] = violations
         parsed["status"] = "blocked"
@@ -2752,7 +2792,7 @@ def tool_delegate_ui_specialist(args: dict[str, Any]) -> dict[str, Any]:
     ]
     res = run_worker_subprocess(cmd, repo_root, persona="ui-specialist", task_slug=slug)
     violations = enforce_post_run_scope(repo_root, before, "ui-specialist", slug)
-    parsed = extract_json_object(res["stdout"])
+    parsed = _result_from_run(res)
     if violations:
         parsed["scope_violations_reverted"] = violations
         parsed["status"] = "blocked"
@@ -2855,7 +2895,7 @@ def tool_delegate_qa(args: dict[str, Any]) -> dict[str, Any]:
     )
     effective_qa_model = res.get("actual_model", glm_model)
     violations = enforce_post_run_scope(repo_root, before, "qa-engineer", slug)
-    parsed = extract_json_object(res["stdout"])
+    parsed = _result_from_run(res, qa=True)
     if violations:
         parsed["scope_violations_reverted"] = violations
         parsed["verdict"] = "blocked"
