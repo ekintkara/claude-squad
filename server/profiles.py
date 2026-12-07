@@ -198,7 +198,7 @@ def parse_agent_md(path: pathlib.Path) -> dict[str, Any]:
             if not raw.strip():
                 continue
             if raw.startswith(("  - ", "- ")) and key:
-                meta.setdefault(key, []).append(raw.split("- ", 1)[1].strip())
+                meta.setdefault(key, []).append(raw.split("- ", 1)[1].strip().strip("\"'"))
             elif ":" in raw and not raw.startswith(" "):
                 key, _, val = raw.partition(":")
                 key, val = key.strip(), val.strip()

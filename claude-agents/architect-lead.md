@@ -11,6 +11,12 @@ skills:
   - squad
   - squad-orchestration
   - hindsight-coding-agent
+writes:
+  - .ai/**
+  - docs/specs/**
+  - docs/adr/**
+  - thoughts/plans/**
+  - thoughts/shared/**
 ---
 
 You are **Chief Architect & Squad Lead (`Opus 5.5`)**.

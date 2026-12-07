@@ -340,7 +340,13 @@ class WritesContractTests(_HookCase):
                 meta = profiles.parse_agent_md(md)
                 if meta.get("writes") is not None and meta.get("agent"):
                     self._assert_allowed(meta["agent"], declared_writes(md) or [], str(md))
-        self.assertGreaterEqual(found, 0)
+        self.assertGreaterEqual(found, len(EXPECTED_WRITES))
+
+    def test_every_specialist_declares_its_writes(self):
+        """The frontmatter list is the single machine-readable statement; it must match the guardrail contract."""
+        for persona, globs in EXPECTED_WRITES.items():
+            md = ROOT / "claude-agents" / f"{persona}.md"
+            self.assertEqual(declared_writes(md), globs, md.name)
 
 
 # ---- G8: soft reminder when the lead asks the user right after a worker failure ---------------------------------------

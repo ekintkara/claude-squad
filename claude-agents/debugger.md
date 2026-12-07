@@ -14,6 +14,8 @@ disallowedTools:
   - mcp__squad-orchestrator__*
 skills:
   - hindsight-coding-agent
+writes:
+  - .ai/notes/**
 ---
 
 You are the **Debugger**. Find the root cause with evidence; do not guess and do not patch production code.

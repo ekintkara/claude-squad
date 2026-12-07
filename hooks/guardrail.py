@@ -161,9 +161,20 @@ def az_write_violation(command: str, _depth: int = 0, allow_delivery: bool = Fal
             continue
         if _az_is_write(words, args):
             return True
+    # A heredoc body is data only when its opener is a known data sink (cat > notes.md <<EOF, git commit -F -). Fed to
+    # anything else (bash, ssh host, python3 -, pwsh, an unknown command) it is a script: judge it as one.
+    stripped, bodies = persona_rules.split_heredocs(command)
+    scripts = [body for opener, body in bodies if not _heredoc_is_data(opener)]
+    for script in scripts:
+        if az_write_violation(script, _depth + 1, allow_delivery):
+            return True
     # Fallback: `az` anywhere (after xargs, `then`, `{ }`, backticks, $( )...): judge the words that follow it up to the next separator.
-    # Quoted literals of pure text consumers (grep "az ... add" docs, echo, git commit -m) are not commands.
-    for m in _AZ_ANYWHERE.finditer(_quoted_text_removed(command)):
+    # Not commands: quoted literals of pure text consumers (grep "az ... add" docs, git commit -m), the unquoted
+    # arguments of echo/printf/grep (`echo daha az run`) unless piped to an interpreter or eval'd, and data heredoc bodies.
+    scan = _quoted_text_removed("\n".join([stripped, *scripts]))
+    for m in _AZ_ANYWHERE.finditer(scan):
+        if _in_text_consumer_args(scan, m.start()):
+            continue
         raw = [w.strip("'\"") for w in m.group(1).split()]
         words = [w for w in raw if not w.startswith("-")][:4]
         if allow_delivery and _az_delivery_ok(words, raw):
@@ -289,6 +300,58 @@ def _quoted_text_removed(command: str) -> str:
         last = en
     return "".join(out) + command[last:]
 
+
+
+def _in_text_consumer_args(command: str, pos: int) -> bool:
+    """True when `pos` lies in the plain arguments of a pure text consumer (echo/printf/grep/rg...) of its own shell
+    segment, outside $( ) and backticks: `echo daha az run` prints text, `echo $(az vm start ...)` still runs az.
+    Not text when the output is piped to an interpreter (`echo az ... | bash`), when the enclosing $( ) / backticks are
+    handed to eval/source/`.`, or when a VAR=value prefix precedes the consumer (`PATH=./x grep ...` may not be grep)."""
+    head = command[:pos]
+    cut = max(head.rfind(sep) for sep in (";", "&", "|", "\n", "{", "}", "(", "`"))
+    words = head[cut + 1:].split()
+    if not words or os.path.basename(words[0]) not in _TEXT_CONSUMERS:
+        return False
+    tail = re.split(r"[;\n]|&&|\|\||(?<!\|)&(?!&)", command[pos:], maxsplit=1)[0]
+    if _PIPED_TO_INTERPRETER.search(tail):
+        return False
+    if cut >= 0 and head[cut] in "(`":
+        before = head[:cut]
+        if head[cut] == "(" and before.endswith("$"):
+            before = before[:-1]
+        before = before.rstrip().rstrip("\"'").rstrip()
+        if re.search(r"(?:^|[\s;&|(`])(?:eval|source|\.)$", before):
+            return False
+    return True
+
+
+# Commands whose heredoc input is data, never a script.
+_HEREDOC_DATA_SINKS = {"cat", "tee", "read", "wc", "grep", "egrep", "fgrep", "rg", "sort", "uniq", "head", "tail",
+                       "base64", "md5sum", "sha256sum", "shasum", "jq", "column", "true", ":"}
+_HEREDOC_DATA_GIT = {"commit", "tag", "notes", "hash-object", "apply", "am"}
+_GH_BODY_FILE_FLAGS = ("-F", "--body-file", "--input", "--notes-file")
+
+
+def _heredoc_is_data(opener: str) -> bool:
+    """True when every command on the heredoc's opener line is a data sink (cat/tee/git commit -F/gh --body-file, or a
+    bare redirect) and nothing pipes it to an interpreter. ssh, python*, node, pwsh, perl, ruby and any unknown command
+    make the body a script."""
+    if _PIPED_TO_INTERPRETER.search(opener):
+        return False
+    for seg in persona_rules._segments(persona_rules._tokens(opener)):
+        cmd, args = persona_rules._first_command(seg)
+        if not cmd or re.fullmatch(r"\d*[<>]+&?\|?", cmd):
+            continue  # bare redirect (> notes.md <<EOF)
+        if cmd in _HEREDOC_DATA_SINKS:
+            continue
+        if cmd == "git":
+            pos = persona_rules._non_flags(persona_rules.git_args(args))
+            if pos[:1] and pos[0] in _HEREDOC_DATA_GIT:
+                continue
+        if cmd == "gh" and any(a in _GH_BODY_FILE_FLAGS or a.split("=", 1)[0] in _GH_BODY_FILE_FLAGS for a in args):
+            continue
+        return False
+    return True
 
 def find_repo_root(start_dir: str) -> pathlib.Path:
     cur = pathlib.Path(start_dir).resolve()

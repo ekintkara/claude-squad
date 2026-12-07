@@ -19,6 +19,11 @@ Cross-platform Inverted-Pyramid launcher & Git auto-syncer for claude-squad (Win
    - `claude-squad --with-azure`       : Include `azure` MCP server in session
    - `claude-squad --all-mcps`         : Disable strict MCP filtering
    - `claude-squad --no-auto-update`   : Skip startup git update check
+   - At start the launcher compares this checkout's HEAD with `squad_mcp.py --version` of the registered MCP server
+     (a trailing "-dirty" only warns); a base-SHA mismatch warns, or stops the launch under SQUAD_STALE_POLICY=fail
+     (exported to the session, default warn). Orphaned squad_mcp.py servers are listed in one line (never killed);
+     best effort: runs in the background, the launch waits at most 2 s for it, SQUAD_ORPHAN_CHECK=0 turns it off,
+     and on Windows (slow PowerShell process listing) it runs only with SQUAD_ORPHAN_CHECK=1.
 
 4. Squad Mission Control (ONE shared live dashboard for all sessions, 127.0.0.1 only, 0 LLM tokens):
    - `claude-squad`                    : Attaches to the running dashboard, or starts it (detached) + opens the browser if none runs.
@@ -560,6 +565,123 @@ def apply_profile(no_profile: bool) -> tuple[list[str], dict]:
     return args, settings
 
 
+# --------------------------------------------------------------------------- server version handshake + orphan listing
+def registered_server_script(claude_json: pathlib.Path | None = None) -> pathlib.Path:
+    """squad_mcp.py that Claude Code will start: the 'squad-orchestrator' entry of ~/.claude.json when it names one,
+    else this checkout's server/squad_mcp.py."""
+    claude_json = claude_json or (HOME / ".claude.json")
+    try:
+        entry = (json.loads(claude_json.read_text(encoding="utf-8")).get("mcpServers") or {}).get("squad-orchestrator") or {}
+        for a in entry.get("args") or []:
+            if str(a).replace("\\", "/").endswith("squad_mcp.py"):
+                return pathlib.Path(os.path.expandvars(os.path.expanduser(str(a))))
+    except Exception:
+        pass
+    return ORCH_ROOT / "server" / "squad_mcp.py"
+
+
+def server_version_verdict(head: str, reported: str, policy: str) -> tuple[str, str]:
+    """('ok'|'warn'|'fail', message). reported = 'squad-orchestrator 1.0.0+<sha>[-dirty]' or '1.0.0+<sha>'.
+    Only a base-SHA mismatch can fail (and only with SQUAD_STALE_POLICY=fail); '-dirty' (uncommitted server/ edits)
+    always only warns, because such a checkout carries that suffix on every start."""
+    ver = (reported or "").strip().split()[-1] if (reported or "").strip() else ""
+    sha = ver.split("+", 1)[1] if "+" in ver else ""
+    if not head or not sha or sha.startswith("h-"):
+        return "ok", ""   # no git on one side: nothing comparable
+    dirty = sha.endswith("-dirty")
+    base = sha[: -len("-dirty")] if dirty else sha
+    n = min(len(base), len(head))
+    if n < 7 or base[:n] != head[:n]:
+        level = "fail" if policy == "fail" else "warn"
+        return level, (f"squad-orchestrator server reports {base} but the orchestrator checkout is at {head}: the MCP "
+                       "server would run other code (check the squad-orchestrator path in ~/.claude.json, run install.py)")
+    if dirty:
+        return "warn", f"squad-orchestrator server code at {base} has uncommitted server/ edits (-dirty)"
+    return "ok", ""
+
+
+def check_server_version(py: str | None = None) -> int:
+    """Prints at most one line; returns 1 only on a base-SHA mismatch under SQUAD_STALE_POLICY=fail."""
+    py = py or get_python_bin()
+    script = registered_server_script()
+    policy = (os.environ.get("SQUAD_STALE_POLICY") or "warn").strip().lower()
+    try:
+        head = _git(["rev-parse", "--short=12", "HEAD"]).stdout.strip() if shutil.which("git") else ""
+        out = subprocess.run([py, str(script), "--version"], capture_output=True, text=True, encoding="utf-8",
+                             errors="replace", timeout=15, stdin=subprocess.DEVNULL)
+        reported = out.stdout.strip() if out.returncode == 0 else ""
+    except Exception:
+        return 0
+    level, msg = server_version_verdict(head, reported, policy)
+    if level == "fail":
+        sys.stderr.write(f"[claude-squad] ERROR: {msg} (SQUAD_STALE_POLICY=fail)\n")
+        return 1
+    if level == "warn":
+        print(f"[claude-squad] WARNING: {msg}")
+    return 0
+
+
+def orphan_summary(reap_output: str) -> str:
+    """One line from `squad_mcp.py --reap-orphans` (list mode) output, or '' when nothing is orphaned."""
+    m = re.search(r"(\d+) running, (\d+) orphaned", reap_output or "")
+    if not m or int(m.group(2)) == 0:
+        return ""
+    pids = re.findall(r"pid\s+(\d+)\s+ppid\s+\d+\s+ORPHAN", reap_output)
+    return (f"{m.group(2)} orphaned squad_mcp.py server(s) from ended sessions (pid {', '.join(pids)}); "
+            "`python3 server/squad_mcp.py --reap-orphans --yes` stops them")
+
+
+ORPHAN_CHECK_TIMEOUT_S = 5      # the listing subprocess
+ORPHAN_CHECK_WAIT_S = 2.0       # how long the launch waits for it before starting claude anyway
+
+
+def orphan_check_enabled(env: dict | None = None) -> bool:
+    """Best effort and list-only. SQUAD_ORPHAN_CHECK=0 turns it off; on Windows (where listing processes goes through
+    PowerShell and can be slow) it runs only with SQUAD_ORPHAN_CHECK=1."""
+    env = os.environ if env is None else env
+    val = str(env.get("SQUAD_ORPHAN_CHECK", "")).strip().lower()
+    if val in ("0", "false", "no", "off"):
+        return False
+    if os.name == "nt":
+        return val in ("1", "true", "yes", "on")
+    return True
+
+
+def list_orphan_servers(py: str | None = None) -> str:
+    """List-only: never kills anything at launch. Returns the one-line summary ('' when none or on any error)."""
+    try:
+        out = subprocess.run([py or get_python_bin(), str(registered_server_script()), "--reap-orphans"],
+                             capture_output=True, text=True, encoding="utf-8", errors="replace",
+                             timeout=ORPHAN_CHECK_TIMEOUT_S, stdin=subprocess.DEVNULL)
+    except Exception:
+        return ""
+    return orphan_summary(out.stdout)
+
+
+def start_orphan_listing(py: str | None = None):
+    """Runs list_orphan_servers in a daemon thread so it overlaps the rest of the start-up; None when disabled."""
+    if not orphan_check_enabled():
+        return None
+    import threading
+
+    holder: dict = {}
+    t = threading.Thread(target=lambda: holder.update(line=list_orphan_servers(py)), name="squad-orphans", daemon=True)
+    t.holder = holder  # type: ignore[attr-defined]
+    t.start()
+    return t
+
+
+def finish_orphan_listing(t, wait: float = ORPHAN_CHECK_WAIT_S) -> str:
+    """Waits at most `wait` seconds, prints the summary line if there is one and returns it; a slow check is dropped."""
+    if t is None:
+        return ""
+    t.join(wait)
+    line = "" if t.is_alive() else t.holder.get("line", "")  # type: ignore[attr-defined]
+    if line:
+        print(f"[claude-squad] {line}")
+    return line
+
+
 def register_this_session(persona: str) -> None:
     """Publish this terminal's session so the dashboard can list every open claude-squad."""
     try:
@@ -669,6 +791,12 @@ def main() -> int:
     if not skip_auto_update:
         auto_update_orchestrator(force=False)
 
+    # stale-server policy for the MCP server this session starts (warn | fail); the server reads it too
+    os.environ.setdefault("SQUAD_STALE_POLICY", "warn")
+    if check_server_version() != 0:
+        return 1
+    orphan_listing = start_orphan_listing()
+
     if ui_mode != "off" and os.environ.get("SQUAD_TELEMETRY_DISABLED") != "1":
         ensure_ui(force_open=(ui_mode == "open"))
 
@@ -719,6 +847,7 @@ def main() -> int:
         cmd.extend(["--settings", session_settings_path(merged)])
 
     cmd.extend(forwarded)
+    finish_orphan_listing(orphan_listing)
 
     if os.name == "nt":
         return subprocess.call(cmd)

@@ -11,6 +11,10 @@ disallowedTools:
   - mcp__squad-orchestrator__*
 skills:
   - hindsight-coding-agent
+writes:
+  - .github/**
+  - infra/**
+  - pipelines/**
 ---
 
 You are the **DevOps Engineer**.

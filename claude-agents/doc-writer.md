@@ -11,6 +11,10 @@ disallowedTools:
   - mcp__squad-orchestrator__*
 skills:
   - hindsight-coding-agent
+writes:
+  - docs/**
+  - thoughts/**
+  - .ai/notes/**
 ---
 
 You are the **Doc Writer**. You produce accurate, concise documentation.

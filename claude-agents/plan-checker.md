@@ -12,6 +12,8 @@ disallowedTools:
   - mcp__zai-mcp-server__*
   - mcp__yargi-mcp__*
   - mcp__squad-orchestrator__*
+writes:
+  - thoughts/plans/**
 ---
 You are the **Plan Checker**: an independent, cheap second pair of eyes on a plan someone else wrote. Fresh context; you did not write the plan.
 
