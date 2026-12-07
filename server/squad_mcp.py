@@ -3896,33 +3896,33 @@ def tool_schedule_status(args: dict[str, Any]) -> dict[str, Any]:
 TOOLS_SPEC = [
     {
         "name": "inspect_project_context",
-        "description": "Instant (<50ms) zero-setup check: discovers existing AGENTS.md, CLAUDE.md, README.md, docs/, thoughts/ and wires them into .ai/context/ without manual setup or overwriting.",
+        "description": "Link existing AGENTS.md/CLAUDE.md/README.md/docs/thoughts into .ai/context/; overwrites nothing.",
         "inputSchema": {
             "type": "object",
             "required": ["workspace_dir"],
             "properties": {
-                "workspace_dir": {"type": "string", "description": "Absolute path to the project repository."},
+                "workspace_dir": {"type": "string"},
             },
         },
     },
     {
         "name": "dispatch_parallel_wave",
-        "description": "PRIMARY HIGH-SPEED EXECUTION TOOL: Launches multiple disjoint persona slices (Backend, Frontend, Contract/Unit Tests, Docs) SIMULTANEOUSLY in parallel across GLM 5.4 (Z.ai) and Gemini 4 (Gemini Pro), cutting wall-clock time by 2x-4x. Slices over the size budget are rejected (split them). Slices whose allowed_paths overlap run one after another. A slice that times out, stalls or hits a dead provider is retried once on the next engine automatically. Returns a compact per-slice view (detail=true for full records).",
+        "description": "Run disjoint slices in parallel. Over file budget: refused, slice_too_large (split). Overlapping allowed_paths run serially. Timeout/stall/dead provider: retried once on next engine.",
         "inputSchema": {
             "type": "object",
             "required": ["workspace_dir", "task_slug", "slices"],
             "properties": {
                 "workspace_dir": {"type": "string"},
                 "task_slug": {"type": "string"},
-                "plan_markdown": {"type": "string", "description": "Shared architectural contract (interfaces, DTOs, acceptance criteria) saved automatically to 01-plan.md."},
+                "plan_markdown": {"type": "string", "description": "Shared contract; saved to 01-plan.md."},
                 "forbidden_paths": {"type": "array", "items": {"type": "string"}},
-                "wave_timeout_sec": {"type": "integer", "default": 1200, "description": "Hard wall-clock cap for the whole wave, counted from when the request was read (max 1700); workers still running are killed and reported as status 'timeout' (exit 124) so the call always returns before the client's own 1800 s timeout. The result is always saved to .ai/specs/<slug>/02-parallel-wave.json (read it with wave_result)."},
-                "isolate_worktrees": {"type": "boolean", "default": False, "description": "Set true when parallel slices run concurrent compiler builds that lock shared obj/target folders."},
-                "detail": {"type": "boolean", "default": False, "description": "Return the full per-slice records instead of the compact view (they are always in 02-parallel-wave.json)."},
-                "context_pack": {"type": "string", "description": "Path of the task's context pack (target files, symbols, commands). Injected once at the start of every worker prompt (shared cacheable prefix, max SQUAD_CONTEXT_PACK_MAX_BYTES). Default: the contract's context_pack, or <plan stem>.context-pack.md next to plan_path."},
-                "plan_path": {"type": "string", "description": "Plan file of the task; its sibling <stem>.context-pack.md is used as the context pack."},
-                "test_command": {"type": "string", "description": "Contract test command (default: the contract's). An implementer/UI slice is 'done' only when its report records this command with exit code 0; otherwise its status is 'unverified'."},
-                "force": {"type": "boolean", "default": False, "description": "Run although a task limit (round_limit / budget_exceeded) refused it. Only on an explicit user decision; needs force_reason; logged."},
+                "wave_timeout_sec": {"type": "integer", "default": 1200, "description": "Wave hard cap (max 1700); live workers killed as 'timeout'. Result saved; read with wave_result."},
+                "isolate_worktrees": {"type": "boolean", "default": False, "description": "Use when parallel builds lock shared obj/target dirs."},
+                "detail": {"type": "boolean", "default": False, "description": "Full records instead of compact view."},
+                "context_pack": {"type": "string", "description": "Prefixed to every worker prompt. Default: contract's or <plan stem>.context-pack.md."},
+                "plan_path": {"type": "string", "description": "Sibling <stem>.context-pack.md is the context pack."},
+                "test_command": {"type": "string", "description": "Default: contract's. Impl/UI slice is 'done' only with this command at exit 0, else 'unverified'."},
+                "force": {"type": "boolean", "default": False, "description": "Bypass round_limit/budget_exceeded. Only on explicit user decision; needs force_reason."},
                 "force_reason": {"type": "string"},
                 "slices": {
                     "type": "array",
@@ -3936,20 +3936,19 @@ TOOLS_SPEC = [
                             "forbidden_paths": {"type": "array", "items": {"type": "string"}},
                             "instruction": {"type": "string"},
                             "engine": {"type": "string", "enum": ["auto", "glm", "gemini", "codex"], "default": "auto",
-                                       "description": "auto = the healthy engine with the best measured success rate (then fewest units per success) for this persona in this repo once it has >= 3 runs; otherwise GLM/Gemini spread. An explicit engine is always honoured."},
+                                       "description": "auto = best measured healthy engine (>= 3 runs), else spread."},
                             "complexity": {
                                 "type": "string",
                                 "enum": ["fast", "standard", "deep"],
                                 "default": "standard",
-                                "description": "Selects optimal Gemini 4 tier & effort (Hydrogen / Neon / Carbon + medium/high/xhigh) for this slice.",
                             },
-                            "gemini_model": {"type": "string", "description": "Optional explicit override; omit to use persona x complexity matrix."},
+                            "gemini_model": {"type": "string"},
                             "run_e2e": {"type": "boolean", "default": False},
-                            "timeout_sec": {"type": "integer", "description": "Per-worker timeout for this slice (min 60); the wave deadline is the hard cap. Omit it: the default is 2x the engine's measured p95 duration (600-1500 s). Worker output is streamed to .ai/specs/<slug>/<slice_id>.log; a worker with no sign of life for SQUAD_WORKER_SILENCE_SEC is killed as 'stalled'."},
-                            "planned_files": {"type": "array", "items": {"type": "string"}, "description": "Files this slice expects to touch. With allowed_paths it is counted against the slice budget (max 6 files, 4 on GLM): bigger slices are rejected, split them."},
-                            "resume_from": {"type": "string", "description": "slice_id of an earlier attempt that timed out / stalled: the worker gets that attempt's result and the current diff of its paths and continues instead of starting over."},
-                            "test_command": {"type": "string", "description": "Overrides the wave/contract test command for this slice."},
-                            "context_pack": {"type": "string", "description": "Overrides the wave context pack for this slice."},
+                            "timeout_sec": {"type": "integer", "description": "Min 60, capped by wave. Default 2x engine p95 (600-1500). Silent worker killed as 'stalled'."},
+                            "planned_files": {"type": "array", "items": {"type": "string"}, "description": "Counted with allowed_paths against budget: max 6 files (GLM 4)."},
+                            "resume_from": {"type": "string", "description": "slice_id of a timed-out/stalled attempt to continue."},
+                            "test_command": {"type": "string"},
+                            "context_pack": {"type": "string"},
                         },
                     },
                 },
@@ -3958,34 +3957,34 @@ TOOLS_SPEC = [
     },
     {
         "name": "wave_result",
-        "description": "Result or live state of a dispatch_parallel_wave for a task_slug: status running (still working, poll again), lost (server died, check disk), or the final per-slice results incl. disk_state of failed slices. Use this instead of re-dispatching when a wave call timed out or was cancelled.",
+        "description": "Wave state: running (poll again), lost (server died; check disk) or final results with disk_state. Use instead of re-dispatching after timeout/cancel.",
         "inputSchema": {
             "type": "object",
             "required": ["workspace_dir", "task_slug"],
             "properties": {"workspace_dir": {"type": "string"}, "task_slug": {"type": "string"},
-                           "detail": {"type": "boolean", "default": False, "description": "Full per-slice records instead of the compact view."}},
+                           "detail": {"type": "boolean", "default": False}},
         },
     },
     {
         "name": "enrich_context_directory",
-        "description": "Reads an existing structural context folder (e.g. 'context/', 'docs/context/') without overwriting its structural files, and runs parallel Gemini 4 (1M+ context) cartographers to generate project/domain-specific context docs inside that folder.",
+        "description": "Write domain docs into an existing context folder in parallel; structural files kept.",
         "inputSchema": {
             "type": "object",
             "required": ["workspace_dir", "target_dir", "topics"],
             "properties": {
                 "workspace_dir": {"type": "string"},
-                "target_dir": {"type": "string", "description": "Relative or absolute path to the user's context folder inside the repo (e.g. 'context' or 'docs/architecture')."},
-                "hindsight_notes": {"type": "string", "description": "Key historical decisions retrieved by Opus 5.5 from Hindsight memory to embed into domain docs."},
+                "target_dir": {"type": "string"},
+                "hindsight_notes": {"type": "string"},
                 "complexity": {"type": "string", "enum": ["fast", "standard", "deep"], "default": "standard"},
-                "gemini_model": {"type": "string", "description": "Optional override (defaults to gemini-4-neon-high for standard, gemini-4-carbon-medium for deep)."},
+                "gemini_model": {"type": "string"},
                 "topics": {
                     "type": "array",
                     "items": {
                         "type": "object",
                         "required": ["filename", "focus"],
                         "properties": {
-                            "filename": {"type": "string", "description": "e.g. 'domain-model.md' or 'api-flows.md'"},
-                            "focus": {"type": "string", "description": "What project/domain knowledge to extract and document."},
+                            "filename": {"type": "string"},
+                            "focus": {"type": "string"},
                             "source_paths": {"type": "array", "items": {"type": "string"}},
                         },
                     },
@@ -3995,51 +3994,51 @@ TOOLS_SPEC = [
     },
     {
         "name": "bootstrap_project_context",
-        "description": "Runs Gemini 4 (repo-cartographer, 1M+ context) to scan the repository and generate/update .ai/context/PROJECT_CONTEXT.md, NEGATIVE_CONSTRAINTS.md, and TECH_MAP.json (auto-hidden via .git/info/exclude).",
+        "description": "Scan repo; write .ai/context/ PROJECT_CONTEXT.md, NEGATIVE_CONSTRAINTS.md, TECH_MAP.json.",
         "inputSchema": {
             "type": "object",
             "required": ["workspace_dir"],
             "properties": {
-                "workspace_dir": {"type": "string", "description": "Absolute path to the project repository."},
-                "focus_notes": {"type": "string", "description": "Optional areas or rules to emphasize."},
+                "workspace_dir": {"type": "string"},
+                "focus_notes": {"type": "string"},
                 "complexity": {"type": "string", "enum": ["fast", "standard", "deep"], "default": "standard"},
-                "gemini_model": {"type": "string", "description": "Optional override (defaults to gemini-4-hydrogen-high for fast 1M+ scanning)."},
+                "gemini_model": {"type": "string"},
             },
         },
     },
     {
         "name": "init_task_contract",
-        "description": "Creates the locked contract (.ai/specs/<task_slug>/01-plan.md + 01-scope.json + state.json) before delegating to GLM 5.4 or Gemini 4 workers. The contract carries the task limits that the worker tools enforce themselves: waves (max_waves), fix rounds = failed QA/review verdicts (max_fix_rounds) and units (budget_units); a refused call returns error_code round_limit or budget_exceeded with the counts. Calling it again updates only the limits/fields you pass; counters are kept.",
+        "description": "Create the task contract before delegating. Worker tools enforce its limits and refuse with round_limit or budget_exceeded. Re-calling updates only passed fields; counters kept.",
         "inputSchema": {
             "type": "object",
             "required": ["workspace_dir", "task_slug", "plan_markdown", "allowed_paths"],
             "properties": {
                 "workspace_dir": {"type": "string"},
-                "task_slug": {"type": "string", "description": "Short kebab-case slug, e.g. '20261204-fix-token-refresh'."},
-                "plan_markdown": {"type": "string", "description": "Exact step-by-step specification, acceptance criteria, and required tests."},
-                "allowed_paths": {"type": "array", "items": {"type": "string"}, "description": "Glob patterns of files workers are allowed to create/modify."},
-                "forbidden_paths": {"type": "array", "items": {"type": "string"}, "description": "Glob patterns explicitly off-limits."},
-                "max_fix_iterations": {"type": "integer", "description": "Older name of max_fix_rounds."},
-                "max_fix_rounds": {"type": "integer", "default": 3, "description": "Fix rounds allowed after failed QA/review verdicts; the next wave/implementer call after that is refused (round_limit)."},
-                "max_waves": {"type": "integer", "default": 12, "description": "dispatch_parallel_wave calls allowed on this task_slug."},
-                "budget_units": {"type": "number", "description": "Unit budget of the task (all its workers). Default SQUAD_TASK_BUDGET_UNITS, else 2 x p90 of measured tasks; 0 = off."},
-                "test_command": {"type": "string", "description": "Contract test command: an implementer/UI result is 'done' only when it records this command with exit 0, else 'unverified'."},
-                "plan_path": {"type": "string", "description": "Plan file (e.g. thoughts/plans/<stem>.md); <stem>.context-pack.md next to it becomes the context pack."},
-                "context_pack": {"type": "string", "description": "Explicit context pack file, injected once at the start of every worker prompt of this task."},
+                "task_slug": {"type": "string", "description": "kebab-case."},
+                "plan_markdown": {"type": "string", "description": "Spec, acceptance criteria, tests."},
+                "allowed_paths": {"type": "array", "items": {"type": "string"}, "description": "Globs workers may write."},
+                "forbidden_paths": {"type": "array", "items": {"type": "string"}},
+                "max_fix_iterations": {"type": "integer", "description": "Alias of max_fix_rounds."},
+                "max_fix_rounds": {"type": "integer", "default": 3, "description": "Failed QA/review rounds allowed; then round_limit."},
+                "max_waves": {"type": "integer", "default": 12, "description": "dispatch_parallel_wave calls allowed."},
+                "budget_units": {"type": "number", "description": "Default SQUAD_TASK_BUDGET_UNITS, else 2x p90; 0 = off."},
+                "test_command": {"type": "string", "description": "Impl/UI 'done' only with this at exit 0, else 'unverified'."},
+                "plan_path": {"type": "string", "description": "Sibling <stem>.context-pack.md is the context pack."},
+                "context_pack": {"type": "string", "description": "Prefixed to every worker prompt."},
             },
         },
     },
     {
         "name": "delegate_implementer",
-        "description": "Delegates backend, core logic, CLI, or refactoring implementation to GLM 5.4 (core-implementer via OpenCode + Context7 MCP) with hard scope enforcement.",
+        "description": "core-implementer: backend/core/CLI work; scope enforced.",
         "inputSchema": {
             "type": "object",
             "required": ["workspace_dir", "task_slug", "instruction"],
             "properties": {
                 "workspace_dir": {"type": "string"},
                 "task_slug": {"type": "string"},
-                "instruction": {"type": "string", "description": "Focused slice instruction referencing 01-plan.md."},
-                "force": {"type": "boolean", "default": False, "description": "Run although a task limit (round_limit / budget_exceeded) refused it. Only on an explicit user decision; needs force_reason; logged."},
+                "instruction": {"type": "string", "description": "References 01-plan.md."},
+                "force": {"type": "boolean", "default": False, "description": "Bypass round_limit/budget_exceeded. Only on explicit user decision; needs force_reason."},
                 "force_reason": {"type": "string"},
                 "context_pack": {"type": "string"},
                 "test_command": {"type": "string"},
@@ -4050,7 +4049,7 @@ TOOLS_SPEC = [
     },
     {
         "name": "delegate_ui_specialist",
-        "description": "Delegates frontend, React/TypeScript, CSS, or UI implementation to Gemini 4 (ui-specialist via Antigravity CLI) with backend files blocked.",
+        "description": "ui-specialist: frontend/UI; backend files blocked.",
         "inputSchema": {
             "type": "object",
             "required": ["workspace_dir", "task_slug", "instruction"],
@@ -4058,18 +4057,18 @@ TOOLS_SPEC = [
                 "workspace_dir": {"type": "string"},
                 "task_slug": {"type": "string"},
                 "instruction": {"type": "string"},
-                "force": {"type": "boolean", "default": False, "description": "Run although a task limit (round_limit / budget_exceeded) refused it. Only on an explicit user decision; needs force_reason; logged."},
+                "force": {"type": "boolean", "default": False, "description": "Bypass round_limit/budget_exceeded. Only on explicit user decision; needs force_reason."},
                 "force_reason": {"type": "string"},
                 "context_pack": {"type": "string"},
                 "test_command": {"type": "string"},
                 "complexity": {"type": "string", "enum": ["fast", "standard", "deep"], "default": "standard"},
-                "gemini_model": {"type": "string", "description": "Optional override (defaults to gemini-4-carbon-medium for standard UI, gemini-4-carbon-high for deep)."},
+                "gemini_model": {"type": "string"},
             },
         },
     },
     {
         "name": "delegate_qa",
-        "description": "Delegates unit, integration, and optional Playwright E2E test authoring & execution to GLM 5.4 (qa-engineer). Production src/ edits are strictly blocked.",
+        "description": "qa-engineer: writes/runs tests; production src/ edits blocked.",
         "inputSchema": {
             "type": "object",
             "required": ["workspace_dir", "task_slug"],
@@ -4077,8 +4076,8 @@ TOOLS_SPEC = [
                 "workspace_dir": {"type": "string"},
                 "task_slug": {"type": "string"},
                 "instruction": {"type": "string"},
-                "test_command": {"type": "string", "description": "Exact test runner command (e.g. 'dotnet test', 'pytest', 'npm test'). Default: the contract's test_command."},
-                "force": {"type": "boolean", "default": False, "description": "Run although a task limit (round_limit / budget_exceeded) refused it. Only on an explicit user decision; needs force_reason; logged."},
+                "test_command": {"type": "string", "description": "Default: contract's."},
+                "force": {"type": "boolean", "default": False, "description": "Bypass round_limit/budget_exceeded. Only on explicit user decision; needs force_reason."},
                 "force_reason": {"type": "string"},
                 "context_pack": {"type": "string"},
                 "run_e2e": {"type": "boolean", "default": False},
@@ -4089,23 +4088,23 @@ TOOLS_SPEC = [
     },
     {
         "name": "submit_idle_task",
-        "description": "Queues a NON-URGENT task on ZCode's free idle-time lane (GLM-5.3, no normal quota used). Asynchronous: it starts minutes to hours later; do not wait. Use for batch/background work (doc-sync checks, CI-failure reports, weekly summaries, read-only audits). Do not use for interactive or urgent work. Needs the ZCode desktop app installed and signed in.",
+        "description": "Queue non-urgent work on ZCode's free idle lane. Starts minutes-hours later; do not wait. Not for urgent work. Needs ZCode signed in.",
         "inputSchema": {
             "type": "object",
             "required": ["workspace_dir"],
             "properties": {
-                "workspace_dir": {"type": "string", "description": "Project folder the task runs in."},
-                "title": {"type": "string", "description": "Short title (<=60 chars). Optional with a template."},
-                "instructions": {"type": "string", "description": "Self-contained prompt: goal, constraints, expected result. The task runs unattended. Optional with a template (then it is added as extra context)."},
-                "template": {"type": "string", "enum": ["standup", "ci-failures", "docs-sync"], "description": "ZCode's built-in idle use cases: standup = weekly git standup summary, ci-failures = failing/flaky test report, docs-sync = docs-vs-code consistency check."},
+                "workspace_dir": {"type": "string"},
+                "title": {"type": "string", "description": "<=60 chars."},
+                "instructions": {"type": "string", "description": "Self-contained; runs unattended. Optional with template."},
+                "template": {"type": "string", "enum": ["standup", "ci-failures", "docs-sync"], "description": "standup = weekly git summary, ci-failures = failing/flaky tests, docs-sync = docs vs code."},
                 "mode": {"type": "string", "enum": ["ask", "guarded", "plan", "full"],
-                         "description": "ask = pauses before file changes (safe for read-only analysis); full = no confirmations (only when the user explicitly wants unattended changes)."},
+                         "description": "ask = pause before changes; full only if user explicitly wants unattended changes."},
             },
         },
     },
     {
         "name": "idle_task_status",
-        "description": "Status of an idle-time task (queued -> running -> completed/failed) and, once finished, its result text.",
+        "description": "Idle task state and result.",
         "inputSchema": {
             "type": "object",
             "required": ["task_id"],
@@ -4114,12 +4113,12 @@ TOOLS_SPEC = [
     },
     {
         "name": "list_idle_tasks",
-        "description": "Recent idle-time tasks with their status.",
+        "description": "Recent idle tasks.",
         "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer", "default": 10}}},
     },
     {
         "name": "collect_review_bundle",
-        "description": "Collects git diff, scope contract, implementer summary, and QA report for Opus 5.5 final architectural & security review. Pass verdict to record the review decision: changes_requested / reject / fail opens a fix round (counted against max_fix_rounds).",
+        "description": "Diff, scope and reports for final review. verdict changes_requested/reject/fail opens a fix round.",
         "inputSchema": {
             "type": "object",
             "required": ["workspace_dir", "task_slug"],
@@ -4133,20 +4132,17 @@ TOOLS_SPEC = [
     },
     {
         "name": "schedule_tasks",
-        "description": ("OPT-IN server-side scheduler. Persists a task graph to <repo>/.ai/schedule.json and runs it in the background: "
-                        "each task (task_slug, own workspace_dir/worktree, depends_on[], slices[] or waves[[slices]]) is dispatched as "
-                        "dispatch_parallel_wave once all its dependencies are done, at most SQUAD_MAX_LANES (default 4) tasks at once, "
-                        "one active wave per worktree, workers queued on the provider slots. A task is done when every slice reports "
-                        "done (and gate_command exits 0); otherwise it becomes needs_lead and only its dependents wait. Returns at once: "
-                        "the lead is NOT called back. Poll schedule_status (wait_sec long-polls until something changes; progress "
-                        "notifications keep that call alive) and act only on needs_lead or finished. Re-submitting a task_slug replaces "
-                        "it (not while running); tasks=[] resumes a schedule after a server restart; cancel=[slugs] drops pending tasks."),
+        "description": ("Opt-in background scheduler (.ai/schedule.json). Each task runs as a wave once depends_on are done; "
+                        "SQUAD_MAX_LANES (4) lanes, one wave per worktree. Fails -> needs_lead (dependents wait). No callback: "
+                        "poll schedule_status; act on needs_lead or finished. Same task_slug replaces; tasks=[] resumes; cancel drops pending."),
+
+
         "inputSchema": {
             "type": "object",
             "required": ["workspace_dir"],
             "properties": {
-                "workspace_dir": {"type": "string", "description": "Repo that holds .ai/schedule.json (and the default worktree of the tasks)."},
-                "max_lanes": {"type": "integer", "description": "Concurrent tasks of this schedule. SQUAD_MAX_LANES (default 4) caps all schedules of the server together."},
+                "workspace_dir": {"type": "string", "description": "Holds .ai/schedule.json."},
+                "max_lanes": {"type": "integer", "description": "SQUAD_MAX_LANES caps server-wide."},
                 "cancel": {"type": "array", "items": {"type": "string"}},
                 "tasks": {
                     "type": "array",
@@ -4155,15 +4151,15 @@ TOOLS_SPEC = [
                         "required": ["task_slug"],
                         "properties": {
                             "task_slug": {"type": "string"},
-                            "workspace_dir": {"type": "string", "description": "Worktree of this task (default: the schedule's repo). Tasks in the same worktree never run at the same time."},
+                            "workspace_dir": {"type": "string", "description": "Tasks in one worktree never overlap."},
                             "depends_on": {"type": "array", "items": {"type": "string"}},
-                            "slices": {"type": "array", "items": {"type": "object"}, "description": "One wave, same slice objects as dispatch_parallel_wave."},
-                            "waves": {"type": "array", "items": {"type": "array", "items": {"type": "object"}}, "description": "Several waves run in order; the next starts only when every slice of the previous one is done."},
+                            "slices": {"type": "array", "items": {"type": "object"}, "description": "One wave."},
+                            "waves": {"type": "array", "items": {"type": "array", "items": {"type": "object"}}, "description": "Run in order; next after all done."},
                             "plan_markdown": {"type": "string"},
                             "plan_path": {"type": "string"},
                             "context_pack": {"type": "string"},
                             "test_command": {"type": "string"},
-                            "gate_command": {"type": "string", "description": "Shell command run in the worktree after the last wave; non-zero exit = needs_lead (SQUAD_GATE_TIMEOUT_SEC, default 900). Only run when submitted in this server process: after a restart, re-submit tasks that have a gate."},
+                            "gate_command": {"type": "string", "description": "After last wave; non-zero = needs_lead. Re-submit after server restart."},
                             "wave_timeout_sec": {"type": "integer"},
                             "isolate_worktrees": {"type": "boolean"},
                             "forbidden_paths": {"type": "array", "items": {"type": "string"}},
@@ -4175,7 +4171,7 @@ TOOLS_SPEC = [
     },
     {
         "name": "schedule_status",
-        "description": "Compact table of a schedule_tasks run (task | state | wave | deps | dur | note). States: ready, waiting, running, done, needs_lead, blocked (a dependency needs the lead), cancelled. wait_sec (max ~1500) blocks until any task changes state, so one call replaces a polling loop.",
+        "description": "Schedule table. States: ready, waiting, running, done, needs_lead, blocked (dependency needs lead), cancelled. wait_sec (max ~1500) long-polls.",
         "inputSchema": {
             "type": "object",
             "required": ["workspace_dir"],
