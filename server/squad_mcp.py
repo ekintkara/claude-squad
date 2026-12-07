@@ -561,6 +561,59 @@ def ensure_ai_dirs(repo_root: pathlib.Path) -> pathlib.Path:
     return ai_dir
 
 
+# ---------------------------------------------------------------------------
+# Tool-call deadline: every tool call must return before the MCP client gives up (default 1800 s). Without this a worker
+# chain (GLM -> Gemini -> Codex accounts -> Claude, 900 s each) could run for hours and the lead never got a result.
+# ---------------------------------------------------------------------------
+TOOL_DEADLINE_SEC = int(os.environ.get("SQUAD_TOOL_DEADLINE_SEC", "1500") or 1500)
+_MIN_WORKER_SEC = 20
+_DL = threading.local()
+
+
+def _set_deadline(deadline: float | None) -> None:
+    _DL.deadline = deadline
+
+
+def _remaining_sec() -> float | None:
+    d = getattr(_DL, "deadline", None)
+    return None if d is None else d - time.time()
+
+
+def _cap_timeout(timeout_sec: int) -> int:
+    """Worker timeout limited by what is left of the tool-call deadline (0 = no time left)."""
+    rem = _remaining_sec()
+    if rem is None:
+        return timeout_sec
+    return 0 if rem < _MIN_WORKER_SEC else int(min(timeout_sec, rem))
+
+
+def _deadline_result(started: float) -> dict[str, Any]:
+    return {"returncode": 124, "stdout": "", "stderr": "Tool-call deadline reached before this worker could start.",
+            "duration_sec": round(time.time() - started, 2)}
+
+
+def _with_deadline(fn, deadline: float | None):
+    def run(*a, **kw):
+        _set_deadline(deadline)
+        return fn(*a, **kw)
+    return run
+
+
+def _kill_group(proc: "subprocess.Popen[str]", grace: float = 3.0) -> None:
+    """SIGTERM the whole process group, then SIGKILL what is still alive: grandchildren holding the pipes must die too."""
+    _terminate_process_tree(proc)
+    try:
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        if os.name != "nt":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except Exception:
+                proc.kill()
+        else:
+            proc.kill()
+
+
 def git_changed_paths(repo_root: pathlib.Path) -> set[str]:
     if not (repo_root / ".git").exists():
         return set()
@@ -594,10 +647,18 @@ def enforce_post_run_scope(
     before_paths: set[str],
     persona: str,
     task_slug: str,
+    sibling_allowed: list[str] | None = None,
+    own_allowed: list[str] | None = None,
 ) -> list[str]:
-    """Reverts any unauthorized newly touched files if a worker bypassed prompt rules."""
+    """Reverts any unauthorized newly touched files if a worker bypassed prompt rules.
+
+    In a shared worktree, files that sibling slices were allowed to edit show up as "newly touched" too; they are
+    the siblings' work, not this worker's, so they are skipped (never reverted) unless this slice may touch them."""
     after_paths = git_changed_paths(repo_root)
     newly_touched = sorted(after_paths - before_paths)
+    if sibling_allowed:
+        newly_touched = [r for r in newly_touched
+                         if not (guardrail.glob_matches(r, sibling_allowed) and not guardrail.glob_matches(r, own_allowed or []))]
     violations: list[str] = []
 
     old_persona = os.environ.get("SQUAD_ACTIVE_PERSONA")
@@ -859,31 +920,32 @@ def _run_worker_subprocess_impl(
     if extra_env:
         env.update(extra_env)
     started = time.time()
+    timeout_sec = _cap_timeout(timeout_sec)
+    if timeout_sec <= 0:
+        return _deadline_result(started)
+    popen_kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_kwargs["start_new_session"] = True  # own process group: a timeout can kill grandchildren that hold the pipes
+    proc = subprocess.Popen(
+        cmd, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace", **popen_kwargs,
+    )
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(cwd),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            capture_output=True,
-            timeout=timeout_sec,
-        )
-        return {
-            "returncode": proc.returncode,
-            "stdout": proc.stdout,
-            "stderr": proc.stderr,
-            "duration_sec": round(time.time() - started, 2),
-        }
+        out, err = proc.communicate(timeout=timeout_sec)
+        return {"returncode": proc.returncode, "stdout": out, "stderr": err,
+                "duration_sec": round(time.time() - started, 2)}
     except subprocess.TimeoutExpired as exc:
-        return {
-            "returncode": 124,
-            "stdout": exc.stdout or "",
-            "stderr": f"Worker timed out after {timeout_sec}s.",
-            "duration_sec": round(time.time() - started, 2),
-        }
+        _kill_group(proc)
+        try:  # subprocess.run() would block here forever when a grandchild still holds the pipe
+            out, err = proc.communicate(timeout=5)
+        except Exception:
+            out, err = exc.stdout or "", ""
+        if isinstance(out, bytes):
+            out = out.decode("utf-8", "replace")
+        return {"returncode": 124, "stdout": out or "", "stderr": f"Worker timed out after {timeout_sec}s.",
+                "duration_sec": round(time.time() - started, 2)}
 
 
 def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
@@ -978,6 +1040,9 @@ def _run_opencode_with_gemini_failover_impl(
         popen_kwargs["start_new_session"] = True
 
     started = time.time()
+    timeout_sec = _cap_timeout(timeout_sec)
+    if timeout_sec <= 0:
+        return {**_deadline_result(started), "failover_used": False}
     proc = subprocess.Popen(
         cmd_with_logs,
         cwd=str(cwd),
@@ -1021,7 +1086,7 @@ def _run_opencode_with_gemini_failover_impl(
     try:
         proc.wait(timeout=timeout_sec)
     except subprocess.TimeoutExpired:
-        _terminate_process_tree(proc)
+        _kill_group(proc)
         return {
             "returncode": 124,
             "stdout": "".join(stdout_chunks),
@@ -1095,6 +1160,7 @@ def _run_single_slice(
     base_repo: pathlib.Path,
     slug: str,
     use_worktree: bool,
+    sibling_allowed: list[str] | None = None,
 ) -> dict[str, Any]:
     slice_id = re.sub(r"[^a-zA-Z0-9._-]+", "-", slice_spec["slice_id"].strip())
     persona = slice_spec["persona"].strip()
@@ -1220,9 +1286,14 @@ def _run_single_slice(
             effective_model = res.get("actual_model", glm_model)
             failover_used = bool(res.get("failover_used"))
 
-        violations = enforce_post_run_scope(work_dir, before, persona, slice_slug)
+        shared = sibling_allowed if work_dir == base_repo else None  # isolated worktrees cannot see sibling edits
+        violations = enforce_post_run_scope(work_dir, before, persona, slice_slug,
+                                            sibling_allowed=shared, own_allowed=allowed_paths)
         after = git_changed_paths(work_dir)
         touched_in_slice = sorted(after - before)
+        if shared:
+            touched_in_slice = [r for r in touched_in_slice
+                                if not (guardrail.glob_matches(r, shared) and not guardrail.glob_matches(r, allowed_paths))]
 
         # If isolated worktree was used, copy authorized touched files back to base_repo
         if wt_dir and work_dir == wt_dir:
@@ -1310,15 +1381,30 @@ def tool_dispatch_parallel_wave(args: dict[str, Any]) -> dict[str, Any]:
                 seen_exact[norm] = sid
 
     wall_start = time.time()
+    deadline = wall_start + int(args.get("wave_timeout_sec") or TOOL_DEADLINE_SEC)
     max_workers = min(len(slices), 6)
     results: list[dict[str, Any]] = []
+
+    def _siblings(i: int) -> list[str]:
+        return [p for j, o in enumerate(slices) if j != i for p in (o.get("allowed_paths") or [])]
+
+    def _failed(spec: dict[str, Any], exc: BaseException) -> dict[str, Any]:
+        return {"slice_id": re.sub(r"[^a-zA-Z0-9._-]+", "-", str(spec.get("slice_id", "?")).strip()),
+                "persona": spec.get("persona", ""), "engine_selected": "", "model": "", "failover_used": False,
+                "duration_sec": 0, "returncode": 1, "touched_files": [], "scope_violations_reverted": [],
+                "output": {}, "error": f"{type(exc).__name__}: {exc}"}
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futs = [
-            pool.submit(_run_single_slice, idx, s, repo_root, slug, use_worktree)
+        futs = {
+            pool.submit(_with_deadline(_run_single_slice, deadline), idx, s, repo_root, slug, use_worktree,
+                        _siblings(idx) if not use_worktree else None): s
             for idx, s in enumerate(slices)
-        ]
+        }
         for fut in concurrent.futures.as_completed(futs):
-            results.append(fut.result())
+            try:  # one crashed slice must not lose the results of the others
+                results.append(fut.result())
+            except Exception as exc:
+                results.append(_failed(futs[fut], exc))
 
     # Sort back into original slice order
     order = {s["slice_id"]: i for i, s in enumerate(slices)}
@@ -1396,7 +1482,9 @@ def tool_enrich_context_directory(args: dict[str, Any]) -> dict[str, Any]:
     wall_start = time.time()
     results: list[dict[str, Any]] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(topics), 5)) as pool:
-        futs = [pool.submit(_generate_topic, t) for t in topics]
+        _dl = _remaining_sec()
+        _abs = None if _dl is None else time.time() + _dl
+        futs = [pool.submit(_with_deadline(_generate_topic, _abs), t) for t in topics]
         for f in concurrent.futures.as_completed(futs):
             results.append(f.result())
 
@@ -1917,6 +2005,7 @@ TOOLS_SPEC = [
                 "task_slug": {"type": "string"},
                 "plan_markdown": {"type": "string", "description": "Shared architectural contract (interfaces, DTOs, acceptance criteria) saved automatically to 01-plan.md."},
                 "forbidden_paths": {"type": "array", "items": {"type": "string"}},
+                "wave_timeout_sec": {"type": "integer", "default": 1500, "description": "Hard wall-clock cap for the whole wave; workers still running are killed and reported as exit 124 so the call always returns before the client's own timeout."},
                 "isolate_worktrees": {"type": "boolean", "default": False, "description": "Set true when parallel slices run concurrent compiler builds that lock shared obj/target folders."},
                 "slices": {
                     "type": "array",
@@ -2152,6 +2241,7 @@ def handle_rpc(msg: dict[str, Any]) -> dict[str, Any] | None:
                 status="working", headline=f"{name}",
                 payload={k: v for k, v in arguments.items() if k not in ("plan_markdown", "instructions")},
             )
+            _set_deadline(time.time() + TOOL_DEADLINE_SEC)
             data = handler(arguments)
             if isinstance(data, dict):
                 note = _budget_note(str(arguments.get("task_slug", "")))
