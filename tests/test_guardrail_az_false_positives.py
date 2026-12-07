@@ -67,6 +67,24 @@ WRITES = [
     "echo `az vm start --name vm1 -g rg`",
     "echo x && az vm start --name vm1 -g rg",
     "echo vm1 | xargs -I{} az vm start --name {} -g rg",
+    # heredoc bodies fed to anything but a known data sink are scripts
+    "ssh host <<EOF\naz vm delete -n x -g y\nEOF",
+    "python3 - <<EOF\nimport os\nos.system('az vm delete -n x -g y')\nEOF",
+    "pwsh <<EOF\naz vm delete -n x -g y\nEOF",
+    "cat <<EOF | bash\naz vm delete -n x -g y\nEOF",
+    # echo output that is executed is not text
+    "echo az vm delete -n x -g y | bash",
+    "eval $(echo az vm delete -n x -g y)",
+    "eval \"$(echo az vm delete -n x -g y)\"",
+    "eval `echo az vm delete -n x -g y`",
+    "FOO=1 echo az vm delete -n x -g y",
+]
+
+# Data heredocs: the opener is a known sink, so the body is never a script.
+DATA_HEREDOCS = [
+    "gh pr create --title t --body-file - <<'EOF'\nRan az vm start on the test box.\nEOF",
+    "tee /tmp/a.md >/dev/null <<EOF\naz group delete is not used here\nEOF",
+    "> /tmp/b.md <<EOF\naz role assignment create example\nEOF",
 ]
 
 
@@ -77,6 +95,10 @@ class AzFalsePositiveTests(unittest.TestCase):
 
     def test_text_mentioning_az_passes(self):
         for cmd in TEXT:
+            self.assertFalse(guardrail.az_write_violation(cmd), cmd)
+
+    def test_data_heredocs_pass(self):
+        for cmd in DATA_HEREDOCS:
             self.assertFalse(guardrail.az_write_violation(cmd), cmd)
 
     def test_real_writes_stay_blocked(self):

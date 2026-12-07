@@ -125,6 +125,66 @@ class OrphanSummaryTests(unittest.TestCase):
         self.assertIn("--reap-orphans", seen[0])
         self.assertNotIn("--yes", seen[0])
 
+    def test_listing_timeout_is_short_and_errors_are_swallowed(self):
+        seen = {}
+
+        def fake_run(cmd, **kw):
+            seen.update(kw)
+            raise subprocess.TimeoutExpired(cmd, kw.get("timeout"))
+
+        with mock.patch.object(launch.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(launch.list_orphan_servers("python3"), "")
+        self.assertLessEqual(seen["timeout"], 5)
+
+
+class OrphanBackgroundTests(unittest.TestCase):
+    def test_enabled_policy(self):
+        with mock.patch.object(launch.os, "name", "posix"):
+            self.assertTrue(launch.orphan_check_enabled({}))
+            self.assertFalse(launch.orphan_check_enabled({"SQUAD_ORPHAN_CHECK": "0"}))
+        with mock.patch.object(launch.os, "name", "nt"):
+            self.assertFalse(launch.orphan_check_enabled({}))
+            self.assertTrue(launch.orphan_check_enabled({"SQUAD_ORPHAN_CHECK": "1"}))
+
+    def test_disabled_starts_nothing(self):
+        with mock.patch.object(launch, "orphan_check_enabled", return_value=False), \
+                mock.patch.object(launch, "list_orphan_servers") as lister:
+            self.assertIsNone(launch.start_orphan_listing("python3"))
+            self.assertEqual(launch.finish_orphan_listing(None), "")
+        lister.assert_not_called()
+
+    def test_background_result_is_printed(self):
+        with mock.patch.object(launch, "orphan_check_enabled", return_value=True), \
+                mock.patch.object(launch, "list_orphan_servers", return_value="1 orphaned squad_mcp.py server(s)"):
+            t = launch.start_orphan_listing("python3")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                line = launch.finish_orphan_listing(t, wait=5)
+        self.assertIn("1 orphaned", line)
+        self.assertIn("1 orphaned", buf.getvalue())
+
+    def test_slow_check_does_not_block_launch(self):
+        import threading
+        import time
+        release = threading.Event()
+
+        def slow(_py=None):
+            release.wait(5)
+            return "late"
+
+        with mock.patch.object(launch, "orphan_check_enabled", return_value=True), \
+                mock.patch.object(launch, "list_orphan_servers", side_effect=slow):
+            t = launch.start_orphan_listing("python3")
+            start = time.monotonic()
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                line = launch.finish_orphan_listing(t, wait=0.1)
+            elapsed = time.monotonic() - start
+            release.set()
+        self.assertEqual(line, "")
+        self.assertEqual(buf.getvalue(), "")
+        self.assertLess(elapsed, 2)
+
 
 class StalePolicyDefaultTests(unittest.TestCase):
     def test_main_exports_warn_default(self):

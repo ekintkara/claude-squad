@@ -21,7 +21,9 @@ Cross-platform Inverted-Pyramid launcher & Git auto-syncer for claude-squad (Win
    - `claude-squad --no-auto-update`   : Skip startup git update check
    - At start the launcher compares this checkout's HEAD with `squad_mcp.py --version` of the registered MCP server
      (a trailing "-dirty" only warns); a base-SHA mismatch warns, or stops the launch under SQUAD_STALE_POLICY=fail
-     (exported to the session, default warn). Orphaned squad_mcp.py servers are listed in one line (never killed).
+     (exported to the session, default warn). Orphaned squad_mcp.py servers are listed in one line (never killed);
+     best effort: runs in the background, the launch waits at most 2 s for it, SQUAD_ORPHAN_CHECK=0 turns it off,
+     and on Windows (slow PowerShell process listing) it runs only with SQUAD_ORPHAN_CHECK=1.
 
 4. Squad Mission Control (ONE shared live dashboard for all sessions, 127.0.0.1 only, 0 LLM tokens):
    - `claude-squad`                    : Attaches to the running dashboard, or starts it (detached) + opens the browser if none runs.
@@ -629,17 +631,55 @@ def orphan_summary(reap_output: str) -> str:
             "`python3 server/squad_mcp.py --reap-orphans --yes` stops them")
 
 
-def list_orphan_servers(py: str | None = None) -> None:
-    """List-only: never kills anything at launch."""
+ORPHAN_CHECK_TIMEOUT_S = 5      # the listing subprocess
+ORPHAN_CHECK_WAIT_S = 2.0       # how long the launch waits for it before starting claude anyway
+
+
+def orphan_check_enabled(env: dict | None = None) -> bool:
+    """Best effort and list-only. SQUAD_ORPHAN_CHECK=0 turns it off; on Windows (where listing processes goes through
+    PowerShell and can be slow) it runs only with SQUAD_ORPHAN_CHECK=1."""
+    env = os.environ if env is None else env
+    val = str(env.get("SQUAD_ORPHAN_CHECK", "")).strip().lower()
+    if val in ("0", "false", "no", "off"):
+        return False
+    if os.name == "nt":
+        return val in ("1", "true", "yes", "on")
+    return True
+
+
+def list_orphan_servers(py: str | None = None) -> str:
+    """List-only: never kills anything at launch. Returns the one-line summary ('' when none or on any error)."""
     try:
         out = subprocess.run([py or get_python_bin(), str(registered_server_script()), "--reap-orphans"],
-                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
-                             stdin=subprocess.DEVNULL)
+                             capture_output=True, text=True, encoding="utf-8", errors="replace",
+                             timeout=ORPHAN_CHECK_TIMEOUT_S, stdin=subprocess.DEVNULL)
     except Exception:
-        return
-    line = orphan_summary(out.stdout)
+        return ""
+    return orphan_summary(out.stdout)
+
+
+def start_orphan_listing(py: str | None = None):
+    """Runs list_orphan_servers in a daemon thread so it overlaps the rest of the start-up; None when disabled."""
+    if not orphan_check_enabled():
+        return None
+    import threading
+
+    holder: dict = {}
+    t = threading.Thread(target=lambda: holder.update(line=list_orphan_servers(py)), name="squad-orphans", daemon=True)
+    t.holder = holder  # type: ignore[attr-defined]
+    t.start()
+    return t
+
+
+def finish_orphan_listing(t, wait: float = ORPHAN_CHECK_WAIT_S) -> str:
+    """Waits at most `wait` seconds, prints the summary line if there is one and returns it; a slow check is dropped."""
+    if t is None:
+        return ""
+    t.join(wait)
+    line = "" if t.is_alive() else t.holder.get("line", "")  # type: ignore[attr-defined]
     if line:
         print(f"[claude-squad] {line}")
+    return line
 
 
 def register_this_session(persona: str) -> None:
@@ -755,7 +795,7 @@ def main() -> int:
     os.environ.setdefault("SQUAD_STALE_POLICY", "warn")
     if check_server_version() != 0:
         return 1
-    list_orphan_servers()
+    orphan_listing = start_orphan_listing()
 
     if ui_mode != "off" and os.environ.get("SQUAD_TELEMETRY_DISABLED") != "1":
         ensure_ui(force_open=(ui_mode == "open"))
@@ -807,6 +847,7 @@ def main() -> int:
         cmd.extend(["--settings", session_settings_path(merged)])
 
     cmd.extend(forwarded)
+    finish_orphan_listing(orphan_listing)
 
     if os.name == "nt":
         return subprocess.call(cmd)
